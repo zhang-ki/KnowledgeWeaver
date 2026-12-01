@@ -2,16 +2,31 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import re
+import sys
+import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
+import httpx
+
 from knowledge_weaver.ui.app import ApiError, KwApiClient
+
+
+class ResourceSyncConfigurationError(RuntimeError):
+    """Raised when a RESOURCE_UPLOADED command arrives without required sync configuration."""
+
+
+class ResourceSyncError(RuntimeError):
+    """Raised when fetching, verifying, staging, or ingesting a synced resource fails."""
 
 CONTRACT_VERSION = "kw-external-v1"
 DEFAULT_EXCHANGE = "knowsphere.agent.exchange"
@@ -62,6 +77,7 @@ def parse_command_envelope(raw_body: bytes | str) -> dict[str, Any]:
         "corpus_id": corpus_id_for_space(str(envelope["spaceId"])),
         "trace_id": str(envelope.get("traceId") or envelope["messageId"]),
         "logical_type": str(envelope.get("logicalType") or "TASK_DISPATCHED"),
+        "payload_ref": str(envelope.get("payloadRef") or ""),
         "payload": opaque,
     }
 
@@ -131,6 +147,7 @@ def build_completed_event(
     command_message_id: str,
     investigation: dict[str, Any],
     evidences: dict[str, dict[str, Any]],
+    source_metadata_by_id: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Build a kw-external-v1 COMPLETED InboundAgentMessage from FastAPI investigation + evidence."""
     answer = investigation.get("answer") or {}
@@ -141,19 +158,22 @@ def build_completed_event(
     references: list[dict[str, Any]] = []
     seen_ev_ids: set[str] = set()
     gen_id = (answer.get("context") or {}).get("generation_id") or ""
+    meta_map = source_metadata_by_id or {}
     for claim in claims:
         for ev_id in claim.get("evidence_ids") or []:
             if ev_id in seen_ev_ids:
                 continue
             seen_ev_ids.add(ev_id)
             ev = evidences.get(ev_id, {})
+            kw_source_id = str(ev.get("source_id") or "").strip()
+            meta = meta_map.get(kw_source_id) or {}
             references.append(
                 {
                     "id": str(uuid5(NAMESPACE_URL, f"kw:ref:{task_id}:{ev_id}")),
                     "referenceType": "EVIDENCE_SUMMARY",
-                    "knowledgeBaseId": None,
-                    "resourceId": None,
-                    "resourceVersionId": None,
+                    "knowledgeBaseId": meta.get("knowledge_base_id") or None,
+                    "resourceId": meta.get("resource_id") or None,
+                    "resourceVersionId": meta.get("version_id") or None,
                     "displayLabel": ev.get("source_name") or "KnowledgeWeaver Source",
                     "excerptSummary": (ev.get("quote") or "")[:400] or None,
                     "locatorHint": _format_locator_hint(ev.get("locator"), ev.get("relative_path")),
@@ -188,6 +208,172 @@ def build_completed_event(
     }
 
 
+_SAFE_FILENAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
+_EXTENSION_TO_SOURCE_KIND: dict[str, str] = {
+    ".pdf": "pdf",
+    ".docx": "docx",
+    ".py": "python_repo",
+    ".md": "markdown",
+    ".markdown": "markdown",
+    ".txt": "markdown",
+    ".html": "markdown",
+}
+
+
+def source_kind_for_filename(file_name: str) -> str | None:
+    suffix = Path(file_name.strip()).suffix.lower()
+    return _EXTENSION_TO_SOURCE_KIND.get(suffix)
+
+
+def sanitize_staged_filename(file_name: str, fallback: str = "document.md") -> str:
+    base = Path(file_name.strip()).name if file_name else ""
+    cleaned = _SAFE_FILENAME_RE.sub("_", base).strip("._")
+    if not cleaned:
+        return fallback
+    return cleaned[:120]
+
+
+def _normalize_optional_uuid(value: Any) -> str | None:
+    if value is None:
+        return None
+    cleaned = str(value).strip()
+    if not cleaned:
+        return None
+    try:
+        return str(UUID(cleaned))
+    except ValueError:
+        return cleaned
+
+
+def extract_knowledge_base_ids(
+    payload: dict[str, Any],
+    *,
+    require_present: bool = True,
+) -> list[str] | None:
+    """Extract requested KnowSphere knowledgeBaseIds with fail-closed validation.
+
+    Raises ValueError (routed to DLQ) if KB scope is missing (when required),
+    malformed, non-list, empty, or contains non-UUID entries.
+    """
+    kb_keys = ("knowledgeBaseIds", "knowledge_base_ids", "knowledgeBaseIdsJson")
+    present_keys = [key for key in kb_keys if key in payload]
+    if not present_keys:
+        if require_present:
+            raise ValueError("Task payload missing required knowledgeBaseIds or sourceIds scope")
+        return None
+
+    raw: Any
+    if "knowledgeBaseIds" in payload:
+        raw = payload["knowledgeBaseIds"]
+    elif "knowledge_base_ids" in payload:
+        raw = payload["knowledge_base_ids"]
+    else:
+        raw_json = payload["knowledgeBaseIdsJson"]
+        if not isinstance(raw_json, str) or not raw_json.strip():
+            raise ValueError("knowledgeBaseIdsJson must be a non-empty JSON array string")
+        try:
+            raw = json.loads(raw_json)
+        except json.JSONDecodeError as exc:
+            raise ValueError("knowledgeBaseIdsJson is not valid JSON") from exc
+
+    if not isinstance(raw, list) or not raw:
+        raise ValueError("knowledgeBaseIds must be a non-empty array")
+
+    result: list[str] = []
+    seen: set[str] = set()
+    for item in raw:
+        if not isinstance(item, str) or not item.strip():
+            raise ValueError("knowledgeBaseIds entries must be valid UUID strings")
+        try:
+            norm = str(UUID(item.strip()))
+        except ValueError as exc:
+            raise ValueError(f"knowledgeBaseIds entry is not a valid UUID: {item!r}") from exc
+        if norm not in seen:
+            seen.add(norm)
+            result.append(norm)
+    if not result:
+        raise ValueError("knowledgeBaseIds must contain at least one valid UUID")
+    return result
+
+
+class KsSourceMappingStore:
+    """Persistent mapping between KnowSphere (KB/resource/version) IDs and KW source IDs."""
+
+    def __init__(self, path: str | Path | None = None) -> None:
+        self.path = Path(path) if path is not None and str(path).strip() else None
+        self._lock = threading.Lock()
+        self._sources: dict[str, dict[str, Any]] = {}
+        self._load_locked()
+
+    def _load_locked(self) -> None:
+        if self.path is None or not self.path.exists():
+            return
+        try:
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return
+        sources = data.get("sources") if isinstance(data, dict) else None
+        if isinstance(sources, dict):
+            self._sources = {str(k): dict(v) for k, v in sources.items() if isinstance(v, dict)}
+
+    def _save_locked(self) -> None:
+        if self.path is None:
+            return
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = self.path.with_suffix(self.path.suffix + ".tmp")
+        tmp_path.write_text(
+            json.dumps({"schema_version": 1, "sources": self._sources}, indent=2, sort_keys=True),
+            encoding="utf-8",
+        )
+        os.replace(tmp_path, self.path)
+
+    def record(
+        self,
+        kw_source_id: str,
+        *,
+        corpus_id: str,
+        knowledge_base_id: str | None,
+        resource_id: str | None,
+        version_id: str | None,
+        display_name: str | None = None,
+        file_name: str | None = None,
+    ) -> None:
+        with self._lock:
+            self._load_locked()
+            self._sources[str(kw_source_id)] = {
+                "corpus_id": str(UUID(corpus_id)),
+                "knowledge_base_id": _normalize_optional_uuid(knowledge_base_id),
+                "resource_id": _normalize_optional_uuid(resource_id),
+                "version_id": _normalize_optional_uuid(version_id),
+                "display_name": display_name,
+                "file_name": file_name,
+                "updated_at": _utc_now_iso(),
+            }
+            self._save_locked()
+
+    def source_ids_for_kbs(self, *, corpus_id: str, knowledge_base_ids: list[str]) -> list[str]:
+        target_corpus = str(UUID(corpus_id))
+        target_kbs = {kb for kb in (_normalize_optional_uuid(item) for item in knowledge_base_ids) if kb}
+        if not target_kbs:
+            return []
+        with self._lock:
+            self._load_locked()
+            matched = [
+                src_id
+                for src_id, entry in self._sources.items()
+                if entry.get("corpus_id") == target_corpus and entry.get("knowledge_base_id") in target_kbs
+            ]
+        return sorted(matched)
+
+    def lookup(self, kw_source_id: str | None) -> dict[str, Any] | None:
+        if not kw_source_id:
+            return None
+        with self._lock:
+            self._load_locked()
+            entry = self._sources.get(str(kw_source_id))
+            return dict(entry) if entry is not None else None
+
+
 @dataclass(frozen=True)
 class MqBridgeConfig:
     amqp_url: str
@@ -200,6 +386,10 @@ class MqBridgeConfig:
     dlx: str = DEFAULT_DLX
     dlq: str = DEFAULT_DLQ
     poll_timeout_seconds: int = 120
+    ks_internal_api_url: str = ""
+    ks_internal_sync_token: str = ""
+    sync_staging_root: str = ""
+    source_map_path: str = ""
 
     @classmethod
     def from_environment(cls) -> MqBridgeConfig:
@@ -207,21 +397,131 @@ class MqBridgeConfig:
             "KW_RABBITMQ_URL",
             "amqp://knowsphere:knowsphere_local_dev@127.0.0.1:5672/%2F",
         )
+        staging_root = os.environ.get("KW_SYNC_STAGING_ROOT", "").strip()
+        default_map_path = str(Path(staging_root) / "ks_source_map.json") if staging_root else ""
         return cls(
             amqp_url=amqp_url,
             api_url=os.environ.get("KW_API_URL", "http://127.0.0.1:8000"),
             exchange=os.environ.get("KW_MQ_EXCHANGE", DEFAULT_EXCHANGE),
             command_queue=os.environ.get("KW_MQ_COMMAND_QUEUE", DEFAULT_COMMAND_QUEUE),
             event_queue=os.environ.get("KW_MQ_EVENT_QUEUE", DEFAULT_EVENT_QUEUE),
+            ks_internal_api_url=os.environ.get("KW_KS_INTERNAL_API_URL", "http://127.0.0.1:8080").strip(),
+            ks_internal_sync_token=os.environ.get("KW_KS_INTERNAL_SYNC_TOKEN", "").strip(),
+            sync_staging_root=staging_root,
+            source_map_path=os.environ.get("KW_KS_SOURCE_MAP_PATH", default_map_path).strip(),
         )
 
 
 class KnowledgeWeaverMqBridge:
     """Bridges KnowSphere RabbitMQ commands to KnowledgeWeaver FastAPI /v1 endpoints."""
 
-    def __init__(self, api_client: KwApiClient, *, poll_timeout_seconds: int = 120) -> None:
+    def __init__(
+        self,
+        api_client: KwApiClient,
+        *,
+        poll_timeout_seconds: int = 120,
+        ks_internal_api_url: str = "",
+        ks_internal_sync_token: str = "",
+        sync_staging_root: str | Path = "",
+        source_map_path: str | Path = "",
+    ) -> None:
         self.api = api_client
         self.poll_timeout_seconds = poll_timeout_seconds
+        self.ks_internal_api_url = ks_internal_api_url.rstrip("/")
+        self.ks_internal_sync_token = ks_internal_sync_token.strip()
+        self.sync_staging_root = Path(sync_staging_root) if str(sync_staging_root).strip() else None
+        resolved_map_path: Path | None = None
+        if str(source_map_path).strip():
+            resolved_map_path = Path(source_map_path)
+        elif self.sync_staging_root is not None:
+            resolved_map_path = self.sync_staging_root / "ks_source_map.json"
+        self.source_map = KsSourceMappingStore(resolved_map_path)
+
+    def _process_resource_upload(self, cmd: dict[str, Any]) -> None:
+        payload = cmd["payload"]
+        file_name = str(payload.get("fileName") or "").strip()
+        source_kind = source_kind_for_filename(file_name)
+        if source_kind is None:
+            print(
+                f"[mq-bridge] skipping unsupported uploaded file extension for resource={payload.get('resourceId')}: {file_name}",
+                file=sys.stderr,
+                flush=True,
+            )
+            return
+        if not self.ks_internal_api_url or not self.ks_internal_sync_token or self.sync_staging_root is None:
+            raise ResourceSyncConfigurationError(
+                "Resource sync is not configured: KW_KS_INTERNAL_API_URL, KW_KS_INTERNAL_SYNC_TOKEN, "
+                "and KW_SYNC_STAGING_ROOT must all be set."
+            )
+        payload_ref = str(cmd.get("payload_ref") or "").strip()
+        if not payload_ref.startswith("/api/v1/internal/"):
+            raise ValueError("Invalid internal resource payload_ref")
+        expected_sha256 = str(payload.get("checksumSha256") or "").strip().lower()
+        resource_id = str(payload.get("resourceId") or cmd["task_id"]).strip()
+        version_id = str(payload.get("versionId") or cmd["message_id"]).strip()
+        knowledge_base_id = str(payload.get("knowledgeBaseId") or "").strip() or None
+        display_name = str(payload.get("displayName") or file_name).strip()[:120]
+
+        fetch_url = f"{self.ks_internal_api_url}{payload_ref}"
+        try:
+            response = httpx.get(
+                fetch_url,
+                headers={"X-KS-Internal-Token": self.ks_internal_sync_token},
+                timeout=30.0,
+            )
+            response.raise_for_status()
+        except httpx.HTTPError as exc:
+            raise ResourceSyncError(
+                f"Failed to fetch resource {resource_id} from internal endpoint: {exc.__class__.__name__}"
+            ) from exc
+        content_bytes = response.content
+        actual_sha256 = hashlib.sha256(content_bytes).hexdigest().lower()
+        if expected_sha256 and actual_sha256 != expected_sha256:
+            raise ResourceSyncError(f"Checksum mismatch for synced resource {resource_id}")
+
+        root = self.sync_staging_root.resolve()
+        safe_corpus = str(UUID(cmd["corpus_id"]))
+        safe_res = sanitize_staged_filename(resource_id, "resource")
+        safe_ver = sanitize_staged_filename(version_id, "version")
+        safe_file = sanitize_staged_filename(file_name, "document.md")
+        stage_dir = (root / safe_corpus / safe_res / safe_ver).resolve()
+        if root not in stage_dir.parents:
+            raise ValueError("Staged path escaped KW_SYNC_STAGING_ROOT")
+        stage_dir.mkdir(parents=True, exist_ok=True)
+        (stage_dir / safe_file).write_bytes(content_bytes)
+
+        registered = self.api.register_source(
+            path=str(stage_dir),
+            kind=source_kind,
+            display_name=display_name,
+            corpus_id=safe_corpus,
+        )
+        kw_source_id = str(registered["id"])
+        job = self.api.submit_ingestion(
+            source_id=kw_source_id,
+            idempotency_key=f"ks-sync:{cmd['message_id']}",
+        )
+        job_id = str(job["job_id"])
+        deadline = time.monotonic() + max(self.poll_timeout_seconds, 120)
+        final_state: dict[str, Any] = {}
+        while time.monotonic() < deadline:
+            final_state = self.api.get_job(job_id)
+            if final_state.get("state") in {"succeeded", "failed"}:
+                break
+            time.sleep(0.25)
+        if final_state.get("state") != "succeeded":
+            raise ResourceSyncError(
+                f"KW ingestion job {job_id} for resource {resource_id} did not succeed: {final_state.get('state')}"
+            )
+        self.source_map.record(
+            kw_source_id,
+            corpus_id=safe_corpus,
+            knowledge_base_id=knowledge_base_id,
+            resource_id=resource_id,
+            version_id=version_id,
+            display_name=display_name,
+            file_name=file_name,
+        )
 
     def process_command(
         self,
@@ -231,6 +531,9 @@ class KnowledgeWeaverMqBridge:
     ) -> list[tuple[str, dict[str, Any]]]:
         """Execute a single command envelope and return [(routing_key, event_dict), ...]."""
         cmd = parse_command_envelope(raw_body)
+        if cmd["logical_type"] == "RESOURCE_UPLOADED":
+            self._process_resource_upload(cmd)
+            return []
         events: list[tuple[str, dict[str, Any]]] = []
 
         def _emit(routing_key: str, evt: dict[str, Any]) -> None:
@@ -261,7 +564,53 @@ class KnowledgeWeaverMqBridge:
             )
             return events
 
-        source_ids = payload.get("sourceIds") or payload.get("source_ids")
+        explicit_source_ids = payload.get("sourceIds") if "sourceIds" in payload else payload.get("source_ids")
+        source_ids: list[str] | None = None
+        if explicit_source_ids is not None:
+            if not isinstance(explicit_source_ids, list) or not explicit_source_ids or not all(
+                isinstance(s, str) and s.strip() for s in explicit_source_ids
+            ):
+                raise ValueError("sourceIds must be a non-empty list of strings when provided")
+            source_ids = [s.strip() for s in explicit_source_ids]
+        if source_ids is None:
+            requested_kb_ids = extract_knowledge_base_ids(payload, require_present=True)
+            if requested_kb_ids:
+                mapped_source_ids = self.source_map.source_ids_for_kbs(
+                    corpus_id=cmd["corpus_id"],
+                    knowledge_base_ids=requested_kb_ids,
+                )
+                if not mapped_source_ids:
+                    _emit("kw.event.task.running", running_event)
+                    _emit(
+                        "kw.event.task.completed",
+                        {
+                            "messageId": f"kw-evt:{cmd['message_id']}:completed",
+                            "taskId": cmd["task_id"],
+                            "kind": "COMPLETED",
+                            "traceId": cmd["trace_id"],
+                            "resultDraft": {
+                                "id": str(uuid5(NAMESPACE_URL, f"kw:result:{cmd['task_id']}:{cmd['message_id']}")),
+                                "resultType": "ANSWER_SUMMARY",
+                                "title": "KnowledgeWeaver Investigation",
+                                "summary": "No indexed sources are synced for the selected knowledge base(s).",
+                                "statusDetail": "INSUFFICIENT",
+                                "unansweredItems": [query],
+                                "references": [],
+                                "storageRef": None,
+                                "executionMode": "KNOWLEDGEWEAVER",
+                                "isMockResult": False,
+                                "agentContractVersion": CONTRACT_VERSION,
+                                "createdAt": _utc_now_iso(),
+                            },
+                            "errorCode": None,
+                            "errorMessage": None,
+                            "retryable": False,
+                            "occurredAt": _utc_now_iso(),
+                        },
+                    )
+                    return events
+                source_ids = mapped_source_ids
+
         policy = str(payload.get("policy") or "fixed")
         max_steps = int(payload.get("maxSteps") or payload.get("max_steps") or 6)
 
@@ -272,7 +621,7 @@ class KnowledgeWeaverMqBridge:
                 json={
                     "query": query,
                     "corpus_id": cmd["corpus_id"],
-                    "source_ids": source_ids if isinstance(source_ids, list) and source_ids else None,
+                    "source_ids": source_ids,
                     "policy": policy if policy in {"fixed", "rule"} else "fixed",
                     "max_steps": max(1, min(6, max_steps)),
                     "idempotency_key": f"mq:{cmd['message_id']}",
@@ -305,15 +654,23 @@ class KnowledgeWeaverMqBridge:
             answer = inv_state.get("answer") or {}
             gen_id = (answer.get("context") or {}).get("generation_id")
             evidences: dict[str, dict[str, Any]] = {}
+            source_metadata_by_id: dict[str, dict[str, Any]] = {}
             if gen_id:
                 for claim in answer.get("claims") or []:
                     for ev_id in claim.get("evidence_ids") or []:
                         if ev_id not in evidences:
                             try:
-                                evidences[ev_id] = self.api.get_evidence(
+                                ev_data = self.api.get_evidence(
                                     evidence_id=ev_id,
                                     generation_id=gen_id,
+                                    corpus_id=cmd["corpus_id"],
                                 )
+                                evidences[ev_id] = ev_data
+                                kw_src_id = str(ev_data.get("source_id") or "").strip()
+                                if kw_src_id and kw_src_id not in source_metadata_by_id:
+                                    meta = self.source_map.lookup(kw_src_id)
+                                    if meta is not None:
+                                        source_metadata_by_id[kw_src_id] = meta
                             except ApiError:
                                 pass
 
@@ -325,6 +682,7 @@ class KnowledgeWeaverMqBridge:
                     command_message_id=cmd["message_id"],
                     investigation=inv_state,
                     evidences=evidences,
+                    source_metadata_by_id=source_metadata_by_id,
                 ),
             )
             return events
@@ -349,8 +707,23 @@ def run_mq_bridge(config: MqBridgeConfig) -> None:
     """Connect to RabbitMQ and consume KnowSphere commands until interrupted."""
     import pika
 
+    if not config.ks_internal_sync_token or not config.sync_staging_root:
+        print(
+            "[mq-bridge] WARNING: KW_KS_INTERNAL_SYNC_TOKEN or KW_SYNC_STAGING_ROOT is not configured; "
+            "RESOURCE_UPLOADED commands will be rejected (nack -> DLQ) instead of silently acknowledged.",
+            file=sys.stderr,
+            flush=True,
+        )
+
     api_client = KwApiClient(base_url=config.api_url, timeout=30.0)
-    bridge = KnowledgeWeaverMqBridge(api_client, poll_timeout_seconds=config.poll_timeout_seconds)
+    bridge = KnowledgeWeaverMqBridge(
+        api_client,
+        poll_timeout_seconds=config.poll_timeout_seconds,
+        ks_internal_api_url=config.ks_internal_api_url,
+        ks_internal_sync_token=config.ks_internal_sync_token,
+        sync_staging_root=config.sync_staging_root,
+        source_map_path=config.source_map_path,
+    )
 
     params = pika.URLParameters(config.amqp_url)
     connection = pika.BlockingConnection(params)
@@ -394,7 +767,21 @@ def run_mq_bridge(config: MqBridgeConfig) -> None:
         try:
             bridge.process_command(body, on_event=_publish)
             ch.basic_ack(delivery_tag=method.delivery_tag)
-        except (ValueError, TypeError, json.JSONDecodeError, KeyError):
+        except (
+            ValueError,
+            TypeError,
+            json.JSONDecodeError,
+            KeyError,
+            ResourceSyncConfigurationError,
+            ResourceSyncError,
+            httpx.HTTPError,
+            ApiError,
+        ) as exc:
+            print(
+                f"[mq-bridge] rejecting command (nack -> DLQ): {exc.__class__.__name__}: {exc}",
+                file=sys.stderr,
+                flush=True,
+            )
             ch.basic_nack(delivery_tag=method.delivery_tag, requeue=False)
 
     channel.basic_qos(prefetch_count=1)

@@ -96,6 +96,7 @@ class AppConfig:
     local_chat_model: str | None
     runtime_settings: RuntimeSettings = field(default_factory=RuntimeSettings)
     remote_chat_profile: OpenAIChatProfile | None = None
+    multi_corpus: bool = False
 
     @classmethod
     def from_environment(cls, values: dict[str, str] | None = None) -> AppConfig:
@@ -149,4 +150,5 @@ class AppConfig:
             local_chat_model=chat_profile[1] if chat_profile else None,
             runtime_settings=runtime_settings,
             remote_chat_profile=remote_chat_profile,
+            multi_corpus=env.get("KW_MULTI_CORPUS", "").strip().lower() in {"1", "true", "yes", "on"},
         )

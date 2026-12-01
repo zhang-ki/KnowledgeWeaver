@@ -9,7 +9,7 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path, PureWindowsPath
 from typing import Any, cast
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import httpx
 from sqlalchemy import select, text
@@ -44,10 +44,13 @@ from knowledge_weaver.models import (
     Source,
     SourceKind,
     SubQuestion,
+    SupportMatrix,
+    VerifyRequest,
 )
 from knowledge_weaver.ports import CandidateIndex, GenerationProvider
 from knowledge_weaver.providers.embedding import LocalQwenEmbeddingProvider
 from knowledge_weaver.providers.generation import CloudGenerationProvider
+from knowledge_weaver.providers.http import HttpxJsonTransport
 from knowledge_weaver.retrieval import (
     Bm25Retriever,
     DenseRetriever,
@@ -159,7 +162,7 @@ def _request_hash_payload(body: InvestigationCreate) -> dict[str, Any]:
 
 
 def _internal_evidence() -> list[ExperimentEvidence]:
-    provenance_hash = "4b2e43bc70fc8d74b94f4d4ac1c42c7e8c7af6b938c8ab98b394b344f313b67e"
+    provenance_hash = "89b9f1b747969b9337da3a664d9c7100bbaf9e1e6b3953c8e8aee7c8cb888fe6"
     return [
         ExperimentEvidence(
             evidence_set="B07 internal Dev: real Dense two-query run",
@@ -233,6 +236,43 @@ class _UnavailableGenerationProvider(GenerationProvider):
         )
 
 
+class _NoThinkLocalJsonTransport(HttpxJsonTransport):
+    """Disable Qwen3.5 thinking tokens on loopback llama-server JSON calls."""
+
+    async def post_json(
+        self,
+        endpoint_url: str,
+        payload: dict[str, Any],
+        headers: dict[str, str],
+        *,
+        timeout_seconds: float,
+        local_only: bool = False,
+    ) -> dict[str, Any]:
+        body = dict(payload)
+        body.setdefault("chat_template_kwargs", {"enable_thinking": False})
+        return await super().post_json(
+            endpoint_url,
+            body,
+            headers,
+            timeout_seconds=timeout_seconds,
+            local_only=local_only,
+        )
+
+
+class _BoundedLocalVerifier:
+    """Cap per-step verifier evidence count for CPU-bound local chat models."""
+
+    def __init__(self, inner: StructuredEvidenceVerifier, *, max_evidence: int = 4) -> None:
+        self._inner = inner
+        self._max_evidence = max_evidence
+
+    async def evaluate(self, request: VerifyRequest) -> SupportMatrix:
+        if len(request.evidence) <= self._max_evidence:
+            return await self._inner.evaluate(request)
+        bounded = request.model_copy(update={"evidence": list(request.evidence[: self._max_evidence])})
+        return await self._inner.evaluate(bounded)
+
+
 class LocalProduct:
     """B08 composition root and single-process local operation runner."""
 
@@ -262,7 +302,14 @@ class LocalProduct:
             self.store,
             self._agent_retrievers,
             self._generation_provider,
-            verifier_factory=lambda generate: StructuredEvidenceVerifier(generate),
+            verifier_factory=lambda generate: (
+                StructuredEvidenceVerifier(generate, timeout_seconds=90.0)
+                if config.remote_chat_profile is not None
+                else _BoundedLocalVerifier(
+                    StructuredEvidenceVerifier(generate, timeout_seconds=90.0),
+                    max_evidence=4,
+                )
+            ),
         )
 
     @classmethod
@@ -318,8 +365,13 @@ class LocalProduct:
         profile = DevLocalOpenAIChatProfile(
             endpoint_url=self.config.local_chat_endpoint,
             model=self.config.local_chat_model,
+            timeout_seconds=90.0,
         )
-        return DevLocalOpenAICompatibleGenerationProvider(profile, ledger)
+        return DevLocalOpenAICompatibleGenerationProvider(
+            profile,
+            ledger,
+            transport=_NoThinkLocalJsonTransport(),
+        )
 
     def _agent_retrievers(self, ledger: BudgetLedger) -> dict[str, Any]:
         if self.pipeline.dense is not None:
@@ -476,6 +528,46 @@ class LocalProduct:
             "can_answer": bool(fully_configured),
         }
 
+    async def _resolve_target_corpus(
+        self,
+        corpus_id: str | None,
+        *,
+        allow_create: bool = False,
+    ) -> str:
+        if corpus_id is None or not corpus_id.strip():
+            return self.config.corpus_id
+        try:
+            normalized = str(UUID(corpus_id.strip()))
+        except ValueError as exc:
+            raise KnowledgeWeaverError(
+                ErrorCode.INVALID_INPUT,
+                "corpus_id must be a valid UUID.",
+            ) from exc
+        if not self.config.multi_corpus:
+            if normalized != self.config.corpus_id:
+                raise KnowledgeWeaverError(
+                    ErrorCode.MISSING_REFERENCE,
+                    "The requested corpus is not available in this local product.",
+                )
+            return normalized
+        async with self.database.session() as session:
+            corpus = await session.get(CorpusRow, normalized)
+            if corpus is None:
+                if not allow_create:
+                    raise KnowledgeWeaverError(
+                        ErrorCode.MISSING_REFERENCE,
+                        "The requested corpus is not available in this local product.",
+                    )
+                session.add(
+                    CorpusRow(
+                        id=normalized,
+                        active_generation_id=None,
+                        created_at=datetime.now(UTC),
+                    )
+                )
+                await session.commit()
+        return normalized
+
     async def register_source(self, body: SourceCreate) -> SourceView:
         try:
             path = validate_source_path(body.path, self.config.allowed_roots)
@@ -484,12 +576,13 @@ class LocalProduct:
                 ErrorCode.PATH_DENIED,
                 "Source path is not within an approved local source root.",
             ) from exc
+        target_corpus = await self._resolve_target_corpus(body.corpus_id, allow_create=True)
         display_name = _safe_display_name(body.display_name, path.name)
         canonical = os.path.normcase(str(path))
         async with self.database.session() as session:
             rows = (
                 await session.scalars(
-                    select(SourceRow).where(SourceRow.corpus_id == self.config.corpus_id)
+                    select(SourceRow).where(SourceRow.corpus_id == target_corpus)
                 )
             ).all()
             for row in rows:
@@ -505,7 +598,7 @@ class LocalProduct:
                     return self._source_view(row, indexed=not bool(row.deleted_at))
             source = SourceRow(
                 id=str(uuid4()),
-                corpus_id=self.config.corpus_id,
+                corpus_id=target_corpus,
                 kind=body.kind.value,
                 logical_uri=str(path),
                 display_name=display_name,
@@ -527,19 +620,20 @@ class LocalProduct:
             indexed=indexed,
         )
 
-    async def list_sources(self) -> list[SourceView]:
+    async def list_sources(self, *, corpus_id: str | None = None) -> list[SourceView]:
+        target_corpus = await self._resolve_target_corpus(corpus_id, allow_create=False)
         async with self.database.session() as session:
             rows = (
                 await session.scalars(
                     select(SourceRow)
                     .where(
-                        SourceRow.corpus_id == self.config.corpus_id,
+                        SourceRow.corpus_id == target_corpus,
                         SourceRow.deleted_at.is_(None),
                     )
                     .order_by(SourceRow.created_at, SourceRow.id)
                 )
             ).all()
-            corpus = await session.get(CorpusRow, self.config.corpus_id)
+            corpus = await session.get(CorpusRow, target_corpus)
             active = (
                 await session.get(GenerationRow, corpus.active_generation_id)
                 if corpus is not None and corpus.active_generation_id
@@ -559,7 +653,9 @@ class LocalProduct:
 
     async def submit_ingestion(self, body: IngestionCreate) -> JobView:
         payload = {"source_id": body.source_id, "strict": body.strict}
-        existing = await self._find_job("ingestion", body.idempotency_key)
+        source = await self._source(body.source_id)
+        target_corpus = source.corpus_id
+        existing = await self._find_job("ingestion", body.idempotency_key, corpus_id=target_corpus)
         if existing is not None:
             if existing.request_hash != _canonical_hash(payload):
                 raise KnowledgeWeaverError(
@@ -568,7 +664,6 @@ class LocalProduct:
                 )
             if existing.state != "failed" or not body.retry_failed:
                 return self._job_view(existing, "ingestion")
-        source = await self._source(body.source_id)
 
         async def run() -> dict[str, Any]:
             spec = Source(
@@ -581,7 +676,7 @@ class LocalProduct:
                 created_at=source.created_at,
             )
             request = IngestRequest(
-                corpus_id=self.config.corpus_id,
+                corpus_id=target_corpus,
                 source_spec=spec,
                 idempotency_key=f"b08-pipeline-ingest:{body.idempotency_key}",
                 strict=body.strict,
@@ -610,11 +705,14 @@ class LocalProduct:
             request_payload=payload,
             retry_failed=body.retry_failed,
             handler=run,
+            corpus_id=target_corpus,
         )
 
     async def submit_delete(self, source_id: str, body: DeleteSource) -> JobView:
         payload = {"source_id": source_id}
-        existing = await self._find_job("delete", body.idempotency_key)
+        source = await self._source(source_id)
+        target_corpus = source.corpus_id
+        existing = await self._find_job("delete", body.idempotency_key, corpus_id=target_corpus)
         if existing is not None:
             if existing.request_hash != _canonical_hash(payload):
                 raise KnowledgeWeaverError(
@@ -623,7 +721,6 @@ class LocalProduct:
                 )
             if existing.state != "failed" or not body.retry_failed:
                 return self._job_view(existing, "delete")
-        await self._source(source_id)
 
         async def run() -> dict[str, Any]:
             if self.pipeline.dense is not None:
@@ -643,7 +740,7 @@ class LocalProduct:
                     )
                 self.pipeline.dense.provider = provider
             request = DeleteSourceRequest(
-                corpus_id=self.config.corpus_id,
+                corpus_id=target_corpus,
                 source_id=source_id,
                 idempotency_key=f"b08-pipeline-delete:{body.idempotency_key}",
             )
@@ -656,12 +753,13 @@ class LocalProduct:
             request_payload=payload,
             retry_failed=body.retry_failed,
             handler=run,
+            corpus_id=target_corpus,
         )
 
     async def _source(self, source_id: str) -> SourceRow:
         async with self.database.session() as session:
             source = await session.get(SourceRow, source_id)
-            if source is None or source.corpus_id != self.config.corpus_id:
+            if source is None or (not self.config.multi_corpus and source.corpus_id != self.config.corpus_id):
                 raise KnowledgeWeaverError(
                     ErrorCode.MISSING_REFERENCE,
                     "Source does not exist in the local corpus.",
@@ -678,12 +776,25 @@ class LocalProduct:
         parts = key.split(":", 2)
         return parts[1] if len(parts) > 1 else "unknown"
 
-    def _job_id(self, operation: str, idempotency_key: str) -> tuple[str, str]:
+    def _job_id(
+        self,
+        operation: str,
+        idempotency_key: str,
+        *,
+        corpus_id: str | None = None,
+    ) -> tuple[str, str]:
+        target_corpus = corpus_id or self.config.corpus_id
         full_key = f"{_APP_JOB_PREFIX}{operation}:{idempotency_key}"
-        return deterministic_id("job", {"corpus_id": self.config.corpus_id, "idempotency_key": full_key}), full_key
+        return deterministic_id("job", {"corpus_id": target_corpus, "idempotency_key": full_key}), full_key
 
-    async def _find_job(self, operation: str, idempotency_key: str) -> JobRow | None:
-        job_id, _ = self._job_id(operation, idempotency_key)
+    async def _find_job(
+        self,
+        operation: str,
+        idempotency_key: str,
+        *,
+        corpus_id: str | None = None,
+    ) -> JobRow | None:
+        job_id, _ = self._job_id(operation, idempotency_key, corpus_id=corpus_id)
         async with self.database.session() as session:
             return cast(JobRow | None, await session.get(JobRow, job_id))
 
@@ -696,8 +807,10 @@ class LocalProduct:
         stored_request_payload: dict[str, Any] | None = None,
         retry_failed: bool,
         handler: Callable[[], Awaitable[dict[str, Any]]],
+        corpus_id: str | None = None,
     ) -> JobView:
-        job_id, full_key = self._job_id(operation, idempotency_key)
+        target_corpus = corpus_id or self.config.corpus_id
+        job_id, full_key = self._job_id(operation, idempotency_key, corpus_id=target_corpus)
         request_hash = _canonical_hash(request_payload)
         schedule = False
         async with self._job_lock:
@@ -722,7 +835,7 @@ class LocalProduct:
                 else:
                     row = JobRow(
                         id=job_id,
-                        corpus_id=self.config.corpus_id,
+                        corpus_id=target_corpus,
                         idempotency_key=full_key,
                         request_hash=request_hash,
                         state="running",
@@ -793,8 +906,9 @@ class LocalProduct:
             return self._job_view(row)
 
     async def submit_investigation(self, body: InvestigationCreate) -> JobView:
+        target_corpus = await self._resolve_target_corpus(body.corpus_id, allow_create=False)
         request_hash = _canonical_hash(_request_hash_payload(body))
-        existing = await self._find_job("investigation", body.idempotency_key)
+        existing = await self._find_job("investigation", body.idempotency_key, corpus_id=target_corpus)
         if existing is not None:
             if existing.request_hash != request_hash:
                 raise KnowledgeWeaverError(
@@ -811,6 +925,7 @@ class LocalProduct:
                 )
             original = InvestigationRequest.model_validate(stored)
             context = await self._refresh_context(
+                original.context.corpus_id,
                 original.context.generation_id,
                 original.context.source_ids,
                 body.timeout_seconds,
@@ -830,10 +945,11 @@ class LocalProduct:
                 stored_request_payload={"request": retry_request.model_dump(mode="json")},
                 retry_failed=True,
                 handler=handler,
+                corpus_id=target_corpus,
             )
 
         context = await self.resolve_context(
-            body.corpus_id,
+            target_corpus,
             body.generation_id,
             body.source_ids,
             str(uuid4()),
@@ -881,6 +997,7 @@ class LocalProduct:
                 stored_request_payload={"request": request.model_dump(mode="json")},
                 retry_failed=body.retry_failed,
                 handler=handler,
+                corpus_id=target_corpus,
             )
         except Exception:
             await self.store.release_lease(context.request_id)
@@ -965,12 +1082,7 @@ class LocalProduct:
         *,
         timeout_seconds: int = 120,
     ) -> QueryContext:
-        actual_corpus = corpus_id or self.config.corpus_id
-        if actual_corpus != self.config.corpus_id:
-            raise KnowledgeWeaverError(
-                ErrorCode.MISSING_REFERENCE,
-                "The requested corpus is not available in this local product.",
-            )
+        actual_corpus = await self._resolve_target_corpus(corpus_id, allow_create=False)
         if source_ids:
             async with self.database.session() as session:
                 found = (
@@ -1024,12 +1136,13 @@ class LocalProduct:
 
     async def _refresh_context(
         self,
+        corpus_id: str,
         generation_id: str,
         source_ids: list[str] | None,
         timeout_seconds: int,
     ) -> QueryContext:
         return await self.resolve_context(
-            self.config.corpus_id,
+            corpus_id,
             generation_id,
             source_ids,
             str(uuid4()),

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -15,7 +16,7 @@ from knowledge_weaver import cli
 from knowledge_weaver.api.app import create_app
 from knowledge_weaver.api.config import AppConfig
 from knowledge_weaver.api.models import ExperimentEvidence, JobView, SourceView
-from knowledge_weaver.api.runtime import validate_source_path
+from knowledge_weaver.api.runtime import LocalProduct, validate_source_path
 from knowledge_weaver.core.errors import ErrorCode, KnowledgeWeaverError
 from knowledge_weaver.ingestion.paths import PathSafetyError
 
@@ -182,6 +183,23 @@ class _FakeProduct:
         from knowledge_weaver.api.runtime import LocalProduct
 
         return LocalProduct.experiments()
+
+
+def test_internal_experiment_provenance_matches_delivery_file() -> None:
+    experiments = LocalProduct.experiments()
+    assert len(experiments) == 1
+    experiment = experiments[0]
+    provenance_path = Path(__file__).resolve().parents[2] / experiment.provenance
+
+    assert hashlib.sha256(provenance_path.read_bytes()).hexdigest() == experiment.provenance_sha256
+    assert len(experiment.rows) == 3
+    assert experiment.rows[0]["status"] == "answered"
+    assert experiment.rows[1]["status"] == "insufficient"
+    assert experiment.rows[1]["claims"] == 0
+    assert experiment.rows[1]["citations"] == 0
+    assert experiment.rows[2]["status"] == "PASS_INTERNAL_SINGLE_HOP_ONLY"
+    assert any("不是正式 B07" in item for item in experiment.limitations)
+    assert "未训练" in experiment.training_policy
 
 
 def test_app_config_rejects_non_loopback_urls(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

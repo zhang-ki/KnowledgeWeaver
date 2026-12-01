@@ -12,9 +12,12 @@ Phase 0 资料检查通过后只标 READY_FOR_REVIEW；架构审查通过、记�
 
 完整文档与文件 hash 见 PLAN_MANIFEST.json；核查事实见 docs/planning/CAPABILITY_AUDIT.md；待确认事项见 docs/planning/RISKS_AND_DECISIONS.md。Phase 0 完成情况与项目整体完成情况必须分开。
 
-## 本地独立产品入口 (B08)
+## 本地独立产品与 KnowSphere 联调入口 (B08)
 
 - 本地部署与使用指南：[docs/user/LOCAL_USAGE.md](docs/user/LOCAL_USAGE.md)
-- Windows 一键启动脚本：[infra/start-local.ps1](infra/start-local.ps1)
-- CLI 入口：`kw doctor` / `kw serve` / `kw ui` / `kw ingest` / `kw search` / `kw investigate` / `kw evaluate`
-- 当前说明：独立产品功能与工程验收独立推进，正式 Gold G3 与研究 Benchmark 评测仍标记为 `DEFERRED` / `BLOCKED`（`PRODUCT_READY_WITH_G3_DEFERRED`）。
+- 一键启动脚本：
+  - 联合启停（KnowSphere + KnowledgeWeaver + 本地模型 + MQ Bridge）：`D:\agent\KnowSphere\scripts\start-all.ps1` / `stop-all.ps1`（完整清单见 `D:\agent\KnowSphere\scripts\README.md`）
+  - KW 独立全套启停：[scripts/start-kw.ps1](scripts/start-kw.ps1) / [scripts/stop-kw.ps1](scripts/stop-kw.ps1)（运行主目录入口位于 `D:\agent\KnowledgeWeaver\scripts\`）
+  - 轻量前台脚本（不含容器与模型）：[infra/start-local.ps1](infra/start-local.ps1)
+- CLI 入口：`kw doctor` / `kw serve` / `kw ui` / `kw mq-bridge` / `kw ingest` / `kw search` / `kw investigate` / `kw investigation-status` / `kw evaluate`
+- 联调与验收状态（2026-12-01）：支持 `KW_MULTI_CORPUS=true` 多空间隔离、`kw-external-v1` 受控文件自动同步、fail-closed 知识库范围过滤与引用回填；4/4 独立验收全绿（Ruff `0`、B08/E2E `20 passed`、非 Live 全量 `469 passed / 8 skipped / 0 failed`、KS→KW 实机 E2E `11/11` `run_tag = 28ef0dde`）。正式 Gold G3 与研究 Benchmark 评测仍诚实标记为 `DEFERRED` / `BLOCKED`（`PRODUCT_READY_WITH_G3_DEFERRED`）。

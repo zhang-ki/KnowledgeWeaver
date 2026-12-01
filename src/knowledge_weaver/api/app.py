@@ -176,8 +176,14 @@ def create_app(product: LocalProduct | None = None) -> FastAPI:
         return await get_product(request).register_source(body)
 
     @application.get("/v1/sources", response_model=list[SourceView])
-    async def list_sources(request: Request) -> list[SourceView]:
-        return await get_product(request).list_sources()
+    async def list_sources(
+        request: Request,
+        corpus_id: str | None = None,
+    ) -> list[SourceView]:
+        active_product = get_product(request)
+        if corpus_id is None:
+            return await active_product.list_sources()
+        return await active_product.list_sources(corpus_id=corpus_id)
 
     @application.post("/v1/ingestions", response_model=JobView, status_code=status.HTTP_202_ACCEPTED)
     async def ingest(body: IngestionCreate, request: Request) -> JobView:

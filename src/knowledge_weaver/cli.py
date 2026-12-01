@@ -236,13 +236,15 @@ def _ui(args: argparse.Namespace) -> int:
 
 
 def _mq_bridge(args: argparse.Namespace) -> int:
+    from dataclasses import replace
+
     from knowledge_weaver.api.mq_bridge import MqBridgeConfig, run_mq_bridge
 
     cfg = MqBridgeConfig.from_environment()
     if args.api_url:
-        cfg = MqBridgeConfig(amqp_url=args.amqp_url or cfg.amqp_url, api_url=args.api_url)
-    elif args.amqp_url:
-        cfg = MqBridgeConfig(amqp_url=args.amqp_url, api_url=cfg.api_url)
+        cfg = replace(cfg, api_url=args.api_url)
+    if args.amqp_url:
+        cfg = replace(cfg, amqp_url=args.amqp_url)
     run_mq_bridge(cfg)
     return 0
 

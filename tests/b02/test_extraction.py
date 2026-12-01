@@ -2079,3 +2079,115 @@ async def test_untrusted_document_instructions_and_missing_corpus_fail_closed() 
 
     no_corpus = await KnowledgeExtractor(QueueProvider([payload])).extract(request)
     assert any(item.code == "CORPUS_SCOPE_UNAVAILABLE" for item in no_corpus.rejected_items)
+
+
+@pytest.mark.asyncio
+async def test_text_extractor_aligns_hard_wrapped_whitespace_to_verbatim_source_slice() -> None:
+    wrapped_text = (
+        '   The "exp" claim identifies the expiration time on\n'
+        "   or after which the JWT MUST NOT be accepted for processing.\n"
+    )
+    request, chunk = make_request(wrapped_text, path="specs/rfc7519.txt")
+    # LLM collapses the hard wrap ("\n   ") into a single space while keeping exact tokens.
+    collapsed_quote = (
+        'The "exp" claim identifies the expiration time on '
+        "or after which the JWT MUST NOT be accepted for processing."
+    )
+    payload = {
+        "entities": [
+            {
+                "local_id": "e1",
+                "name": "exp",
+                "kind": "concept",
+                "mentions": [{"surface_form": "exp", "quote": collapsed_quote}],
+                "aliases": [],
+            },
+            {
+                "local_id": "e2",
+                "name": "JWT",
+                "kind": "concept",
+                "mentions": [{"surface_form": "JWT", "quote": collapsed_quote}],
+                "aliases": [],
+            },
+        ],
+        "relations": [
+            {
+                "subject_local_id": "e1",
+                "predicate": "VALIDATES",
+                "object_local_id": "e2",
+                "polarity": "positive",
+                "qualifiers": {"normative_modality": "MUST NOT"},
+                "confidence": 0.9,
+                "evidence": [{"surface_form": "MUST NOT", "quote": collapsed_quote}],
+            }
+        ],
+    }
+    result = await KnowledgeExtractor(
+        QueueProvider([payload]),
+        corpus_id=CORPUS_ID,
+        normative_source_ids={request.document.source_id},
+    ).extract(request)
+    assert len(result.relations) == 1
+    assert result.rejected_items == []
+    # Materialized Evidence must preserve the exact verbatim hard-wrapped source slice.
+    ev = next(item for item in result.evidence if item.id in result.relations[0].evidence_ids)
+    assert "\n   " in ev.quote
+    ev.assert_matches_chunk(chunk)
+
+    # Hallucinated token change must still fail closed.
+    bad_payload = json.loads(json.dumps(payload))
+    bad_quote = collapsed_quote.replace("processing.", "validation.")
+    bad_payload["relations"][0]["evidence"][0]["quote"] = bad_quote
+    bad_result = await KnowledgeExtractor(
+        QueueProvider([bad_payload]),
+        corpus_id=CORPUS_ID,
+        normative_source_ids={request.document.source_id},
+    ).extract(request)
+    assert bad_result.relations == []
+    assert any(item.code == "INVALID_QUOTE" for item in bad_result.rejected_items)
+
+
+@pytest.mark.asyncio
+async def test_text_extractor_accepts_parenthetical_and_quoted_surface_forms() -> None:
+    text = (
+        'A JSON Web Token (JWT) carries the "exp" claim.\n'
+        'The processing of the "exp" claim MUST reject expired tokens.\n'
+    )
+    request, _chunk = make_request(text, path="specs/rfc7519_excerpt.txt")
+    payload = {
+        "entities": [
+            {
+                "local_id": "jwt",
+                "name": "JSON Web Token",
+                "kind": "concept",
+                "mentions": [{"surface_form": "JSON Web Token (JWT)", "quote": 'A JSON Web Token (JWT) carries the "exp" claim.'}],
+                "aliases": [],
+            },
+            {
+                "local_id": "exp",
+                "name": "exp claim",
+                "kind": "concept",
+                "mentions": [{"surface_form": '"exp" claim', "quote": 'The processing of the "exp" claim MUST reject expired tokens.'}],
+                "aliases": [],
+            },
+        ],
+        "relations": [
+            {
+                "subject_local_id": "jwt",
+                "predicate": "CONTAINS",
+                "object_local_id": "exp",
+                "polarity": "positive",
+                "qualifiers": {},
+                "confidence": 0.9,
+                "evidence": [{"surface_form": '"exp" claim', "quote": 'A JSON Web Token (JWT) carries the "exp" claim.'}],
+            }
+        ],
+    }
+    result = await KnowledgeExtractor(
+        QueueProvider([payload]),
+        corpus_id=CORPUS_ID,
+        normative_source_ids={request.document.source_id},
+    ).extract(request)
+    assert len(result.entities) == 2
+    assert len(result.relations) == 1
+    assert result.rejected_items == []

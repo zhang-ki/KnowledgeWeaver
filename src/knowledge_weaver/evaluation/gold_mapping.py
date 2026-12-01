@@ -35,6 +35,7 @@ from knowledge_weaver.models.contracts import (
     Mention,
     Provenance,
     ProvenanceMethod,
+    PythonLocator,
     Relation,
     RelationPredicate,
     Source,
@@ -227,8 +228,23 @@ def _span_candidates(
         for chunk in chunks_by_document.get(document.id, ()):
             if not chunk.is_leaf:
                 continue
-            for local_start in _quote_occurrences(chunk.text, gold.quote):
-                local_end = local_start + len(gold.quote)
+            occurrences: list[tuple[int, int, int]] = [
+                (local_start, local_start + len(gold.quote), 0)
+                for local_start in _quote_occurrences(chunk.text, gold.quote)
+            ]
+            # Python AST leaf chunks begin at node.col_offset while reviewed physical-line
+            # Gold quotes may include the leading horizontal indentation from column 0.
+            if (
+                not occurrences
+                and isinstance(gold.locator, PythonLocator)
+                and gold.quote
+                and gold.quote[0] in {" ", "\t"}
+            ):
+                trimmed_quote = gold.quote.lstrip(" \t")
+                indent_len = len(gold.quote) - len(trimmed_quote)
+                if trimmed_quote and chunk.text.startswith(trimmed_quote):
+                    occurrences.append((0, len(trimmed_quote), indent_len))
+            for local_start, local_end, indent_len in occurrences:
                 for span in chunk.spans:
                     if not (
                         span.chunk_start <= local_start
@@ -236,8 +252,18 @@ def _span_candidates(
                         and _locator_overlaps(gold.locator, span.locator)
                     ):
                         continue
-                    document_start = span.document_start + local_start - span.chunk_start
+                    document_start = span.document_start + local_start - span.chunk_start - indent_len
                     document_end = document_start + len(gold.quote)
+                    if document_start < 0:
+                        continue
+                    if indent_len > 0 and (
+                        local_start != span.chunk_start
+                        or (
+                            document_start > 0
+                            and document.normalized_text[document_start - 1] != "\n"
+                        )
+                    ):
+                        continue
                     if document.normalized_text[document_start:document_end] != gold.quote:
                         continue
                     if txt_coordinates is not None and (
@@ -544,18 +570,65 @@ def _is_direct_callsite_evidence(
 
         if isinstance(node.func, ast.Attribute):
             target_name = node.func.attr
-            if not isinstance(node.func.value, ast.Name) or node.func.value.id not in {"self", "cls"}:
-                continue
-            class_scopes: list[str] = []
-            ancestor = parents.get(id(node))
-            while ancestor is not None:
-                if isinstance(ancestor, ast.ClassDef):
-                    class_scopes.append(ancestor.name)
-                ancestor = parents.get(id(ancestor))
-            if not class_scopes:
-                continue
-            lexical_owner = ".".join([module_name, *reversed(class_scopes)])
-            if expected_object.rsplit(".", 1)[0] != lexical_owner:
+            if isinstance(node.func.value, ast.Name) and node.func.value.id in {"self", "cls"}:
+                class_scopes: list[str] = []
+                ancestor = parents.get(id(node))
+                while ancestor is not None:
+                    if isinstance(ancestor, ast.ClassDef):
+                        class_scopes.append(ancestor.name)
+                    ancestor = parents.get(id(ancestor))
+                if not class_scopes:
+                    continue
+                lexical_owner = ".".join([module_name, *reversed(class_scopes)])
+                if expected_object.rsplit(".", 1)[0] != lexical_owner:
+                    continue
+            elif (
+                isinstance(node.func.value, ast.Attribute)
+                and isinstance(node.func.value.value, ast.Name)
+                and node.func.value.value.id in {"self", "cls"}
+            ):
+                # Support statically bound self.<attr>.<method>() where enclosing class __init__
+                # binds self.<attr> = <ExpectedClass>(...) matching expected_object's class name.
+                attr_name = node.func.value.attr
+                enclosing_class: ast.ClassDef | None = None
+                ancestor = parents.get(id(node))
+                while ancestor is not None:
+                    if isinstance(ancestor, ast.ClassDef):
+                        enclosing_class = ancestor
+                        break
+                    ancestor = parents.get(id(ancestor))
+                if enclosing_class is None:
+                    continue
+                expected_parts = expected_object.rsplit(".", 2)
+                if len(expected_parts) < 2:
+                    continue
+                expected_class_name = expected_parts[-2]
+                bound_class_matched = False
+                for body_item in enclosing_class.body:
+                    if not isinstance(body_item, ast.FunctionDef) or body_item.name != "__init__":
+                        continue
+                    for stmt in ast.walk(body_item):
+                        if not isinstance(stmt, ast.Assign) or not isinstance(stmt.value, ast.Call):
+                            continue
+                        ctor_name: str | None = None
+                        if isinstance(stmt.value.func, ast.Name):
+                            ctor_name = stmt.value.func.id
+                        elif isinstance(stmt.value.func, ast.Attribute):
+                            ctor_name = stmt.value.func.attr
+                        if ctor_name != expected_class_name:
+                            continue
+                        for target in stmt.targets:
+                            if (
+                                isinstance(target, ast.Attribute)
+                                and isinstance(target.value, ast.Name)
+                                and target.value.id == "self"
+                                and target.attr == attr_name
+                            ):
+                                bound_class_matched = True
+                                break
+                if not bound_class_matched:
+                    continue
+            else:
                 continue
         elif isinstance(node.func, ast.Name):
             target_name = node.func.id

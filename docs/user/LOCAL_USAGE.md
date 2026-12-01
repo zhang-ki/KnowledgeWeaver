@@ -2,78 +2,106 @@
 
 ## 1. 架构与服务边界
 
-KnowledgeWeaver 本地产品由三部分组成（均绑定 `127.0.0.1` 回环地址）：
-- **数据服务 (Docker Compose)**: PostgreSQL (`127.0.0.1:55432`) 与 Qdrant (`127.0.0.1:56333`)，配置见 `infra/compose.yaml`。
-- **FastAPI 本地服务 (`kw serve`)**: 默认监听 `http://127.0.0.1:8000`，提供 `/healthz`、`/readyz` 及 `/v1/*` 能力。
-- **Streamlit 本地 UI (`kw ui`)** 与 **CLI (`kw`)**: 均通过 `KW_API_URL` 调用 FastAPI `/v1/*` 接口。
+KnowledgeWeaver 本地产品由以下组件组成（均仅绑定 `127.0.0.1` 回环地址）：
+- **数据服务 (Docker Compose)**：PostgreSQL (`127.0.0.1:55432`) 与 Qdrant (`127.0.0.1:56333`)，配置见 `infra/compose.yaml`。
+- **本地模型服务 (`llama-server.exe`，可选自动拉起)**：
+  - 对话模型 Qwen3.5-4B：`http://127.0.0.1:56337/v1/chat/completions`（alias `qwen3.5-4b-local`）
+  - 向量模型 Qwen3-Embedding-0.6B：`http://127.0.0.1:56338/v1`（alias `kw-acceptance-embedding`）
+- **FastAPI 本地服务 (`kw serve`)**：默认监听 `http://127.0.0.1:8000`（支持 `--port` / `-ApiPort` 指定，如联调验收端口 `18082`），提供 `/healthz`、`/readyz` 及 `/v1/*` 能力。联合运行默认启用 `KW_MULTI_CORPUS=true` 多空间严格隔离（不存在的 `corpus_id` 返回 `404 MISSING_REFERENCE`，绝不回退默认库）。
+- **Streamlit 本地 UI (`kw ui`)** 与 **CLI (`kw`)**：均通过 `KW_API_URL` 调用 FastAPI `/v1/*` 接口（UI 来源导入按钮为 `Ingest` / `Check Job`）。
+- **RabbitMQ 联调桥接 (`kw mq-bridge`)**：与 KnowSphere 通过 `kw-external-v1` 契约联动，处理受控文件同步（`RESOURCE_UPLOADED` → SHA-256 校验 → 暂存 → 自动入库 → 记录 `ks_source_map.json`）以及 fail-closed 知识库范围问答（`PLATFORM_TASK_SUBMITTED` / `TASK_DISPATCHED`）与引用元数据回填。
 
 > [!NOTE]
-> 当前本地 Agent 默认使用 `policy=fixed`（或显式 `rule`），未加载训练后的 SEGR 权重。正式 Gold G3 与研究 Benchmark 评测状态仍为 `DEFERRED` / `BLOCKED`，产品交付状态为 `PRODUCT_READY_WITH_G3_DEFERRED`。
+> 当前本地 Agent 默认使用 `policy=fixed`（或显式 `rule`），未加载训练后的 SEGR 权重。正式 Gold G3 与研究 Benchmark 评测状态仍为 `DEFERRED` / `BLOCKED`，产品交付状态为 `PRODUCT_READY_WITH_G3_DEFERRED`。KS ↔ KW 联合业务验收已于 2026-12-01 通过 4/4 全绿独立复核（`run_tag = 28ef0dde`）。
 
 ## 2. 必需环境变量
 
-使用下方一键脚本时，环境变量会自动从 `D:\agent\KnowledgeWeaver\.kw\secrets\compose.env`、可选的 `D:\agent\KnowledgeWeaver\.kw\secrets\local.env`（模板见 `D:\agent\KnowledgeWeaver\scripts\local.env.example`）以及 `D:\agent\KnowSphere\.env` 自动装配，无需手工逐条设置。若手动运行 `kw` CLI，关键变量如下：
+使用下方一键脚本时，环境变量会自动从 `D:\agent\KnowledgeWeaver\.kw\secrets\compose.env`、可选的 `D:\agent\KnowledgeWeaver\.kw\secrets\local.env`（模板见 `scripts/local.env.example`）以及 `D:\agent\KnowSphere\.env` / `D:\agent\KnowSphere\var\internal_sync_token` 自动装配，无需手工逐条设置。若手动运行 `kw` CLI，关键变量如下：
 
 ```powershell
 $env:KW_DATABASE_URL = "postgresql://kw:<password>@127.0.0.1:55432/knowledgeweaver"
 $env:KW_DATA_DIR = "D:\agent\KnowledgeWeaver\.kw\product_data"
-$env:KW_ALLOWED_ROOTS = "D:\agent\KnowledgeWeaver\my_docs"
-$env:KW_CORPUS_ID = "02f86e70-2d2e-4142-9389-3c1ac0b9bd86"
-# 可选（启用 Dense 检索与本地 Q&A）
+$env:KW_MULTI_CORPUS = "true"
+$env:KW_ALLOWED_ROOTS = "D:\agent\KnowledgeWeaver\my_docs;D:\agent\KnowledgeWeaver\.kw\ks_sync_staging"
+$env:KW_SYNC_STAGING_ROOT = "D:\agent\KnowledgeWeaver\.kw\ks_sync_staging"
+$env:KW_KS_SOURCE_MAP_PATH = "D:\agent\KnowledgeWeaver\.kw\ks_sync_staging\ks_source_map.json"
+# 单语料库模式可选默认 corpus UUID（多空间模式按请求中 corpus_id 路由）
+# $env:KW_CORPUS_ID = "02f86e70-2d2e-4142-9389-3c1ac0b9bd86"
+
+# Dense 检索与本地 Q&A（本机 llama-server 默认端口）
 $env:KW_QDRANT_URL = "http://127.0.0.1:56333"
 $env:KW_QDRANT_API_KEY = "<local-qdrant-key>"
-$env:KW_EMBEDDING_BASE_URL = "http://127.0.0.1:11434/v1"
-$env:KW_EMBEDDING_MODEL = "qwen3-embedding"
-$env:KW_LOCAL_CHAT_URL = "http://127.0.0.1:11434/v1/chat/completions"
-$env:KW_LOCAL_CHAT_MODEL = "qwen3"
+$env:KW_EMBEDDING_BASE_URL = "http://127.0.0.1:56338/v1"
+$env:KW_EMBEDDING_MODEL = "kw-acceptance-embedding"
+$env:KW_LOCAL_CHAT_URL = "http://127.0.0.1:56337/v1/chat/completions"
+$env:KW_LOCAL_CHAT_MODEL = "qwen3.5-4b-local"
+
+# 与 KnowSphere 联调运行 kw mq-bridge 时
+$env:KW_RABBITMQ_URL = "amqp://<user>:<pass>@127.0.0.1:5672/%2F"
+$env:KW_KS_INTERNAL_API_URL = "http://127.0.0.1:8080"
+$env:KW_KS_INTERNAL_SYNC_TOKEN = "<shared-internal-token>"
 ```
 
 ## 3. 启动命令
 
-### 一键启动 / 停止（统一入口均位于 `D:\agent\`，自动拉起 Docker Desktop 与容器）
+### 一键启动 / 停止（完整脚本与端口清单见 `D:\agent\KnowSphere\scripts\README.md`）
+
 ```powershell
-# 一键联合启动（位于 KnowSphere 目录：KS + KW + MQ Bridge + 全部容器）
+# 一键联合启动（KS + KW + 本地 llama-server 模型 + MQ Bridge + 全部容器）
 D:\agent\KnowSphere\scripts\start-all.ps1
 
-# 仅一键启动 KnowSphere（位于 KnowSphere 目录）
-D:\agent\KnowSphere\scripts\start-ks.ps1
-
-# 仅一键启动 KnowledgeWeaver（位于 KnowledgeWeaver 目录）
+# 仅一键启动 KnowledgeWeaver（自动检测/拉起 PG/Qdrant 容器、本地模型、FastAPI、Streamlit UI 与 MQ Bridge）
 D:\agent\KnowledgeWeaver\scripts\start-kw.ps1
+D:\agent\KnowledgeWeaver\scripts\start-kw.ps1 -Restart
+D:\agent\KnowledgeWeaver\scripts\start-kw.ps1 -ApiPort 18082 -NoUi -WithMqBridge
+D:\agent\KnowledgeWeaver\scripts\start-kw.ps1 -NoLocalModels
 
 # 一键停止（保留所有数据库与存储卷数据）
-D:\agent\KnowSphere\scripts\stop-all.ps1                   # 联合停止全部服务与容器
-D:\agent\KnowSphere\scripts\stop-ks.ps1                    # 仅停止 KS 容器
-D:\agent\KnowledgeWeaver\scripts\stop-kw.ps1               # 仅停止 KW 进程（加 -StopContainers 同时停容器）
+D:\agent\KnowSphere\scripts\stop-all.ps1                                 # 联合停止全部服务与容器（加 -StopModels 同时停本地模型）
+D:\agent\KnowledgeWeaver\scripts\stop-kw.ps1 -ForceAll                   # 停止 KW 进程
+D:\agent\KnowledgeWeaver\scripts\stop-kw.ps1 -StopContainers -StopModels # 同时停止 KW 容器与本地模型
 ```
 
-### 轻量前台脚本（不含容器拉起）
+### 轻量前台脚本（不含容器与模型拉起）
+
 ```powershell
 # 同时在前台启动 FastAPI (8000) 和 Streamlit UI (8501)
-.\infra\start-local.ps1 -Mode all
+.\infra\start-local.ps1 -Mode all -PythonExe D:\agent\KnowledgeWeaver\.venv\Scripts\python.exe
 
 # 仅检查环境与就绪度
-.\infra\start-local.ps1 -Mode doctor
+.\infra\start-local.ps1 -Mode doctor -PythonExe D:\agent\KnowledgeWeaver\.venv\Scripts\python.exe
 ```
 
-### 使用 `kw` CLI
+### 使用 `kw` CLI（Python 虚拟环境位于 `D:\agent\KnowledgeWeaver\.venv`）
+
 ```powershell
-kw doctor
-kw serve --port 8000
-kw ui --port 8501 --api-url http://127.0.0.1:8000
+$py = "D:\agent\KnowledgeWeaver\.venv\Scripts\python.exe"
+& $py -m knowledge_weaver.cli doctor
+& $py -m knowledge_weaver.cli serve --port 8000
+& $py -m knowledge_weaver.cli ui --port 8501 --api-url http://127.0.0.1:8000
+& $py -m knowledge_weaver.cli mq-bridge --api-url http://127.0.0.1:8000
 
 # 知识源导入与检索
-kw ingest --path D:\path\to\repo --kind python_repo --display-name "Sample Repo"
-kw search "authentication token" --channel hybrid --top-k 10
-kw investigate "How does token validation work?" --policy fixed --max-steps 6
-kw investigation-status <run_id>
-kw evaluate
+& $py -m knowledge_weaver.cli ingest --path D:\path\to\repo --kind python_repo --display-name "Sample Repo"
+& $py -m knowledge_weaver.cli search "authentication token" --channel hybrid --top-k 10
+& $py -m knowledge_weaver.cli investigate "How does token validation work?" --policy fixed --max-steps 6
+& $py -m knowledge_weaver.cli investigation-status <run_id>
+& $py -m knowledge_weaver.cli evaluate
 ```
 
-## 4. FastAPI 接口一览
+## 4. 本地测试与核验命令（纯 D 盘）
+
+```powershell
+Set-Location D:\codex\1190\KnowledgeWeaver
+& D:\agent\KnowledgeWeaver\.venv\Scripts\ruff.exe check src tests
+& D:\agent\KnowledgeWeaver\.venv\Scripts\python.exe -m pytest tests/b08 tests/e2e -q
+& D:\agent\KnowledgeWeaver\.venv\Scripts\python.exe -m pytest tests -m "not live_model" -q
+```
+
+## 5. FastAPI 接口一览
 
 - `GET /healthz`, `GET /readyz`
-- `POST /v1/sources`, `GET /v1/sources`, `DELETE /v1/sources/{source_id}`
+- `POST /v1/sources`, `GET /v1/sources`（支持 `?corpus_id=...`）, `DELETE /v1/sources/{source_id}`
 - `POST /v1/ingestions`, `GET /v1/jobs/{job_id}`
 - `POST /v1/retrievals`
 - `POST /v1/investigations`, `GET /v1/investigations/{run_id}`

@@ -116,6 +116,7 @@ class KnowledgeExtractor(ExtractorPort):
         normative_source_ids: set[str] | frozenset[str] | None = None,
         timeout_seconds: float = 30.0,
         max_schema_repairs: int = 1,
+        max_concurrency: int = 1,
         _python_source_index: _PythonSourceIndex | None = None,
         _python_source_version_id: str | None = None,
     ) -> None:
@@ -131,6 +132,7 @@ class KnowledgeExtractor(ExtractorPort):
         self.normative_source_ids = frozenset(normative_source_ids or ())
         self.timeout_seconds = timeout_seconds
         self.max_schema_repairs = max_schema_repairs
+        self.max_concurrency = max_concurrency
         self._python_source_index = _python_source_index
         self._python_source_version_id = _python_source_version_id
 
@@ -169,6 +171,7 @@ class KnowledgeExtractor(ExtractorPort):
             timeout_seconds=self.timeout_seconds,
             max_schema_repairs=self.max_schema_repairs,
             normative_specification=normative_specification,
+            max_concurrency=self.max_concurrency,
         )
         result = await extractor.extract(request)
         observation = _observation(

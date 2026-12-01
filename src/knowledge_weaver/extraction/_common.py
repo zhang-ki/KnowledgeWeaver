@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import bisect
+import re
 import unicodedata
 from collections.abc import Iterable
 from typing import Any
@@ -282,7 +283,7 @@ class ExtractionBuilder:
     ) -> tuple[Evidence | None, str | None]:
         if not quote:
             return None, "empty_quote"
-        offsets: dict[int, tuple[int, Any]] = {}
+        offsets: dict[int, tuple[int, int, Any]] = {}
         search_from = 0
         while True:
             position = chunk.text.find(quote, search_from)
@@ -292,24 +293,44 @@ class ExtractionBuilder:
             for span in chunk.spans:
                 if span.chunk_start <= position and end <= span.chunk_end:
                     document_start = span.document_start + position - span.chunk_start
-                    document_end = document_start + len(quote)
+                    document_end = document_start + (end - position)
                     if (
                         document_end <= span.document_end
                         and self.document.normalized_text[document_start:document_end] == quote
                     ):
-                        offsets.setdefault(document_start, (position, span))
+                        offsets.setdefault(document_start, (position, end, span))
             search_from = position + 1
+        # Hard-wrapped specifications (e.g., 72-col RFC .txt) split sentences across lines with
+        # indentation. When exact substring search fails, align verbatim non-whitespace tokens
+        # across internal whitespace runs and materialize the exact verbatim source slice.
+        if not offsets:
+            tokens = quote.split()
+            if len(tokens) >= 2:
+                pattern = re.compile(r"\s+".join(re.escape(token) for token in tokens))
+                for match in pattern.finditer(chunk.text):
+                    position, end = match.start(), match.end()
+                    raw_slice = chunk.text[position:end]
+                    for span in chunk.spans:
+                        if span.chunk_start <= position and end <= span.chunk_end:
+                            document_start = span.document_start + position - span.chunk_start
+                            document_end = document_start + (end - position)
+                            if (
+                                document_end <= span.document_end
+                                and self.document.normalized_text[document_start:document_end]
+                                == raw_slice
+                            ):
+                                offsets.setdefault(document_start, (position, end, span))
         if not offsets:
             return None, "quote_not_in_source_span"
         if len(offsets) > 1:
             return None, "ambiguous_quote"
-        document_start, (position, span) = next(iter(offsets.items()))
+        document_start, (position, end, span) = next(iter(offsets.items()))
         evidence = self._make_evidence(
             chunk,
             position,
-            position + len(quote),
+            end,
             document_start,
-            document_start + len(quote),
+            document_start + (end - position),
             span,
             provenance,
         )

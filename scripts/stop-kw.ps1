@@ -1,14 +1,16 @@
 ﻿<#
 .SYNOPSIS
-  一键停止 KnowledgeWeaver 本地服务（FastAPI / Streamlit UI / MQ Bridge），可选停止 KW Docker 容器。
+  一键停止 KnowledgeWeaver 本地服务（FastAPI / Streamlit UI / MQ Bridge），可选停止 KW Docker 容器与本地模型服务。
 .EXAMPLE
   D:\agent\KnowledgeWeaver\scripts\stop-kw.ps1
   D:\agent\KnowledgeWeaver\scripts\stop-kw.ps1 -StopContainers
+  D:\agent\KnowledgeWeaver\scripts\stop-kw.ps1 -StopContainers -StopModels -ForceAll
 #>
 [CmdletBinding()]
 param(
     [string]$KwSourceDir = "",
     [switch]$StopContainers,
+    [switch]$StopModels,
     [switch]$ForceAll
 )
 
@@ -31,15 +33,32 @@ function Stop-ProcessTree {
 }
 
 $savedSourceDir = ""
+$preservedChatPid = $null
+$preservedEmbedPid = $null
+
 if (Test-Path $PidFile) {
     try {
         $pids = Get-Content $PidFile -Raw | ConvertFrom-Json
         if ($pids.kw_source_dir) { $savedSourceDir = $pids.kw_source_dir }
-        foreach ($entry in @(
+        $stopEntries = @(
             @{ Name = "mq-bridge"; Pid = $pids.bridge_pid },
             @{ Name = "ui";        Pid = $pids.ui_pid },
             @{ Name = "api";       Pid = $pids.api_pid }
-        )) {
+        )
+        if ($StopModels) {
+            $stopEntries += @(
+                @{ Name = "llama-chat";  Pid = $pids.llama_chat_pid },
+                @{ Name = "llama-embed"; Pid = $pids.llama_embed_pid }
+            )
+        } else {
+            if ($pids.llama_chat_pid -and (Get-Process -Id $pids.llama_chat_pid -ErrorAction SilentlyContinue)) {
+                $preservedChatPid = $pids.llama_chat_pid
+            }
+            if ($pids.llama_embed_pid -and (Get-Process -Id $pids.llama_embed_pid -ErrorAction SilentlyContinue)) {
+                $preservedEmbedPid = $pids.llama_embed_pid
+            }
+        }
+        foreach ($entry in $stopEntries) {
             if ($entry.Pid) {
                 $proc = Get-Process -Id $entry.Pid -ErrorAction SilentlyContinue
                 if ($proc) {
@@ -51,7 +70,20 @@ if (Test-Path $PidFile) {
     } catch {
         Write-Warning "[KW] 读取 PID 文件失败: $_"
     }
-    Remove-Item -Path $PidFile -Force -ErrorAction SilentlyContinue
+    if ($preservedChatPid -or $preservedEmbedPid) {
+        [ordered]@{
+            stopped_at      = (Get-Date).ToString("o")
+            kw_home         = $KwHome
+            kw_source_dir   = $savedSourceDir
+            llama_chat_pid  = $preservedChatPid
+            llama_embed_pid = $preservedEmbedPid
+            api_pid         = $null
+            ui_pid          = $null
+            bridge_pid      = $null
+        } | ConvertTo-Json | Set-Content -Path $PidFile -Encoding UTF8
+    } else {
+        Remove-Item -Path $PidFile -Force -ErrorAction SilentlyContinue
+    }
 }
 
 if ($ForceAll) {
@@ -60,6 +92,14 @@ if ($ForceAll) {
     foreach ($s in $strays) {
         Stop-ProcessTree -ParentPid $s.ProcessId
         Write-Host "[KW] 已强制清理残留进程 PID=$($s.ProcessId)。"
+    }
+    if ($StopModels) {
+        $llamaStrays = Get-CimInstance Win32_Process -Filter "Name='llama-server.exe'" -ErrorAction SilentlyContinue |
+            Where-Object { $_.CommandLine -match "D:\\agent\\models\\" }
+        foreach ($ls in $llamaStrays) {
+            Stop-ProcessTree -ParentPid $ls.ProcessId
+            Write-Host "[KW] 已清理本地模型进程 PID=$($ls.ProcessId)。"
+        }
     }
 }
 
@@ -76,6 +116,7 @@ if ($StopContainers) {
 
         $composeEnvFile = @(
             (Join-Path $KwHome ".kw\secrets\compose.env"),
+            "D:\agent\KnowledgeWeaver\.kw\secrets\compose.env",
             "D:\codex\1190\KnowledgeWeaver\.kw\secrets\compose.env"
         ) | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
 

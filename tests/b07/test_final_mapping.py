@@ -2209,3 +2209,211 @@ def test_semantic_fallback_rejects_persisted_non_endpoint_entity_drift() -> None
             generation=malformed_generation,
             dataset_sha256="a" * 64,
         )
+
+
+def test_direct_callsite_evidence_supports_statically_bound_self_attribute_calls() -> None:
+    from knowledge_weaver.evaluation.gold_mapping import _is_direct_callsite_evidence
+
+    python_path = "sources/repositories/pyjwt/api_jwt.py"
+    module_name = "sources.repositories.pyjwt.api_jwt"
+    subject_name = f"{module_name}.PyJWT.decode_complete"
+    object_name = "sources.repositories.pyjwt.api_jws.PyJWS.decode_complete"
+    statement = "decoded = self._jws.decode_complete(token)"
+
+    bound_text = (
+        "class PyJWT:\n"
+        "    def __init__(self):\n"
+        "        self._jws = PyJWS()\n"
+        "\n"
+        "    def decode_complete(self, token):\n"
+        f"        {statement}\n"
+        "        return decoded\n"
+    )
+    wrong_class_text = bound_text.replace("PyJWS()", "OtherJWS()")
+    unbound_text = (
+        "class PyJWT:\n"
+        "    def decode_complete(self, token):\n"
+        f"        {statement}\n"
+        "        return decoded\n"
+    )
+
+    template = _expected_data_relation()
+    expectation = template.model_copy(
+        update={
+            "predicate": RelationPredicate.CALLS,
+            "subject": template.subject.model_copy(
+                update={
+                    "relative_path": python_path,
+                    "qualified_symbol": subject_name,
+                    "entity_kind": EntityKind.function,
+                }
+            ),
+            "object": template.object.model_copy(
+                update={
+                    "relative_path": "sources/repositories/pyjwt/api_jws.py",
+                    "qualified_symbol": object_name,
+                    "entity_kind": EntityKind.function,
+                }
+            ),
+        }
+    )
+
+    def check(text: str) -> bool:
+        start = text.index(statement)
+        end = start + len(statement)
+        line_number = text.count("\n", 0, start) + 1
+        line_start = text.rfind("\n", 0, start) + 1
+        document = Document(
+            id=DOCUMENT_ID,
+            source_id=SOURCE_ID,
+            relative_path=python_path,
+            raw_hash=hashlib.sha256(text.encode("utf-8")).hexdigest(),
+            parser_fingerprint="synthetic-parser-v1",
+            normalized_text=text,
+        )
+        evidence = Evidence(
+            id=EVIDENCE_TWO_ID,
+            chunk_id=CHUNK_ONE_ID,
+            start=start,
+            end=end,
+            quote=statement,
+            locator=PythonLocator(
+                path=python_path,
+                line_start=line_number,
+                line_end=line_number,
+                qualname="PyJWT.decode_complete",
+                col_start=start - line_start,
+                col_end=end - line_start,
+            ),
+            provenance_id=PROVENANCE_ID,
+        )
+        return _is_direct_callsite_evidence(evidence, document, start, end, expectation)
+
+    assert check(bound_text) is True
+    assert check(wrong_class_text) is False
+    assert check(unbound_text) is False
+
+
+def test_python_ast_leaf_chunk_maps_physical_line_indented_gold_quote() -> None:
+    text = (
+        "class PyJWS:\n"
+        "    def decode_complete(self, token):\n"
+        "        # accepted evidence.\n"
+        "        return token"
+    )
+    python_path = "sources/repositories/pyjwt/api_jws.py"
+    physical_quote = (
+        "    def decode_complete(self, token):\n"
+        "        # accepted evidence.\n"
+        "        return token"
+    )
+    ast_chunk_text = physical_quote.lstrip(" ")
+    ast_start = text.index(ast_chunk_text)
+    ast_end = ast_start + len(ast_chunk_text)
+
+    prepared, source, document, _chunks, _evidence, _relations = _fixture(
+        text, overlap=False, include_path=False
+    )
+    locator = PythonLocator(
+        path=python_path,
+        line_start=2,
+        line_end=4,
+        qualname="PyJWS.decode_complete",
+    )
+    template = prepared.case.gold[0]
+    gold_item = template.model_copy(
+        update={
+            "source_path": python_path,
+            "locator": locator,
+            "quote": physical_quote,
+        }
+    )
+    case = prepared.case.model_copy(update={"gold": [gold_item]})
+    quote_hash = hashlib.sha256(physical_quote.encode("utf-8")).hexdigest()
+    review_digest = human_review_digest(
+        case,
+        prepared.source_ids,
+        [quote_hash],
+        prepared.human_review.reviewer_id,
+        prepared.human_review.reviewed_at,
+        prepared.human_review.checklist,
+        [],
+        prepared.source_record_sha256,
+    )
+    prepared = PreparedBenchmarkCase(
+        case=case,
+        source_ids=prepared.source_ids,
+        source_record_sha256=prepared.source_record_sha256,
+        gold_quote_sha256=[quote_hash],
+        gold_paths=[],
+        human_review=prepared.human_review.model_copy(
+            update={"reviewed_record_sha256": review_digest}
+        ),
+    )
+    source = source.model_copy(
+        update={"kind": SourceKind.python_repo, "source_path": python_path}
+    )
+    document = document.model_copy(update={"relative_path": python_path})
+    leaf_chunk = Chunk(
+        id=CHUNK_ONE_ID,
+        document_id=document.id,
+        is_leaf=True,
+        text=ast_chunk_text,
+        text_hash=hashlib.sha256(ast_chunk_text.encode("utf-8")).hexdigest(),
+        spans=[
+            ChunkSpan(
+                chunk_start=0,
+                chunk_end=len(ast_chunk_text),
+                document_start=ast_start,
+                document_end=ast_end,
+                locator=locator,
+            )
+        ],
+        structure_type=StructureType.paragraph,
+        qualname="PyJWS.decode_complete",
+        chunker_fingerprint="synthetic-chunker-v1",
+    )
+    leaf_evidence = Evidence(
+        id=EVIDENCE_ONE_ID,
+        chunk_id=leaf_chunk.id,
+        start=0,
+        end=len(ast_chunk_text),
+        quote=ast_chunk_text,
+        locator=locator,
+        provenance_id=PROVENANCE_ID,
+    )
+
+    report = _map((prepared, source, document, [leaf_chunk], [leaf_evidence], []))
+    assert report.ready is True
+    assert report.span_mappings[0].status is GoldMappingStatus.mapped
+    assert report.span_mappings[0].chunk_ids == (CHUNK_ONE_ID,)
+    assert report.span_mappings[0].evidence_ids == (EVIDENCE_ONE_ID,)
+
+    # Wrong indentation (2 spaces instead of 4) must still fail closed.
+    wrong_indent_quote = "  " + ast_chunk_text
+    wrong_gold = gold_item.model_copy(update={"quote": wrong_indent_quote})
+    wrong_case = case.model_copy(update={"gold": [wrong_gold]})
+    wrong_qhash = hashlib.sha256(wrong_indent_quote.encode("utf-8")).hexdigest()
+    wrong_digest = human_review_digest(
+        wrong_case,
+        prepared.source_ids,
+        [wrong_qhash],
+        prepared.human_review.reviewer_id,
+        prepared.human_review.reviewed_at,
+        prepared.human_review.checklist,
+        [],
+        prepared.source_record_sha256,
+    )
+    wrong_prepared = PreparedBenchmarkCase(
+        case=wrong_case,
+        source_ids=prepared.source_ids,
+        source_record_sha256=prepared.source_record_sha256,
+        gold_quote_sha256=[wrong_qhash],
+        gold_paths=[],
+        human_review=prepared.human_review.model_copy(
+            update={"reviewed_record_sha256": wrong_digest}
+        ),
+    )
+    wrong_report = _map((wrong_prepared, source, document, [leaf_chunk], [leaf_evidence], []))
+    assert wrong_report.ready is False
+    assert wrong_report.span_mappings[0].status is GoldMappingStatus.unmapped

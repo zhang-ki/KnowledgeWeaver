@@ -87,11 +87,23 @@ class KwApiClient:
     def readyz(self) -> dict[str, Any]:
         return self._request_dict("GET", "/readyz")
 
-    def list_sources(self) -> list[dict[str, Any]]:
-        return self._request_list("GET", "/v1/sources")
+    def list_sources(self, *, corpus_id: str | None = None) -> list[dict[str, Any]]:
+        params: dict[str, str] = {}
+        if corpus_id:
+            params["corpus_id"] = corpus_id
+        return self._request_list("GET", "/v1/sources", params=params or None)
 
-    def register_source(self, *, path: str, kind: str, display_name: str | None = None) -> dict[str, Any]:
+    def register_source(
+        self,
+        *,
+        path: str,
+        kind: str,
+        display_name: str | None = None,
+        corpus_id: str | None = None,
+    ) -> dict[str, Any]:
         payload: dict[str, Any] = {"path": path, "kind": kind}
+        if corpus_id and corpus_id.strip():
+            payload["corpus_id"] = corpus_id.strip()
         if display_name and display_name.strip():
             payload["display_name"] = display_name.strip()
         return self._request_dict("POST", "/v1/sources", json=payload)

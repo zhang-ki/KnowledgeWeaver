@@ -14,6 +14,7 @@ class ApiModel(BaseModel):
 class SourceCreate(ApiModel):
     path: str = Field(min_length=1, max_length=2048)
     kind: SourceKind
+    corpus_id: str | None = None
     display_name: str | None = Field(default=None, max_length=120)
     license: str | None = Field(default=None, max_length=500)
 

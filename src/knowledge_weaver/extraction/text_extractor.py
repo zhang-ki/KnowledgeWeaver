@@ -137,11 +137,37 @@ def _error_category(error: ValidationError) -> str:
     return str(error_type).replace(".", "_")[:80]
 
 
+def _name_evidenced_by_surface(canonical_name: str, surface_form: str) -> bool:
+    norm_name = normalize_surface(canonical_name)
+    norm_surface = normalize_surface(surface_form)
+    if norm_name == norm_surface:
+        return True
+    if not norm_name:
+        return False
+    # Allow canonical names embedded verbatim inside a parenthetical/qualified or quoted surface
+    # form (e.g., name="JSON Web Token" in "JSON Web Token (JWT)", or name="exp claim" in '"exp" claim').
+    dequoted_name = " ".join(norm_name.replace('"', "").replace("'", "").split())
+    dequoted_surface = " ".join(norm_surface.replace('"', "").replace("'", "").split())
+    if not dequoted_name:
+        return False
+    return (
+        re.search(rf"(?<!\w){re.escape(norm_name)}(?!\w)", norm_surface) is not None
+        or re.search(rf"(?<!\w){re.escape(dequoted_name)}(?!\w)", dequoted_surface) is not None
+    )
+
+
+def _contains_text(needle: str, haystack: str) -> bool:
+    if needle in haystack:
+        return True
+    needle_norm = " ".join(needle.split())
+    return bool(needle_norm) and needle_norm in " ".join(haystack.split())
+
+
 def _valid_surface(quote: _QuoteCandidate) -> bool:
     return (
         quote.surface_form == quote.surface_form.strip()
         and quote.quote == quote.quote.strip()
-        and quote.surface_form in quote.quote
+        and _contains_text(quote.surface_form, quote.quote)
     )
 
 
@@ -204,18 +230,18 @@ def _normative_qualifiers_match_quote(qualifiers: dict[str, Any], quote: str) ->
     if isinstance(conditions, str):
         conditions = [conditions]
     if not isinstance(conditions, list) or not all(
-        isinstance(condition, str) and condition and condition in quote
+        isinstance(condition, str) and condition and _contains_text(condition, quote)
         for condition in conditions
     ):
         return False
     condition = qualifiers.get("condition")
     if condition is not None and not (
-        isinstance(condition, str) and condition and condition in quote
+        isinstance(condition, str) and condition and _contains_text(condition, quote)
     ):
         return False
     outcome_branch = qualifiers.get("outcome_branch")
     if outcome_branch is not None and not (
-        isinstance(outcome_branch, str) and outcome_branch and outcome_branch in quote
+        isinstance(outcome_branch, str) and outcome_branch and _contains_text(outcome_branch, quote)
     ):
         return False
     guard = qualifiers.get("guard")
@@ -227,7 +253,11 @@ def _normative_qualifiers_match_quote(qualifiers: dict[str, Any], quote: str) ->
                 return False
             branch_condition = branch.get("condition")
             branch_name = branch.get("branch")
-            if not isinstance(branch_condition, str) or not branch_condition or branch_condition not in quote:
+            if (
+                not isinstance(branch_condition, str)
+                or not branch_condition
+                or not _contains_text(branch_condition, quote)
+            ):
                 return False
             if branch_name not in {"true", "false", "then", "else"}:
                 return False
@@ -245,16 +275,20 @@ class StructuredTextExtractor:
         timeout_seconds: float = 30.0,
         max_schema_repairs: int = 1,
         normative_specification: bool = False,
+        max_concurrency: int = 1,
     ) -> None:
         if timeout_seconds <= 0:
             raise ValueError("timeout_seconds must be positive")
         if max_schema_repairs not in {0, 1}:
             raise ValueError("max_schema_repairs must be 0 or 1")
+        if max_concurrency < 1:
+            raise ValueError("max_concurrency must be at least 1")
         self.provider = provider
         self.corpus_id = corpus_id
         self.timeout_seconds = timeout_seconds
         self.max_schema_repairs = max_schema_repairs
         self.normative_specification = normative_specification
+        self.max_concurrency = max_concurrency
 
     async def extract(self, request: ExtractionRequest) -> ExtractionResult:
         builder = ExtractionBuilder(request, corpus_id=self.corpus_id)
@@ -276,8 +310,17 @@ class StructuredTextExtractor:
             if self.normative_specification
             else ProvenanceMethod.LLM_EXTRACTED
         )
-        for chunk in builder.chunks:
-            await self._extract_chunk(request, chunk, builder, provenance)
+        if self.max_concurrency == 1 or len(builder.chunks) <= 1:
+            for chunk in builder.chunks:
+                await self._extract_chunk(request, chunk, builder, provenance)
+        else:
+            semaphore = asyncio.Semaphore(self.max_concurrency)
+
+            async def _bounded(chunk: Chunk) -> None:
+                async with semaphore:
+                    await self._extract_chunk(request, chunk, builder, provenance)
+
+            await asyncio.gather(*(_bounded(chunk) for chunk in builder.chunks))
         return builder.result()
 
     async def _extract_chunk(
@@ -446,7 +489,7 @@ class StructuredTextExtractor:
                         chunk=chunk,
                     )
                     continue
-                if normalize_surface(quote_candidate.surface_form) != normalize_surface(candidate.name):
+                if not _name_evidenced_by_surface(candidate.name, quote_candidate.surface_form):
                     builder.reject(
                         "ENTITY_NAME_NOT_EVIDENCED",
                         "A canonical entity name lacks a matching source-backed surface form.",

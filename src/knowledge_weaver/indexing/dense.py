@@ -89,7 +89,8 @@ class QdrantDenseIndex:
                 "revision": batch.revision,
                 "dimension": batch.dimension,
             }))
-        await self.client.upsert(collection, points, wait=True)
+        for offset in range(0, len(points), 256):
+            await self.client.upsert(collection, points[offset : offset + 256], wait=True)
         meta = {
             "dimension": batch.dimension,
             "model": batch.model,

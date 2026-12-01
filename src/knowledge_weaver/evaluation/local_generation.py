@@ -68,17 +68,23 @@ class DevLocalOpenAICompatibleGenerationProvider:
         self.sleep = sleep
 
     async def generate(self, request: LLMRequest) -> LLMResult:
-        system_instruction = (
-            request.system_instruction
-            + "\n\nFor status=answered, return at least one concise supported claim and copy at "
-            + "least one supporting evidence ID exactly from the retrieved passages into every "
-            + "claim. If the passages do not support an answer, use status=insufficient, leave "
-            + "claims empty, and state the gap. Never put the word None in unanswered. "
-            + "Example shape: "
-            + '{"status":"answered","claims":[{"text":"<supported answer>",'
-            + '"evidence_ids":["<copy an evidence ID>"]}],"unanswered":[]}. Replace placeholders.'
-        )
-        response_schema = _require_claim_evidence_ids(request.response_schema)
+        props = request.response_schema.get("properties")
+        is_answer_schema = isinstance(props, dict) and "claims" in props
+        if is_answer_schema:
+            system_instruction = (
+                request.system_instruction
+                + "\n\nFor status=answered, return at least one concise supported claim and copy at "
+                + "least one supporting evidence ID exactly from the retrieved passages into every "
+                + "claim. If the passages do not support an answer, use status=insufficient, leave "
+                + "claims empty, and state the gap. Never put the word None in unanswered. "
+                + "Example shape: "
+                + '{"status":"answered","claims":[{"text":"<supported answer>",'
+                + '"evidence_ids":["<copy an evidence ID>"]}],"unanswered":[]}. Replace placeholders.'
+            )
+            response_schema = _require_claim_evidence_ids(request.response_schema)
+        else:
+            system_instruction = request.system_instruction
+            response_schema = deepcopy(request.response_schema)
         payload = {
             "model": self.profile.model,
             "messages": [

@@ -1,25 +1,34 @@
 ﻿<#
 .SYNOPSIS
   一键启动 KnowledgeWeaver 本地全套服务（统一入口，位于 D:\agent\KnowledgeWeaver\scripts）：
-  自动拉起 Docker Desktop -> KW Postgres & Qdrant 容器 -> 加载本地密钥 -> 启动 FastAPI (8000) + Streamlit UI (8501) + RabbitMQ Bridge（若 KnowSphere RabbitMQ 运行中）。
+  自动拉起 Docker Desktop -> KW Postgres & Qdrant 容器 -> 本地模型服务 (llama-server: 56337/56338) -> 加载本地密钥 -> 启动 FastAPI (8000) + Streamlit UI (8501) + RabbitMQ Bridge（若 KnowSphere RabbitMQ 运行中）。
 .EXAMPLE
   D:\agent\KnowledgeWeaver\scripts\start-kw.ps1
   D:\agent\KnowledgeWeaver\scripts\start-kw.ps1 -Restart
-  D:\agent\KnowledgeWeaver\scripts\start-kw.ps1 -NoUi -WithMqBridge
-  D:\agent\KnowledgeWeaver\scripts\start-kw.ps1 -CorpusId "02f86e70-2d2e-4142-9389-3c1ac0b9bd86"
+  D:\agent\KnowledgeWeaver\scripts\start-kw.ps1 -ApiPort 18082 -UiPort 18502 -NoUi -WithMqBridge
+  D:\agent\KnowledgeWeaver\scripts\start-kw.ps1 -NoLocalModels -CorpusId "02f86e70-2d2e-4142-9389-3c1ac0b9bd86"
 #>
 [CmdletBinding()]
 param(
     [int]$ApiPort = 8000,
     [int]$UiPort = 8501,
+    [int]$LocalChatPort = 56337,
+    [int]$LocalEmbedPort = 56338,
     [string]$CorpusId = "",
+    [string]$DatabaseName = "knowledgeweaver",
+    [string]$DataDir = "",
     [string]$AllowedRoots = "",
+    [string]$EmbeddingUrl = "",
+    [string]$EmbeddingModel = "",
+    [string]$LocalChatUrl = "",
+    [string]$LocalChatModel = "",
     [string]$PythonExe = "",
     [string]$KwSourceDir = "",
     [string]$KnowSphereDir = "D:\agent\KnowSphere",
     [switch]$NoUi,
     [switch]$NoMqBridge,
     [switch]$WithMqBridge,
+    [switch]$NoLocalModels,
     [switch]$Restart,
     [switch]$SkipDockerLaunch,
     [int]$WaitTimeoutSeconds = 120
@@ -27,6 +36,7 @@ param(
 
 $ErrorActionPreference = "Stop"
 $KwHome = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
+$DefaultKwHome = "D:\agent\KnowledgeWeaver"
 $RunDir = Join-Path $KwHome ".kw\run"
 $PidFile = Join-Path $RunDir "kw-pids.json"
 
@@ -77,6 +87,7 @@ function Ensure-DockerReady {
         throw "Docker 引擎未运行，请先启动 Docker Desktop 或移除 -SkipDockerLaunch。"
     }
     $candidates = @(
+        "D:\Program Files\Docker\Docker\Docker Desktop.exe",
         (Join-Path $env:LOCALAPPDATA "Programs\DockerDesktop\Docker Desktop.exe"),
         "C:\Program Files\Docker\Docker\Docker Desktop.exe"
     )
@@ -108,7 +119,7 @@ function Find-FirstExisting {
 
 Write-Host "=== 一键启动 KnowledgeWeaver (KW) ===" -ForegroundColor Cyan
 
-# 0. 自动解析 KW 代码目录（优先使用 D:\agent\KnowledgeWeaver；若主目录尚未合并 B08 代码，自动回退到 B08 worktree）
+# 0. 自动解析 KW 代码目录（优先使用当前主目录；若主目录尚未合并 B08 代码，自动回退到 B08 联调工作区）
 if (-not $KwSourceDir) {
     $sourceCandidates = @(
         $KwHome,
@@ -144,6 +155,7 @@ if ($Restart) {
 if (-not $PythonExe) {
     $PythonExe = Find-FirstExisting @(
         (Join-Path $KwHome ".venv\Scripts\python.exe"),
+        (Join-Path $DefaultKwHome ".venv\Scripts\python.exe"),
         (Join-Path $KwSourceDir ".venv\Scripts\python.exe")
     )
     if (-not $PythonExe) {
@@ -159,6 +171,7 @@ Write-Host "[KW] Python: $PythonExe"
 # 2. 加载 compose.env 与可选 local.env（绝不打印敏感值）
 $composeEnvFile = Find-FirstExisting @(
     (Join-Path $KwHome ".kw\secrets\compose.env"),
+    (Join-Path $DefaultKwHome ".kw\secrets\compose.env"),
     (Join-Path $KwSourceDir ".kw\secrets\compose.env")
 )
 if (-not $composeEnvFile) {
@@ -171,6 +184,7 @@ if (-not $composeEnv["KW_POSTGRES_PASSWORD"] -or -not $composeEnv["KW_QDRANT_API
 
 $localEnvFile = Find-FirstExisting @(
     (Join-Path $KwHome ".kw\secrets\local.env"),
+    (Join-Path $DefaultKwHome ".kw\secrets\local.env"),
     (Join-Path $KwSourceDir ".kw\secrets\local.env")
 )
 $localEnv = if ($localEnvFile) { Read-DotEnvMap -Path $localEnvFile } else { @{} }
@@ -216,20 +230,37 @@ foreach ($kv in $localEnv.GetEnumerator()) {
 
 $encodedPgPass = [System.Uri]::EscapeDataString($composeEnv["KW_POSTGRES_PASSWORD"])
 $env:PYTHONPATH = Join-Path $KwSourceDir "src"
-$env:KW_DATABASE_URL = "postgresql://kw:$encodedPgPass@127.0.0.1:55432/knowledgeweaver"
+$env:KW_DATABASE_URL = "postgresql://kw:$encodedPgPass@127.0.0.1:55432/$DatabaseName"
 $env:KW_QDRANT_URL = "http://127.0.0.1:56333"
 $env:KW_QDRANT_API_KEY = $composeEnv["KW_QDRANT_API_KEY"]
 $env:KW_API_URL = "http://127.0.0.1:$ApiPort"
+if ($EmbeddingUrl) { $env:KW_EMBEDDING_BASE_URL = $EmbeddingUrl }
+if ($EmbeddingModel) { $env:KW_EMBEDDING_MODEL = $EmbeddingModel }
+if ($LocalChatUrl) { $env:KW_LOCAL_CHAT_URL = $LocalChatUrl }
+if ($LocalChatModel) { $env:KW_LOCAL_CHAT_MODEL = $LocalChatModel }
 
-if (-not $env:KW_DATA_DIR) {
+if ($DataDir) {
+    $env:KW_DATA_DIR = $DataDir
+} elseif (-not $env:KW_DATA_DIR) {
     $env:KW_DATA_DIR = Join-Path $KwHome ".kw\product_data"
 }
 New-Item -ItemType Directory -Path $env:KW_DATA_DIR -Force | Out-Null
+
+$syncStagingDir = Join-Path $KwHome ".kw\ks_sync_staging"
+New-Item -ItemType Directory -Path $syncStagingDir -Force | Out-Null
+$env:KW_SYNC_STAGING_ROOT = $syncStagingDir
+$env:KW_KS_SOURCE_MAP_PATH = Join-Path $syncStagingDir "ks_source_map.json"
+if (-not $env:KW_MULTI_CORPUS) {
+    $env:KW_MULTI_CORPUS = "true"
+}
 
 if ($AllowedRoots) {
     $env:KW_ALLOWED_ROOTS = $AllowedRoots
 } elseif (-not $env:KW_ALLOWED_ROOTS) {
     $env:KW_ALLOWED_ROOTS = Join-Path $KwHome "my_docs"
+}
+if (($env:KW_ALLOWED_ROOTS -split [System.IO.Path]::PathSeparator) -notcontains $syncStagingDir) {
+    $env:KW_ALLOWED_ROOTS = "$($env:KW_ALLOWED_ROOTS)$([System.IO.Path]::PathSeparator)$syncStagingDir"
 }
 foreach ($rootItem in ($env:KW_ALLOWED_ROOTS -split [System.IO.Path]::PathSeparator)) {
     $trimmedRoot = $rootItem.Trim()
@@ -245,20 +276,112 @@ if ($CorpusId) {
 New-Item -ItemType Directory -Path $RunDir -Force | Out-Null
 
 $pids = [ordered]@{
-    started_at    = (Get-Date).ToString("o")
-    kw_home       = $KwHome
-    kw_source_dir = $KwSourceDir
-    api_pid       = $null
-    ui_pid        = $null
-    bridge_pid    = $null
+    started_at      = (Get-Date).ToString("o")
+    kw_home         = $KwHome
+    kw_source_dir   = $KwSourceDir
+    api_port        = $ApiPort
+    ui_port         = $UiPort
+    llama_chat_pid  = $null
+    llama_embed_pid = $null
+    api_pid         = $null
+    ui_pid          = $null
+    bridge_pid      = $null
 }
 if (Test-Path $PidFile) {
     try {
         $prev = Get-Content $PidFile -Raw | ConvertFrom-Json
+        if ($prev.llama_chat_pid -and (Get-Process -Id $prev.llama_chat_pid -ErrorAction SilentlyContinue)) { $pids.llama_chat_pid = $prev.llama_chat_pid }
+        if ($prev.llama_embed_pid -and (Get-Process -Id $prev.llama_embed_pid -ErrorAction SilentlyContinue)) { $pids.llama_embed_pid = $prev.llama_embed_pid }
         if ($prev.api_pid -and (Get-Process -Id $prev.api_pid -ErrorAction SilentlyContinue)) { $pids.api_pid = $prev.api_pid }
         if ($prev.ui_pid -and (Get-Process -Id $prev.ui_pid -ErrorAction SilentlyContinue)) { $pids.ui_pid = $prev.ui_pid }
         if ($prev.bridge_pid -and (Get-Process -Id $prev.bridge_pid -ErrorAction SilentlyContinue)) { $pids.bridge_pid = $prev.bridge_pid }
     } catch { }
+}
+
+# 4.5 自动检测或拉起本机 llama-server 模型服务（Qwen3.5-4B 对话 + Qwen3-Embedding-0.6B 向量）
+if (-not $NoLocalModels) {
+    $llamaExe = "D:\agent\models\qwen3.5-4b\.runtime\llama-b11424\llama-server.exe"
+    $chatGguf = "D:\agent\models\qwen3.5-4b\Qwen3.5-4B-Q4_K_M.gguf"
+    $embedGguf = "D:\agent\models\qwen3-embedding-0.6b-gguf\Qwen3-Embedding-0.6B-Q8_0.gguf"
+
+    if (-not $env:KW_LOCAL_CHAT_URL) {
+        if (Test-TcpPort -Port $LocalChatPort) {
+            Write-Host "[KW] 本地对话模型服务已在 127.0.0.1:$LocalChatPort 运行，自动复用。" -ForegroundColor Green
+            $env:KW_LOCAL_CHAT_URL = "http://127.0.0.1:$LocalChatPort/v1/chat/completions"
+            if (-not $env:KW_LOCAL_CHAT_MODEL) { $env:KW_LOCAL_CHAT_MODEL = "qwen3.5-4b-local" }
+        } elseif ((Test-Path $llamaExe) -and (Test-Path $chatGguf)) {
+            Write-Host "[KW] 正在后台启动本地对话模型 Qwen3.5-4B (127.0.0.1:$LocalChatPort)..." -ForegroundColor Cyan
+            $chatProc = Start-Process -FilePath $llamaExe `
+                -ArgumentList @(
+                    "--host", "127.0.0.1", "--port", "$LocalChatPort",
+                    "--model", $chatGguf, "--alias", "qwen3.5-4b-local",
+                    "--ctx-size", "8192", "--threads", "6", "--parallel", "1", "--n-gpu-layers", "0"
+                ) `
+                -WorkingDirectory (Split-Path $llamaExe -Parent) `
+                -WindowStyle Hidden `
+                -RedirectStandardOutput (Join-Path $RunDir "llama-chat.out.log") `
+                -RedirectStandardError (Join-Path $RunDir "llama-chat.err.log") `
+                -PassThru
+            $pids.llama_chat_pid = $chatProc.Id
+            $modelDeadline = (Get-Date).AddSeconds(60)
+            $chatUp = $false
+            while ((Get-Date) -lt $modelDeadline) {
+                if ($chatProc.HasExited) {
+                    Write-Warning "[KW] 本地对话模型进程提前退出 (exit=$($chatProc.ExitCode))，请检查 $(Join-Path $RunDir 'llama-chat.err.log')"
+                    break
+                }
+                if (Test-TcpPort -Port $LocalChatPort) { $chatUp = $true; break }
+                Start-Sleep -Seconds 2
+            }
+            if ($chatUp) {
+                $env:KW_LOCAL_CHAT_URL = "http://127.0.0.1:$LocalChatPort/v1/chat/completions"
+                if (-not $env:KW_LOCAL_CHAT_MODEL) { $env:KW_LOCAL_CHAT_MODEL = "qwen3.5-4b-local" }
+                Write-Host "[KW] 本地对话模型已就绪 (PID=$($chatProc.Id), 127.0.0.1:$LocalChatPort)。" -ForegroundColor Green
+            } else {
+                Write-Warning "[KW] 本地对话模型在 60s 内未就绪，将继续启动 KW 服务（可查看 llama-chat.err.log）。"
+            }
+        }
+    }
+
+    if (-not $env:KW_EMBEDDING_BASE_URL) {
+        if (Test-TcpPort -Port $LocalEmbedPort) {
+            Write-Host "[KW] 本地向量模型服务已在 127.0.0.1:$LocalEmbedPort 运行，自动复用。" -ForegroundColor Green
+            $env:KW_EMBEDDING_BASE_URL = "http://127.0.0.1:$LocalEmbedPort/v1"
+            if (-not $env:KW_EMBEDDING_MODEL) { $env:KW_EMBEDDING_MODEL = "kw-acceptance-embedding" }
+        } elseif ((Test-Path $llamaExe) -and (Test-Path $embedGguf)) {
+            Write-Host "[KW] 正在后台启动本地向量模型 Qwen3-Embedding-0.6B (127.0.0.1:$LocalEmbedPort)..." -ForegroundColor Cyan
+            $embedProc = Start-Process -FilePath $llamaExe `
+                -ArgumentList @(
+                    "--host", "127.0.0.1", "--port", "$LocalEmbedPort",
+                    "--model", $embedGguf, "--alias", "kw-acceptance-embedding",
+                    "--ctx-size", "4096", "--parallel", "1", "--threads", "4", "--n-gpu-layers", "0",
+                    "--embedding", "--pooling", "last", "--embd-normalize", "2", "--no-webui"
+                ) `
+                -WorkingDirectory (Split-Path $llamaExe -Parent) `
+                -WindowStyle Hidden `
+                -RedirectStandardOutput (Join-Path $RunDir "llama-embed.out.log") `
+                -RedirectStandardError (Join-Path $RunDir "llama-embed.err.log") `
+                -PassThru
+            $pids.llama_embed_pid = $embedProc.Id
+            $modelDeadline = (Get-Date).AddSeconds(60)
+            $embedUp = $false
+            while ((Get-Date) -lt $modelDeadline) {
+                if ($embedProc.HasExited) {
+                    Write-Warning "[KW] 本地向量模型进程提前退出 (exit=$($embedProc.ExitCode))，请检查 $(Join-Path $RunDir 'llama-embed.err.log')"
+                    break
+                }
+                if (Test-TcpPort -Port $LocalEmbedPort) { $embedUp = $true; break }
+                Start-Sleep -Seconds 2
+            }
+            if ($embedUp) {
+                $env:KW_EMBEDDING_BASE_URL = "http://127.0.0.1:$LocalEmbedPort/v1"
+                if (-not $env:KW_EMBEDDING_MODEL) { $env:KW_EMBEDDING_MODEL = "kw-acceptance-embedding" }
+                Write-Host "[KW] 本地向量模型已就绪 (PID=$($embedProc.Id), 127.0.0.1:$LocalEmbedPort)。" -ForegroundColor Green
+            } else {
+                Write-Warning "[KW] 本地向量模型在 60s 内未就绪，将继续启动 KW 服务（可查看 llama-embed.err.log）。"
+            }
+        }
+    }
 }
 
 # 5. 启动 FastAPI (kw serve)
@@ -359,6 +482,22 @@ if ($shouldStartBridge) {
         $encodedRmqUser = [System.Uri]::EscapeDataString($rmqUser)
         $encodedRmqPass = [System.Uri]::EscapeDataString($rmqPass)
         $env:KW_RABBITMQ_URL = "amqp://${encodedRmqUser}:${encodedRmqPass}@127.0.0.1:${rmqPort}/%2F"
+        $ksBackendPort = if ($ksEnv["KNOWSPHERE_BACKEND_PORT"]) { $ksEnv["KNOWSPHERE_BACKEND_PORT"] } else { "8080" }
+        $env:KW_KS_INTERNAL_API_URL = "http://127.0.0.1:$ksBackendPort"
+        if (-not $env:KW_KS_INTERNAL_SYNC_TOKEN) {
+            if ($ksEnv["KNOWSPHERE_INTERNAL_SYNC_TOKEN"]) {
+                $env:KW_KS_INTERNAL_SYNC_TOKEN = $ksEnv["KNOWSPHERE_INTERNAL_SYNC_TOKEN"]
+            } else {
+                $ksVarDir = Join-Path $KnowSphereDir "var"
+                $ksTokenFile = Join-Path $ksVarDir "internal_sync_token"
+                if (Test-Path $ksTokenFile) {
+                    $persistedSyncToken = (Get-Content -Path $ksTokenFile -Raw -Encoding UTF8).Trim()
+                    if ($persistedSyncToken) {
+                        $env:KW_KS_INTERNAL_SYNC_TOKEN = $persistedSyncToken
+                    }
+                }
+            }
+        }
 
         Write-Host "[KW] 检测到 KnowSphere RabbitMQ (127.0.0.1:$rmqPort)，正在后台启动 kw mq-bridge..." -ForegroundColor Cyan
         $bridgeProc = Start-Process -FilePath $PythonExe `
@@ -383,14 +522,25 @@ if ($shouldStartBridge) {
 $pids | ConvertTo-Json | Set-Content -Path $PidFile -Encoding UTF8
 
 # 8. 输出就绪摘要
+$readySummary = ""
+try {
+    $r = Invoke-RestMethod -Uri "http://127.0.0.1:$ApiPort/readyz" -TimeoutSec 3
+    $readySummary = "status=$($r.status), can_answer=$($r.can_answer)"
+} catch { }
+
 Write-Host ""
 Write-Host "[KW] KnowledgeWeaver 启动完成！" -ForegroundColor Green
 Write-Host "  FastAPI 服务:  http://127.0.0.1:$ApiPort  (/healthz, /readyz)"
+if ($readySummary) {
+    Write-Host "  就绪状态:      $readySummary"
+}
 if (-not $NoUi) {
     Write-Host "  Streamlit UI:  http://127.0.0.1:$UiPort"
 }
+Write-Host "  多空间模式:    KW_MULTI_CORPUS=$env:KW_MULTI_CORPUS"
 Write-Host "  数据目录:      $env:KW_DATA_DIR"
 Write-Host "  允许文档目录:  $env:KW_ALLOWED_ROOTS"
+Write-Host "  来源映射文件:  $env:KW_KS_SOURCE_MAP_PATH"
 Write-Host "  日志与 PID:    $RunDir"
 Write-Host ""
 & docker compose --env-file $composeEnvFile -f $ComposeFile ps --format "table {{.Name}}`t{{.Status}}`t{{.Ports}}"
