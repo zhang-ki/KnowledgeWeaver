@@ -148,11 +148,30 @@ class EvidenceLedger:
 
     def evidence_for_display(self, *, limit: int = 10) -> list[EvidenceEntry]:
         displayed: list[EvidenceEntry] = []
+        seen: set[str] = set()
+        # Pass 1: select the primary (longest-quote) span per ranked hit so
+        # multi-span chunks (such as Python chunks with many AST symbol spans)
+        # do not crowd out subsequent top-ranked chunks.
+        for hit in self.hits.values():
+            best_entry: EvidenceEntry | None = None
+            for evidence_id in hit.evidence_ids:
+                entry = self.entries.get(evidence_id)
+                if entry is None or evidence_id in seen:
+                    continue
+                if best_entry is None or len(entry.evidence.quote) > len(best_entry.evidence.quote):
+                    best_entry = entry
+            if best_entry is not None:
+                displayed.append(best_entry)
+                seen.add(best_entry.evidence.id)
+                if len(displayed) >= limit:
+                    return displayed
+        # Pass 2: fill any remaining display slots with additional spans in rank order.
         for hit in self.hits.values():
             for evidence_id in hit.evidence_ids:
                 entry = self.entries.get(evidence_id)
-                if entry is not None and evidence_id not in {item.evidence.id for item in displayed}:
+                if entry is not None and evidence_id not in seen:
                     displayed.append(entry)
+                    seen.add(evidence_id)
                     if len(displayed) >= limit:
                         return displayed
         return displayed

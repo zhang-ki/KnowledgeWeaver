@@ -108,21 +108,38 @@ class KwApiClient:
             payload["display_name"] = display_name.strip()
         return self._request_dict("POST", "/v1/sources", json=payload)
 
-    def submit_ingestion(self, *, source_id: str, idempotency_key: str | None = None) -> dict[str, Any]:
-        return self._request_dict(
-            "POST",
-            "/v1/ingestions",
-            json={"source_id": source_id, "idempotency_key": idempotency_key or f"ui-ingest-{uuid4()}"},
-        )
+    def submit_ingestion(
+        self,
+        *,
+        source_id: str,
+        idempotency_key: str | None = None,
+        retry_failed: bool = False,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "source_id": source_id,
+            "idempotency_key": idempotency_key or f"ui-ingest-{uuid4()}",
+        }
+        if retry_failed:
+            payload["retry_failed"] = True
+        return self._request_dict("POST", "/v1/ingestions", json=payload)
 
     def get_job(self, job_id: str) -> dict[str, Any]:
         return self._request_dict("GET", f"/v1/jobs/{job_id}")
 
-    def delete_source(self, *, source_id: str, idempotency_key: str | None = None) -> dict[str, Any]:
+    def delete_source(
+        self,
+        *,
+        source_id: str,
+        idempotency_key: str | None = None,
+        retry_failed: bool = False,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {"idempotency_key": idempotency_key or f"ui-delete-{uuid4()}"}
+        if retry_failed:
+            payload["retry_failed"] = True
         return self._request_dict(
             "DELETE",
             f"/v1/sources/{source_id}",
-            json={"idempotency_key": idempotency_key or f"ui-delete-{uuid4()}"},
+            json=payload,
         )
 
     def retrieve(

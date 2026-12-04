@@ -1,12 +1,12 @@
 ﻿<#
 .SYNOPSIS
   一键启动 KnowledgeWeaver 本地全套服务（统一入口，位于 D:\agent\KnowledgeWeaver\scripts）：
-  自动拉起 Docker Desktop -> KW Postgres & Qdrant 容器 -> 本地模型服务 (llama-server: 56337/56338) -> 加载本地密钥 -> 启动 FastAPI (8000) + Streamlit UI (8501) + RabbitMQ Bridge（若 KnowSphere RabbitMQ 运行中）。
+  自动拉起 Docker Desktop -> KW Postgres & Qdrant 容器 -> 本地向量模型 (Qwen3-Embedding:56338) -> 加载本地密钥（默认使用云端对话 API，默认不启动本地 4B 对话模型） -> 启动 FastAPI (8000) + Streamlit UI (8501) + RabbitMQ Bridge（若 KnowSphere RabbitMQ 运行中）。
 .EXAMPLE
   D:\agent\KnowledgeWeaver\scripts\start-kw.ps1
   D:\agent\KnowledgeWeaver\scripts\start-kw.ps1 -Restart
+  D:\agent\KnowledgeWeaver\scripts\start-kw.ps1 -WithLocalChatModel
   D:\agent\KnowledgeWeaver\scripts\start-kw.ps1 -ApiPort 18082 -UiPort 18502 -NoUi -WithMqBridge
-  D:\agent\KnowledgeWeaver\scripts\start-kw.ps1 -NoLocalModels -CorpusId "02f86e70-2d2e-4142-9389-3c1ac0b9bd86"
 #>
 [CmdletBinding()]
 param(
@@ -28,6 +28,7 @@ param(
     [switch]$NoUi,
     [switch]$NoMqBridge,
     [switch]$WithMqBridge,
+    [switch]$WithLocalChatModel,
     [switch]$NoLocalModels,
     [switch]$Restart,
     [switch]$SkipDockerLaunch,
@@ -253,6 +254,9 @@ $env:KW_KS_SOURCE_MAP_PATH = Join-Path $syncStagingDir "ks_source_map.json"
 if (-not $env:KW_MULTI_CORPUS) {
     $env:KW_MULTI_CORPUS = "true"
 }
+if (-not $env:KW_PDF_FAST_PAGE_THRESHOLD) {
+    $env:KW_PDF_FAST_PAGE_THRESHOLD = "20"
+}
 
 if ($AllowedRoots) {
     $env:KW_ALLOWED_ROOTS = $AllowedRoots
@@ -298,13 +302,52 @@ if (Test-Path $PidFile) {
     } catch { }
 }
 
-# 4.5 自动检测或拉起本机 llama-server 模型服务（Qwen3.5-4B 对话 + Qwen3-Embedding-0.6B 向量）
+# 4.5 默认启用云端对话 API（自动复用系统环境变量 Qwen-API-KEY / DEEPSEEK_API_KEY，不落盘密钥、不默认启动本地 4B 模型）
+function Get-EnvAnyScope {
+    param([string]$Name)
+    foreach ($scope in @("Process", "User", "Machine")) {
+        $v = [Environment]::GetEnvironmentVariable($Name, $scope)
+        if ($v -and $v.Trim()) { return $v.Trim() }
+    }
+    return ""
+}
+
+if (-not $env:KW_LLM_API_KEY) {
+    $qwenKey = Get-EnvAnyScope -Name "Qwen-API-KEY"
+    if ($qwenKey) {
+        $env:KW_LLM_API_KEY = $qwenKey
+        if (-not $env:KW_LLM_BASE_URL)         { $env:KW_LLM_BASE_URL = "https://maas.qianwenaiapi.com/compatible-mode/v1" }
+        if (-not $env:KW_LLM_MODEL)            { $env:KW_LLM_MODEL = "deepseek-v4.1-flash" }
+        if (-not $env:KW_LLM_DISABLE_THINKING) { $env:KW_LLM_DISABLE_THINKING = "true" }
+        Write-Host "[KW] 已从系统环境变量自动加载 Qwen-API-KEY（不落盘明文密钥）。" -ForegroundColor Green
+    } else {
+        $dsKey = Get-EnvAnyScope -Name "DEEPSEEK_API_KEY"
+        if ($dsKey) {
+            $env:KW_LLM_API_KEY = $dsKey
+            if (-not $env:KW_LLM_BASE_URL) { $env:KW_LLM_BASE_URL = "https://api.deepseek.com/v1" }
+            if (-not $env:KW_LLM_MODEL)    { $env:KW_LLM_MODEL = "deepseek-chat" }
+            Write-Host "[KW] 已从系统环境变量自动加载 DEEPSEEK_API_KEY（不落盘明文密钥）。" -ForegroundColor Green
+        }
+    }
+}
+
+$hasRemoteLlm = ($env:KW_LLM_BASE_URL -and $env:KW_LLM_MODEL -and $env:KW_LLM_API_KEY)
+if ($hasRemoteLlm) {
+    if (-not $env:KW_ALLOW_REMOTE) { $env:KW_ALLOW_REMOTE = "true" }
+    if (-not $env:KW_MODEL_OFFLINE) { $env:KW_MODEL_OFFLINE = "false" }
+    Write-Host "[KW] 对话模型模式: 云端 API (endpoint=$env:KW_LLM_BASE_URL, model=$env:KW_LLM_MODEL, disable_thinking=$env:KW_LLM_DISABLE_THINKING)" -ForegroundColor Green
+} elseif (-not $WithLocalChatModel -and -not $env:KW_LOCAL_CHAT_URL) {
+    Write-Warning "[KW] 当前默认使用云端 API 且不启动本地 4B 模型，但未检测到 KW_LLM_* 或系统环境变量 Qwen-API-KEY / DEEPSEEK_API_KEY。"
+    Write-Warning "[KW] 请设置环境变量，或参考 scripts\local.env.example 配置 .kw\secrets\local.env 后重启。"
+}
+
+# 4.6 本地模型服务（默认仅自动拉起轻量级本地向量模型 Qwen3-Embedding-0.6B:56338；本地 4B 对话模型仅在 -WithLocalChatModel 时启动）
 if (-not $NoLocalModels) {
     $llamaExe = "D:\agent\models\qwen3.5-4b\.runtime\llama-b11424\llama-server.exe"
     $chatGguf = "D:\agent\models\qwen3.5-4b\Qwen3.5-4B-Q4_K_M.gguf"
     $embedGguf = "D:\agent\models\qwen3-embedding-0.6b-gguf\Qwen3-Embedding-0.6B-Q8_0.gguf"
 
-    if (-not $env:KW_LOCAL_CHAT_URL) {
+    if ($WithLocalChatModel -and -not $env:KW_LOCAL_CHAT_URL) {
         if (Test-TcpPort -Port $LocalChatPort) {
             Write-Host "[KW] 本地对话模型服务已在 127.0.0.1:$LocalChatPort 运行，自动复用。" -ForegroundColor Green
             $env:KW_LOCAL_CHAT_URL = "http://127.0.0.1:$LocalChatPort/v1/chat/completions"

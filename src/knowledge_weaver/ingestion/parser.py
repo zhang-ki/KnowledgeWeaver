@@ -830,7 +830,70 @@ def _docling_offline_environment() -> Iterator[None]:
                     os.environ[name] = value
 
 
+def _fast_pdf_page_threshold() -> int | None:
+    raw = os.environ.get("KW_PDF_FAST_PAGE_THRESHOLD", "").strip()
+    if not raw:
+        return None
+    try:
+        value = int(raw)
+    except ValueError:
+        return None
+    return value if value > 0 else None
+
+
+def _try_fast_pypdfium_specs(path: Path, threshold: int) -> tuple[list[_BlockSpec], list[str]] | None:
+    try:
+        import pypdfium2 as pdfium
+    except (ImportError, OSError):
+        return None
+    try:
+        pdf_doc = pdfium.PdfDocument(str(path))
+    except (OSError, RuntimeError, ValueError):
+        return None
+    try:
+        page_count = len(pdf_doc)
+        if page_count < threshold:
+            return None
+        specs: list[_BlockSpec] = []
+        block_number = 0
+        for idx in range(page_count):
+            page_no = idx + 1
+            page = pdf_doc[idx]
+            textpage = page.get_textpage()
+            raw_text = textpage.get_text_range() or ""
+            normalized = raw_text.replace("\r\n", "\n").replace("\r", "\n").strip()
+            if not normalized:
+                continue
+            paragraphs = [part.strip() for part in re.split(r"\n{2,}", normalized) if part.strip()]
+            if not paragraphs:
+                paragraphs = [normalized]
+            for para in paragraphs:
+                specs.append(
+                    _BlockSpec(
+                        kind=BlockKind.paragraph,
+                        text=para,
+                        locator=PdfLocator(page=page_no, block=block_number, bbox=None),
+                        heading_path=(),
+                        table_cells=(),
+                    )
+                )
+                block_number += 1
+        if not specs:
+            return None
+        warnings = [
+            f"PDF_FAST_TEXT_MODE: used pypdfium2 fast extraction for {page_count}-page PDF (threshold={threshold})."
+        ]
+        return specs, warnings
+    finally:
+        pdf_doc.close()
+
+
 def _pdf_specs(path: Path, relative_path: str) -> tuple[list[_BlockSpec], list[str]]:
+    fast_threshold = _fast_pdf_page_threshold()
+    if fast_threshold is not None:
+        fast_result = _try_fast_pypdfium_specs(path, fast_threshold)
+        if fast_result is not None:
+            return fast_result
     warnings: list[str] = []
     try:
         with _docling_offline_environment():

@@ -6,10 +6,12 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import sys
 import threading
 import time
 from collections.abc import Callable
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -148,6 +150,8 @@ def build_completed_event(
     investigation: dict[str, Any],
     evidences: dict[str, dict[str, Any]],
     source_metadata_by_id: dict[str, dict[str, Any]] | None = None,
+    summary_covered_until: str | None = None,
+    summary_covered_turns: int | None = None,
 ) -> dict[str, Any]:
     """Build a kw-external-v1 COMPLETED InboundAgentMessage from FastAPI investigation + evidence."""
     answer = investigation.get("answer") or {}
@@ -205,6 +209,24 @@ def build_completed_event(
         "errorMessage": None,
         "retryable": False,
         "occurredAt": _utc_now_iso(),
+        **(
+            {
+                "conversationSummary": str(investigation["conversation_summary"]).strip()[:2000],
+                **(
+                    {"summaryCoveredUntil": summary_covered_until}
+                    if summary_covered_until
+                    else {}
+                ),
+                **(
+                    {"summaryCoveredTurns": int(summary_covered_turns)}
+                    if isinstance(summary_covered_turns, int) and summary_covered_turns > 0
+                    else {}
+                ),
+            }
+            if isinstance(investigation.get("conversation_summary"), str)
+            and investigation["conversation_summary"].strip()
+            else {}
+        ),
     }
 
 
@@ -231,6 +253,14 @@ def sanitize_staged_filename(file_name: str, fallback: str = "document.md") -> s
     if not cleaned:
         return fallback
     return cleaned[:120]
+
+
+def staged_upload_filename(file_name: str) -> str:
+    # Keep the suffix used by the ingestion manifest even when the stem is empty or long.
+    path = Path(file_name.strip())
+    suffix = path.suffix
+    stem = sanitize_staged_filename(path.stem, "document")
+    return stem[:96 - len(suffix)].rstrip("._") + suffix
 
 
 def _normalize_optional_uuid(value: Any) -> str | None:
@@ -294,6 +324,39 @@ def extract_knowledge_base_ids(
     if not result:
         raise ValueError("knowledgeBaseIds must contain at least one valid UUID")
     return result
+
+
+def extract_conversation_history(
+    payload: dict[str, Any],
+    *,
+    keys: tuple[str, ...] = ("conversationHistory", "conversation_history"),
+    max_items: int = 12,
+) -> list[dict[str, str]] | None:
+    """Extract optional prior multi-turn conversation messages from a task payload."""
+    raw: Any = None
+    for key in keys:
+        raw = payload.get(key)
+        if raw is not None:
+            break
+    if not isinstance(raw, list) or not raw:
+        return None
+    turns: list[dict[str, str]] = []
+    for item in raw[-max_items:]:
+        if not isinstance(item, dict):
+            continue
+        role = str(item.get("role") or "").strip().lower()
+        content = str(item.get("content") or "").strip()
+        if role in {"user", "assistant"} and content:
+            turns.append({"role": role, "content": content[:1000]})
+    return turns or None
+
+
+def _extract_optional_text(payload: dict[str, Any], *keys: str, max_chars: int = 2500) -> str | None:
+    for key in keys:
+        value = payload.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()[:max_chars]
+    return None
 
 
 class KsSourceMappingStore:
@@ -373,6 +436,34 @@ class KsSourceMappingStore:
             entry = self._sources.get(str(kw_source_id))
             return dict(entry) if entry is not None else None
 
+    def source_ids_for_resource(self, *, corpus_id: str, resource_id: str) -> list[str]:
+        target_corpus = str(UUID(corpus_id))
+        target_resource = _normalize_optional_uuid(resource_id)
+        if not target_resource:
+            return []
+        with self._lock:
+            self._load_locked()
+            matched = [
+                src_id
+                for src_id, entry in self._sources.items()
+                if entry.get("corpus_id") == target_corpus and entry.get("resource_id") == target_resource
+            ]
+        return sorted(matched)
+
+    def remove_sources(self, kw_source_ids: list[str]) -> list[str]:
+        if not kw_source_ids:
+            return []
+        removed: list[str] = []
+        with self._lock:
+            self._load_locked()
+            for src_id in kw_source_ids:
+                if str(src_id) in self._sources:
+                    del self._sources[str(src_id)]
+                    removed.append(str(src_id))
+            if removed:
+                self._save_locked()
+        return removed
+
 
 @dataclass(frozen=True)
 class MqBridgeConfig:
@@ -385,7 +476,7 @@ class MqBridgeConfig:
     event_binding: str = DEFAULT_EVENT_BINDING
     dlx: str = DEFAULT_DLX
     dlq: str = DEFAULT_DLQ
-    poll_timeout_seconds: int = 120
+    poll_timeout_seconds: int = 180
     ks_internal_api_url: str = ""
     ks_internal_sync_token: str = ""
     sync_staging_root: str = ""
@@ -419,7 +510,7 @@ class KnowledgeWeaverMqBridge:
         self,
         api_client: KwApiClient,
         *,
-        poll_timeout_seconds: int = 120,
+        poll_timeout_seconds: int = 180,
         ks_internal_api_url: str = "",
         ks_internal_sync_token: str = "",
         sync_staging_root: str | Path = "",
@@ -469,6 +560,14 @@ class KnowledgeWeaverMqBridge:
                 headers={"X-KS-Internal-Token": self.ks_internal_sync_token},
                 timeout=30.0,
             )
+            if response.status_code in {404, 410}:
+                print(
+                    f"[mq-bridge] skipping sync for deleted/missing resource={resource_id} "
+                    f"version={version_id} (HTTP {response.status_code})",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                return
             response.raise_for_status()
         except httpx.HTTPError as exc:
             raise ResourceSyncError(
@@ -483,12 +582,17 @@ class KnowledgeWeaverMqBridge:
         safe_corpus = str(UUID(cmd["corpus_id"]))
         safe_res = sanitize_staged_filename(resource_id, "resource")
         safe_ver = sanitize_staged_filename(version_id, "version")
-        safe_file = sanitize_staged_filename(file_name, "document.md")
         stage_dir = (root / safe_corpus / safe_res / safe_ver).resolve()
         if root not in stage_dir.parents:
             raise ValueError("Staged path escaped KW_SYNC_STAGING_ROOT")
         stage_dir.mkdir(parents=True, exist_ok=True)
-        (stage_dir / safe_file).write_bytes(content_bytes)
+        staged_file = stage_dir / staged_upload_filename(file_name)
+        legacy_file = stage_dir / sanitize_staged_filename(file_name, "document.md")
+        if legacy_file != staged_file and legacy_file.is_file() and legacy_file.read_bytes() == content_bytes:
+            # Move the old copy out of the manifest without deleting unrelated files.
+            legacy_file.replace(staged_file)
+        else:
+            staged_file.write_bytes(content_bytes)
 
         registered = self.api.register_source(
             path=str(stage_dir),
@@ -500,15 +604,22 @@ class KnowledgeWeaverMqBridge:
         job = self.api.submit_ingestion(
             source_id=kw_source_id,
             idempotency_key=f"ks-sync:{cmd['message_id']}",
+            retry_failed=True,
         )
         job_id = str(job["job_id"])
-        deadline = time.monotonic() + max(self.poll_timeout_seconds, 120)
+        deadline = time.monotonic() + max(self.poll_timeout_seconds, 600)
         final_state: dict[str, Any] = {}
         while time.monotonic() < deadline:
-            final_state = self.api.get_job(job_id)
+            try:
+                final_state = self.api.get_job(job_id)
+            except ApiError as exc:
+                if exc.status_code == 0 and time.monotonic() < deadline:
+                    time.sleep(1.0)
+                    continue
+                raise
             if final_state.get("state") in {"succeeded", "failed"}:
                 break
-            time.sleep(0.25)
+            time.sleep(0.5)
         if final_state.get("state") != "succeeded":
             raise ResourceSyncError(
                 f"KW ingestion job {job_id} for resource {resource_id} did not succeed: {final_state.get('state')}"
@@ -523,6 +634,59 @@ class KnowledgeWeaverMqBridge:
             file_name=file_name,
         )
 
+    def _process_resource_delete(self, cmd: dict[str, Any]) -> None:
+        payload = cmd["payload"]
+        resource_id = str(payload.get("resourceId") or cmd["task_id"]).strip()
+        if not resource_id:
+            return
+        safe_corpus = str(UUID(cmd["corpus_id"]))
+        kw_source_ids = self.source_map.source_ids_for_resource(
+            corpus_id=safe_corpus,
+            resource_id=resource_id,
+        )
+
+        for kw_source_id in kw_source_ids:
+            try:
+                job = self.api.delete_source(
+                    source_id=kw_source_id,
+                    idempotency_key=f"ks-delete:{cmd['message_id']}:{kw_source_id}",
+                    retry_failed=True,
+                )
+            except ApiError as exc:
+                if exc.status_code == 404 or exc.code == "MISSING_REFERENCE":
+                    self.source_map.remove_sources([kw_source_id])
+                    continue
+                raise ResourceSyncError(
+                    f"Failed to submit KW source delete for {kw_source_id} (resource={resource_id}): {exc}"
+                ) from exc
+            job_id = str(job["job_id"])
+            deadline = time.monotonic() + max(self.poll_timeout_seconds, 300)
+            final_state: dict[str, Any] = {}
+            while time.monotonic() < deadline:
+                try:
+                    final_state = self.api.get_job(job_id)
+                except ApiError as exc:
+                    if exc.status_code == 0 and time.monotonic() < deadline:
+                        time.sleep(1.0)
+                        continue
+                    raise
+                if final_state.get("state") in {"succeeded", "failed"}:
+                    break
+                time.sleep(0.5)
+            if final_state.get("state") != "succeeded":
+                raise ResourceSyncError(
+                    f"KW delete job {job_id} for source {kw_source_id} did not succeed: {final_state.get('state')}"
+                )
+            self.source_map.remove_sources([kw_source_id])
+
+        if self.sync_staging_root is not None:
+            root = self.sync_staging_root.resolve()
+            safe_res = sanitize_staged_filename(resource_id, "resource")
+            res_stage_dir = (root / safe_corpus / safe_res).resolve()
+            if root in res_stage_dir.parents and res_stage_dir.exists():
+                with suppress(OSError):
+                    shutil.rmtree(res_stage_dir)
+
     def process_command(
         self,
         raw_body: bytes | str,
@@ -533,6 +697,9 @@ class KnowledgeWeaverMqBridge:
         cmd = parse_command_envelope(raw_body)
         if cmd["logical_type"] == "RESOURCE_UPLOADED":
             self._process_resource_upload(cmd)
+            return []
+        if cmd["logical_type"] == "RESOURCE_DELETED":
+            self._process_resource_delete(cmd)
             return []
         events: list[tuple[str, dict[str, Any]]] = []
 
@@ -613,29 +780,65 @@ class KnowledgeWeaverMqBridge:
 
         policy = str(payload.get("policy") or "fixed")
         max_steps = int(payload.get("maxSteps") or payload.get("max_steps") or 6)
+        conversation_history = extract_conversation_history(payload)
+        conversation_summary = _extract_optional_text(
+            payload, "conversationSummary", "conversation_summary", max_chars=2500
+        )
+        previous_conversation_summary = _extract_optional_text(
+            payload, "previousConversationSummary", "previous_conversation_summary", max_chars=2500
+        )
+        turns_to_compress = extract_conversation_history(
+            payload,
+            keys=("turnsToCompress", "turns_to_compress"),
+            max_items=24,
+        )
+        summary_covered_until = _extract_optional_text(
+            payload, "summaryCoveredUntil", "summary_covered_until", max_chars=64
+        )
+        raw_covered_turns = payload.get("summaryCoveredTurns")
+        if raw_covered_turns is None:
+            raw_covered_turns = payload.get("summary_covered_turns")
+        summary_covered_turns: int | None = None
+        if isinstance(raw_covered_turns, int) and raw_covered_turns > 0:
+            summary_covered_turns = raw_covered_turns
+        investigation_body: dict[str, Any] = {
+            "query": query,
+            "corpus_id": cmd["corpus_id"],
+            "source_ids": source_ids,
+            "policy": policy if policy in {"fixed", "rule"} else "fixed",
+            "max_steps": max(1, min(6, max_steps)),
+            "idempotency_key": f"mq:{cmd['message_id']}",
+        }
+        if conversation_history:
+            investigation_body["conversation_history"] = conversation_history
+        if conversation_summary:
+            investigation_body["conversation_summary"] = conversation_summary
+        if previous_conversation_summary:
+            investigation_body["previous_conversation_summary"] = previous_conversation_summary
+        if turns_to_compress:
+            investigation_body["turns_to_compress"] = turns_to_compress
 
         try:
             submitted = self.api._request_dict(
                 "POST",
                 "/v1/investigations",
-                json={
-                    "query": query,
-                    "corpus_id": cmd["corpus_id"],
-                    "source_ids": source_ids,
-                    "policy": policy if policy in {"fixed", "rule"} else "fixed",
-                    "max_steps": max(1, min(6, max_steps)),
-                    "idempotency_key": f"mq:{cmd['message_id']}",
-                },
+                json=investigation_body,
             )
             _emit("kw.event.task.running", running_event)
             run_id = str(submitted["run_id"])
             deadline = time.monotonic() + self.poll_timeout_seconds
             inv_state: dict[str, Any] = {}
             while time.monotonic() < deadline:
-                inv_state = self.api.get_investigation(run_id)
+                try:
+                    inv_state = self.api.get_investigation(run_id)
+                except ApiError as exc:
+                    if exc.status_code == 0 and time.monotonic() < deadline:
+                        time.sleep(1.0)
+                        continue
+                    raise
                 if inv_state.get("state") in {"succeeded", "failed"}:
                     break
-                time.sleep(0.25)
+                time.sleep(0.5)
 
             if inv_state.get("state") != "succeeded":
                 _emit(
@@ -683,6 +886,8 @@ class KnowledgeWeaverMqBridge:
                     investigation=inv_state,
                     evidences=evidences,
                     source_metadata_by_id=source_metadata_by_id,
+                    summary_covered_until=summary_covered_until,
+                    summary_covered_turns=summary_covered_turns,
                 ),
             )
             return events
@@ -703,9 +908,119 @@ class KnowledgeWeaverMqBridge:
             return events
 
 
+_REJECTABLE_COMMAND_ERRORS = (
+    ValueError,
+    TypeError,
+    json.JSONDecodeError,
+    KeyError,
+    ResourceSyncConfigurationError,
+    ResourceSyncError,
+    httpx.HTTPError,
+    ApiError,
+)
+
+
+def _dispatch_command_in_worker(
+    *,
+    bridge: KnowledgeWeaverMqBridge,
+    connection: Any,
+    channel: Any,
+    delivery_tag: int,
+    body: bytes,
+    exchange: str,
+    publish_properties_factory: Callable[[dict[str, Any]], Any],
+    on_worker_done: Callable[[], None] | None = None,
+) -> threading.Thread:
+    """Run process_command off the pika I/O thread so AMQP heartbeats stay alive during long jobs."""
+
+    def _run_on_io_thread(fn: Callable[[], None], *, wait: bool = False, timeout: float = 30.0) -> None:
+        if getattr(connection, "is_closed", False):
+            return
+        done = threading.Event()
+        err: list[BaseException] = []
+
+        def _wrapped() -> None:
+            try:
+                fn()
+            except BaseException as exc:  # noqa: BLE001 - marshal error back to worker thread.
+                err.append(exc)
+            finally:
+                done.set()
+
+        connection.add_callback_threadsafe(_wrapped)
+        if wait:
+            deadline = time.monotonic() + timeout
+            while not done.wait(timeout=0.25):
+                if getattr(connection, "is_closed", False):
+                    raise RuntimeError("RabbitMQ connection closed while awaiting I/O callback.")
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("Timed out waiting for RabbitMQ I/O thread callback.")
+            if err:
+                raise err[0]
+
+    def _threadsafe_publish(routing_key: str, evt: dict[str, Any]) -> None:
+        def _do_publish() -> None:
+            if not getattr(channel, "is_open", True):
+                raise RuntimeError("RabbitMQ channel closed before event publish.")
+            channel.basic_publish(
+                exchange=exchange,
+                routing_key=routing_key,
+                body=json.dumps(evt).encode("utf-8"),
+                properties=publish_properties_factory(evt),
+                mandatory=False,
+            )
+
+        _run_on_io_thread(_do_publish, wait=True)
+
+    def _ack() -> None:
+        def _do_ack() -> None:
+            if getattr(channel, "is_open", True):
+                channel.basic_ack(delivery_tag=delivery_tag)
+
+        _run_on_io_thread(_do_ack, wait=False)
+
+    def _nack() -> None:
+        def _do_nack() -> None:
+            if getattr(channel, "is_open", True):
+                channel.basic_nack(delivery_tag=delivery_tag, requeue=False)
+
+        _run_on_io_thread(_do_nack, wait=False)
+
+    def _worker() -> None:
+        try:
+            bridge.process_command(body, on_event=_threadsafe_publish)
+            _ack()
+        except _REJECTABLE_COMMAND_ERRORS as exc:
+            print(
+                f"[mq-bridge] rejecting command (nack -> DLQ): {exc.__class__.__name__}: {exc}",
+                file=sys.stderr,
+                flush=True,
+            )
+            _nack()
+        except Exception as exc:  # noqa: BLE001 - never silently wedge prefetch=1 on unexpected errors.
+            print(
+                f"[mq-bridge] unexpected command worker error (nack -> DLQ): {exc.__class__.__name__}: {exc}",
+                file=sys.stderr,
+                flush=True,
+            )
+            _nack()
+        finally:
+            if on_worker_done is not None:
+                on_worker_done()
+
+    thread = threading.Thread(
+        target=_worker,
+        name=f"kw-mq-worker-{delivery_tag}",
+        daemon=True,
+    )
+    thread.start()
+    return thread
+
+
 def run_mq_bridge(config: MqBridgeConfig) -> None:
-    """Connect to RabbitMQ and consume KnowSphere commands until interrupted."""
+    """Connect to RabbitMQ and consume KnowSphere commands until interrupted, with heartbeat-safe workers."""
     import pika
+    from pika.exceptions import AMQPError
 
     if not config.ks_internal_sync_token or not config.sync_staging_root:
         print(
@@ -725,70 +1040,106 @@ def run_mq_bridge(config: MqBridgeConfig) -> None:
         source_map_path=config.source_map_path,
     )
 
-    params = pika.URLParameters(config.amqp_url)
-    connection = pika.BlockingConnection(params)
-    channel = connection.channel()
-    channel.confirm_delivery()
+    def _build_props(evt: dict[str, Any]) -> Any:
+        return pika.BasicProperties(
+            content_type="application/json",
+            delivery_mode=2,
+            message_id=evt["messageId"],
+            correlation_id=str(uuid4()),
+        )
 
-    channel.exchange_declare(exchange=config.dlx, exchange_type="topic", durable=True)
-    channel.queue_declare(queue=config.dlq, durable=True)
-    channel.queue_bind(queue=config.dlq, exchange=config.dlx, routing_key="#")
-
-    channel.exchange_declare(exchange=config.exchange, exchange_type="topic", durable=True)
-    channel.queue_declare(
-        queue=config.command_queue,
-        durable=True,
-        arguments={"x-dead-letter-exchange": config.dlx},
-    )
-    channel.queue_bind(queue=config.command_queue, exchange=config.exchange, routing_key=config.command_binding)
-
-    channel.queue_declare(
-        queue=config.event_queue,
-        durable=True,
-        arguments={"x-dead-letter-exchange": config.dlx},
-    )
-    channel.queue_bind(queue=config.event_queue, exchange=config.exchange, routing_key=config.event_binding)
-
-    def _on_message(ch: Any, method: Any, properties: Any, body: bytes) -> None:
-        def _publish(routing_key: str, evt: dict[str, Any]) -> None:
-            ch.basic_publish(
-                exchange=config.exchange,
-                routing_key=routing_key,
-                body=json.dumps(evt).encode("utf-8"),
-                properties=pika.BasicProperties(
-                    content_type="application/json",
-                    delivery_mode=2,
-                    message_id=evt["messageId"],
-                    correlation_id=str(uuid4()),
-                ),
-                mandatory=False,
-            )
-
+    def _consume_once() -> None:
+        connection: Any = None
+        active_workers: set[threading.Thread] = set()
+        workers_lock = threading.Lock()
         try:
-            bridge.process_command(body, on_event=_publish)
-            ch.basic_ack(delivery_tag=method.delivery_tag)
-        except (
-            ValueError,
-            TypeError,
-            json.JSONDecodeError,
-            KeyError,
-            ResourceSyncConfigurationError,
-            ResourceSyncError,
-            httpx.HTTPError,
-            ApiError,
-        ) as exc:
-            print(
-                f"[mq-bridge] rejecting command (nack -> DLQ): {exc.__class__.__name__}: {exc}",
-                file=sys.stderr,
-                flush=True,
-            )
-            ch.basic_nack(delivery_tag=method.delivery_tag, requeue=False)
+            params = pika.URLParameters(config.amqp_url)
+            if params.heartbeat is None:
+                params.heartbeat = 60
+            if params.blocked_connection_timeout is None:
+                params.blocked_connection_timeout = 300
+            connection = pika.BlockingConnection(params)
+            channel = connection.channel()
+            channel.confirm_delivery()
 
-    channel.basic_qos(prefetch_count=1)
-    channel.basic_consume(queue=config.command_queue, on_message_callback=_on_message)
+            channel.exchange_declare(exchange=config.dlx, exchange_type="topic", durable=True)
+            channel.queue_declare(queue=config.dlq, durable=True)
+            channel.queue_bind(queue=config.dlq, exchange=config.dlx, routing_key="#")
+
+            channel.exchange_declare(exchange=config.exchange, exchange_type="topic", durable=True)
+            channel.queue_declare(
+                queue=config.command_queue,
+                durable=True,
+                arguments={"x-dead-letter-exchange": config.dlx},
+            )
+            channel.queue_bind(
+                queue=config.command_queue,
+                exchange=config.exchange,
+                routing_key=config.command_binding,
+            )
+
+            channel.queue_declare(
+                queue=config.event_queue,
+                durable=True,
+                arguments={"x-dead-letter-exchange": config.dlx},
+            )
+            channel.queue_bind(
+                queue=config.event_queue,
+                exchange=config.exchange,
+                routing_key=config.event_binding,
+            )
+
+            def _on_message(ch: Any, method: Any, properties: Any, body: bytes) -> None:
+                del properties
+                holder: list[threading.Thread] = []
+
+                def _cleanup() -> None:
+                    if holder:
+                        with workers_lock:
+                            active_workers.discard(holder[0])
+
+                worker = _dispatch_command_in_worker(
+                    bridge=bridge,
+                    connection=connection,
+                    channel=ch,
+                    delivery_tag=method.delivery_tag,
+                    body=body,
+                    exchange=config.exchange,
+                    publish_properties_factory=_build_props,
+                    on_worker_done=_cleanup,
+                )
+                holder.append(worker)
+                with workers_lock:
+                    active_workers.add(worker)
+
+            channel.basic_qos(prefetch_count=1)
+            channel.basic_consume(queue=config.command_queue, on_message_callback=_on_message)
+            channel.start_consuming()
+        finally:
+            with workers_lock:
+                workers_snapshot = list(active_workers)
+            for worker in workers_snapshot:
+                worker.join(timeout=5.0)
+            if connection is not None and getattr(connection, "is_open", False):
+                with suppress(Exception):
+                    connection.close()
+
+    backoff_seconds = 2.0
     try:
-        channel.start_consuming()
+        while True:
+            try:
+                _consume_once()
+                break
+            except KeyboardInterrupt:
+                break
+            except (AMQPError, OSError) as exc:
+                print(
+                    f"[mq-bridge] RabbitMQ connection interrupted ({exc.__class__.__name__}: {exc}); "
+                    f"reconnecting in {backoff_seconds:.0f}s...",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                time.sleep(backoff_seconds)
+                backoff_seconds = min(backoff_seconds * 2.0, 10.0)
     finally:
         api_client.close()
-        if connection.is_open:
-            connection.close()

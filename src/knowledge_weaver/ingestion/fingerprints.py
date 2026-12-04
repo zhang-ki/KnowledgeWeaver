@@ -48,6 +48,9 @@ def parser_fingerprint(source_kind: SourceKind) -> str:
                 ),
             }
         )
+        fast_threshold = os.environ.get("KW_PDF_FAST_PAGE_THRESHOLD", "").strip()
+        if fast_threshold:
+            settings["fast_page_threshold"] = fast_threshold
     elif source_kind is SourceKind.docx:
         settings["body_order"] = "paragraph-table"
     else:

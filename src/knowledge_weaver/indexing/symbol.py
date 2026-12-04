@@ -9,6 +9,13 @@ from typing import Any
 
 from knowledge_weaver.models import IndexCandidate, IndexChannel, IndexQuery, ScoreDirection
 
+_GENERIC_METHOD_TOKENS = frozenset(
+    {"__init__", "forward", "backward", "__call__", "call", "run", "apply", "compute", "step"}
+)
+_PRIMARY_CLASS_METHODS = frozenset(
+    {"__init__", "forward", "backward", "__call__", "_select_forward_path"}
+)
+
 
 def _norm(value: str) -> str:
     return unicodedata.normalize("NFKC", value).casefold().strip()
@@ -32,21 +39,64 @@ class SymbolIndex:
         if not path.exists():
             return []
         symbol = _norm(query.symbol or query.text)
-        query_tokens = set(re.findall(r"[a-z0-9_.]+", symbol)) if symbol else set()
+        raw_tokens = [tok.strip(".") for tok in re.findall(r"[a-z0-9_.]+", symbol) if tok.strip(".")] if symbol else []
+        query_tokens = list(dict.fromkeys(tok for tok in raw_tokens if len(tok) >= 2))
+        dotted_tokens = [tok for tok in query_tokens if "." in tok]
+        plain_tokens = [tok for tok in query_tokens if "." not in tok]
+        # Expand dotted tokens (e.g., conv2d.backward -> class="conv2d", method="backward")
+        # and co-occurring plain token pairs (e.g., "conv2d", "backward" -> "conv2d.backward").
+        qualified_pairs: list[tuple[str, str]] = []
+        for dtok in dotted_tokens:
+            parts = dtok.split(".")
+            if len(parts) >= 2:
+                qualified_pairs.append((parts[-2], parts[-1]))
+        for i, first in enumerate(plain_tokens[:6]):
+            for j, second in enumerate(plain_tokens[:6]):
+                if i != j and first not in _GENERIC_METHOD_TOKENS:
+                    qualified_pairs.append((first, second))
+        has_qualifier = any(tok not in _GENERIC_METHOD_TOKENS for tok in plain_tokens) or bool(dotted_tokens)
+
         allowed = None if query.context.source_ids is None else set(query.context.source_ids)
         scores: dict[str, float] = defaultdict(float)
         for row in json.loads(path.read_text(encoding="utf-8")):
             if allowed is not None and row["source_id"] not in allowed:
                 continue
             name = _norm(row["name"])
-            if name == symbol:
-                scores[row["chunk_id"]] = max(scores[row["chunk_id"]], 2.0)
-            elif symbol and name.endswith(f".{symbol}"):
-                scores[row["chunk_id"]] = max(scores[row["chunk_id"]], 1.5)
+            if not name:
+                continue
+            row_score = 0.0
+            if (
+                name == symbol
+                or (symbol and "." in symbol and name.endswith(f".{symbol}"))
+                or (dotted_tokens and any(name == tok or name.endswith(f".{tok}") for tok in dotted_tokens))
+            ):
+                row_score = max(row_score, 3.0)
+            if qualified_pairs:
+                for cls_tok, member_tok in qualified_pairs:
+                    pair = f"{cls_tok}.{member_tok}"
+                    if name == pair or name.endswith(f".{pair}"):
+                        row_score = max(row_score, 2.8)
+                    elif (f".{cls_tok}." in name or name.startswith(f"{cls_tok}.")) and member_tok in name.split(".")[-1]:
+                        row_score = max(row_score, 2.4)
+            if symbol and name.endswith(f".{symbol}"):
+                row_score = max(row_score, 2.2)
             elif symbol and name.startswith(symbol):
-                scores[row["chunk_id"]] = max(scores[row["chunk_id"]], 1.0 / (1 + len(name) - len(symbol)))
-            elif query_tokens and any(name == tok or name.endswith(f".{tok}") for tok in query_tokens):
-                scores[row["chunk_id"]] = max(scores[row["chunk_id"]], 1.2)
+                row_score = max(row_score, 1.0 / (1 + len(name) - len(symbol)))
+            for tok in plain_tokens:
+                is_generic = tok in _GENERIC_METHOD_TOKENS
+                if name == tok or name.endswith(f".{tok}"):
+                    if is_generic and has_qualifier:
+                        row_score = max(row_score, 0.6)
+                    else:
+                        row_score = max(row_score, 2.2)
+                elif not is_generic and (f".{tok}." in name or name.startswith(f"{tok}.")):
+                    tail = name.split(f"{tok}.", 1)[-1]
+                    if tail in _PRIMARY_CLASS_METHODS:
+                        row_score = max(row_score, 2.0)
+                    else:
+                        row_score = max(row_score, 1.5 + 0.1 / (1 + len(tail)))
+            if row_score > 0.0:
+                scores[row["chunk_id"]] = max(scores[row["chunk_id"]], row_score)
         ordered = sorted(scores.items(), key=lambda item: (-item[1], item[0]))[:query.top_k]
         return [IndexCandidate(chunk_id=key, rank=i, raw_score=score, score_direction=ScoreDirection.higher) for i, (key, score) in enumerate(ordered, 1)]
 

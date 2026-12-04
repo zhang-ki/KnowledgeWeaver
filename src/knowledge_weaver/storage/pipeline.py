@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import inspect
 import json
 from collections.abc import Awaitable, Callable, Mapping
@@ -333,8 +334,11 @@ class PipelineService:
                 documents = [all_docs[item.document_id] for item in version.files if item.document_id in all_docs]
                 chunks_by_doc = {doc_id: await self._load_doc_chunks(session, doc_id) for doc_id in reused}
                 for parsed_document in parsed.parsed_source.documents:
-                    chunks_by_doc[parsed_document.id] = self.chunker.split(parsed_document, self.chunk_config)
-                python_source_index = _python_source_index_for_version(
+                    chunks_by_doc[parsed_document.id] = await asyncio.to_thread(
+                        self.chunker.split, parsed_document, self.chunk_config
+                    )
+                python_source_index = await asyncio.to_thread(
+                    _python_source_index_for_version,
                     source,
                     version,
                     documents_by_id=all_docs,
