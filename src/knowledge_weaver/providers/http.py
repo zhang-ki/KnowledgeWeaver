@@ -7,6 +7,26 @@ import httpx
 
 from knowledge_weaver.core.errors import ProviderUnavailable
 
+_TOOL_REJECTION_CUES = (
+    "tool",
+    "function",
+    "not support",
+    "unsupported",
+    "unrecognized",
+    "unknown field",
+    "extra_forbidden",
+    "not implemented",
+)
+
+
+def _is_tool_calling_rejection(status: int, raw_text: str) -> bool:
+    if status not in {400, 404, 422, 501}:
+        return False
+    if status == 501:
+        return True
+    snippet = raw_text[:600].casefold()
+    return any(cue in snippet for cue in _TOOL_REJECTION_CUES)
+
 
 class JsonTransport(Protocol):
     async def post_json(
@@ -33,6 +53,7 @@ class HttpxJsonTransport:
         timeout_seconds: float,
         local_only: bool = False,
     ) -> dict[str, Any]:
+        del local_only
         owned_client = self._client is None
         client = self._client or httpx.AsyncClient(
             trust_env=False,
@@ -73,6 +94,14 @@ class HttpxJsonTransport:
 
         status = response.status_code
         if status >= 400:
+            if "tools" in payload and _is_tool_calling_rejection(status, response.text or ""):
+                model_name = str(payload.get("model") or "unknown")
+                raise ProviderUnavailable(
+                    f"Configured model '{model_name}' does not support native Chat Completions function calling (HTTP {status}).",
+                    category="tool_calling_unsupported",
+                    retryable=False,
+                    http_status=status,
+                )
             retryable = status in {408, 425, 429} or 500 <= status <= 599
             if status == 429:
                 category = "rate_limited"

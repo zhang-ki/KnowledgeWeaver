@@ -25,7 +25,7 @@ def test_kw_api_client_roundtrip_and_error_handling() -> None:
             return httpx.Response(200, json=[{"id": "s1", "display_name": "Repo", "source_kind": "python_repo"}])
         if request.url.path == "/v1/investigations" and request.method == "POST":
             assert body is not None
-            assert body["policy"] == "fixed"
+            assert "policy" not in body
             assert body["max_steps"] == 4
             return httpx.Response(202, json={"id": "run-1", "state": "queued"})
         if request.url.path == "/v1/graphs":
@@ -44,7 +44,7 @@ def test_kw_api_client_roundtrip_and_error_handling() -> None:
     assert client.healthz()["status"] == "ok"
     assert client.readyz()["status"] == "ready"
     assert client.list_sources()[0]["id"] == "s1"
-    inv = client.submit_investigation(query="test", policy="fixed", max_steps=4, idempotency_key="k1")
+    inv = client.submit_investigation(query="test", max_steps=4, idempotency_key="k1")
     assert inv["id"] == "run-1"
     assert client.get_graph(query="q", source_ids=["s1"])["channel"] == "graph"
 

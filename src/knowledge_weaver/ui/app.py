@@ -12,7 +12,6 @@ import httpx
 DEFAULT_API_URL = "http://127.0.0.1:8000"
 CHANNELS = ("hybrid", "bm25", "dense", "symbol", "entity", "graph")
 SOURCE_KINDS = ("python_repo", "pdf", "docx", "markdown")
-POLICY_PROFILES = ("fixed", "rule")
 
 
 class ApiError(RuntimeError):
@@ -163,13 +162,11 @@ class KwApiClient:
         *,
         query: str,
         source_ids: list[str] | None = None,
-        policy: str = "fixed",
         max_steps: int = 6,
         idempotency_key: str | None = None,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "query": query,
-            "policy": policy,
             "max_steps": max_steps,
             "idempotency_key": idempotency_key or f"ui-inv-{uuid4()}",
         }
@@ -373,10 +370,9 @@ def main() -> None:
     with tab_investigate:
         st.subheader("Multi-Source Investigation")
         inv_query = st.text_area("Investigation Question", key="inv_query")
-        c1, c2, c3 = st.columns([2, 1, 3])
-        policy = c1.selectbox("Policy Profile", options=list(POLICY_PROFILES), key="inv_policy")
-        max_steps = c2.number_input("Max Steps", min_value=1, max_value=6, value=6, key="inv_steps")
-        inv_labels = c3.multiselect("Filter Sources (optional)", options=list(source_options.keys()), key="inv_sources")
+        c1, c2 = st.columns([1, 4])
+        max_steps = c1.number_input("Max Steps", min_value=1, max_value=6, value=6, key="inv_steps")
+        inv_labels = c2.multiselect("Filter Sources (optional)", options=list(source_options.keys()), key="inv_sources")
         inv_source_ids = [source_options[lbl] for lbl in inv_labels]
 
         if st.button("Start Investigation", key="start_inv_btn") and inv_query.strip():
@@ -384,7 +380,6 @@ def main() -> None:
                 submitted_job = client.submit_investigation(
                     query=inv_query.strip(),
                     source_ids=inv_source_ids or None,
-                    policy=policy,
                     max_steps=int(max_steps),
                 )
                 run_id = submitted_job["run_id"]
@@ -411,9 +406,9 @@ def main() -> None:
 
         inv_data = st.session_state.get("last_investigation")
         if inv_data:
-            st.write(f"Run: `{inv_data.get('run_id')}` | State: `{inv_data.get('state')}` | Policy: `{inv_data.get('policy_profile')}`")
-            if inv_data.get("training"):
-                st.caption(f"Training note: {inv_data.get('training')}")
+            st.write(
+                f"Run: `{inv_data.get('run_id')}` | State: `{inv_data.get('state')}` | Routing: `{inv_data.get('routing', 'native_function_calling')}`"
+            )
             answer = inv_data.get("answer")
             if isinstance(answer, dict):
                 gen_id = (answer.get("context") or {}).get("generation_id")

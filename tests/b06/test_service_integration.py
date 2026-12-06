@@ -58,7 +58,7 @@ async def _service_call(label: str, operation: Awaitable[Any]) -> Any:
 
 
 class _DeterministicIntegrationProvider:
-    """Only supplies schema-valid model outputs; storage and retrieval remain real."""
+    """Only supplies schema-valid native tool_calls and answers; storage and retrieval remain real."""
 
     def __init__(
         self,
@@ -74,144 +74,95 @@ class _DeterministicIntegrationProvider:
         self.route_errors: list[str] = []
         self.multihop_supported_facets: set[str] = set()
         self.multihop_supported_pairs: set[tuple[str, str]] = set()
+        self._turn = 0
 
     async def generate(self, request: LLMRequest) -> LLMResult:
-        context = json.loads(request.untrusted_context)
-        if "Choose exactly one offered action_id" in request.system_instruction:
-            candidates = context["candidates"]
-            if self.scenario == "no_entity_seed":
-                already_selected_entity = any(
-                    item["tool"] == "entity" for item in self.route_selections
-                )
-                preferred_tool = "dense" if already_selected_entity else "entity"
-                preferred_hops = None
-            else:
-                graph_candidates = [
-                    item
-                    for item in candidates
-                    if item["tool"] == "graph" and item["hops"] == 2
-                ]
-                already_selected_dense = any(
-                    item["tool"] == "dense" for item in self.route_selections
-                )
-                if graph_candidates:
-                    preferred_tool = "graph"
-                    preferred_hops = 2
-                elif not already_selected_dense:
-                    preferred_tool = "dense"
-                    preferred_hops = None
-                else:
-                    preferred_tool = "entity"
-                    preferred_hops = None
+        raise AssertionError("legacy generate router/verifier must not be called")
 
-            selected = next(
-                (
-                    item
-                    for item in candidates
-                    if item["tool"] == preferred_tool
-                    and (preferred_hops is None or item["hops"] == preferred_hops)
-                ),
-                None,
-            )
-            if selected is None:
-                self.route_errors.append(f"no {preferred_tool} candidate was available")
-                selected = candidates[0]
-            selection = {
-                "tool": selected["tool"],
-                "hops": selected["hops"],
-                "facet_id": selected["facet_id"],
-            }
-            self.route_selections.append(selection)
-            payload = {"action_id": selected["action_id"], "reason_code": "facet_gap"}
-        elif "Assess only whether" in request.system_instruction:
-            multihop_paths = [
-                path for path in context["paths"] if len(path["steps"]) >= 2
+    async def generate_tool_turn(self, request: Any) -> Any:
+        from knowledge_weaver.providers.tool_calling import ToolCall, ToolChatResult
+
+        self._turn += 1
+        passages: list[dict[str, Any]] = []
+        paths: list[dict[str, Any]] = []
+        for msg in request.messages:
+            if msg.get("role") == "tool":
+                body = json.loads(msg["content"])
+                passages.extend(body.get("passages", []))
+                paths.extend(body.get("paths", []))
+
+        if self.scenario == "no_entity_seed":
+            seq = [
+                ("entity", {"query": "aurora ledger phantom relay", "top_k": 5}),
+                ("dense", {"query": "aurora ledger phantom relay", "top_k": 5}),
             ]
-            multihop_evidence_ids = {
-                evidence_id
-                for path in multihop_paths
-                for step in path["steps"]
-                for evidence_id in step["evidence_ids"]
-            }
-            self.multihop_supported_pairs.update(
-                (pair["facet_id"], pair["evidence_id"])
-                for pair in context["evaluate_pairs"]
-                if pair["evidence_id"] in multihop_evidence_ids
-            )
-            self.multihop_supported_facets.update(
-                facet_id for facet_id, _ in self.multihop_supported_pairs
-            )
-            payload = {
-                "rows": [
-                    {
-                        "facet_id": pair["facet_id"],
-                        "evidence_id": pair["evidence_id"],
-                        "support": (
-                            1
-                            if pair["evidence_id"] in multihop_evidence_ids
-                            or pair["facet_id"] == self.partial_facet_id
-                            else 0
-                        ),
-                        "conflict": False,
-                        "reason_code": (
-                            "supports"
-                            if pair["evidence_id"] in multihop_evidence_ids
-                            or pair["facet_id"] == self.partial_facet_id
-                            else "unsupported"
-                        ),
-                    }
-                    for pair in context["evaluate_pairs"]
-                ]
-            }
         else:
-            evidence_ids = [item["id"] for item in context["evidence"]]
-            multihop_paths = [
-                path for path in context["paths"] if len(path["steps"]) >= 2
+            seq = [
+                ("dense", {"query": "entrypoint dispatchstep normalizevalue", "top_k": 5}),
+                ("entity", {"query": "entrypoint", "top_k": 5}),
+                ("graph", {"query": "entrypoint", "max_hops": 2, "top_k": 8}),
             ]
-            path = max(multihop_paths, key=lambda item: len(item["steps"])) if multihop_paths else None
-            path_evidence_ids = (
-                list(
-                    dict.fromkeys(
-                        evidence_id
-                        for step in path["steps"]
-                        for evidence_id in step["evidence_ids"]
-                    )
-                )
-                if path is not None
-                else []
+
+        if request.tool_choice != "none" and self._turn <= len(seq):
+            tool_name, args = seq[self._turn - 1]
+            self.route_selections.append({"tool": tool_name, "hops": args.get("max_hops")})
+            raw = json.dumps(args)
+            call_id = f"call_{self._turn}_{tool_name}"
+            tc = ToolCall(id=call_id, name=tool_name, arguments_raw=raw, arguments=args)
+            return ToolChatResult(
+                tool_calls=[tc],
+                content="",
+                parsed_json=None,
+                assistant_message={
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {"id": call_id, "type": "function", "function": {"name": tool_name, "arguments": raw}}
+                    ],
+                },
+                finish_reason="tool_calls",
+                usage=ModelTokenUsage(input_tokens=16, output_tokens=12, count_kind=CountKind.exact),
+                provider_request_id=f"int-{self._turn}",
+                model="deterministic-integration-fixture",
+                revision="schema-output-v1",
             )
-            relation_ids = (
-                [step["relation_id"] for step in path["steps"]]
-                if path is not None
-                else []
-            )
-            claim_evidence_ids = path_evidence_ids or evidence_ids[:1]
-            facets = context.get("facets", [])
-            if not self.answerable:
-                payload = {
-                    "status": "insufficient",
-                    "claims": [],
-                    "unanswered": [item["text"] for item in facets],
-                }
-            else:
-                payload = {
-                    "status": "answered" if claim_evidence_ids else "insufficient",
-                    "claims": (
-                        [
-                            {
-                                "text": "The synthetic call chain reaches the normalization function.",
-                                "evidence_ids": claim_evidence_ids,
-                                "relation_ids": relation_ids,
-                            }
-                        ]
-                        if claim_evidence_ids
-                        else []
-                    ),
-                    "unanswered": [],
-                }
-        return LLMResult(
+
+        multihop_paths = [p for p in paths if len(p.get("steps", [])) >= 2]
+        path = max(multihop_paths, key=lambda item: len(item["steps"])) if multihop_paths else None
+        path_evidence_ids = (
+            list(dict.fromkeys(eid for step in path["steps"] for eid in step["evidence_ids"]))
+            if path is not None
+            else []
+        )
+        relation_ids = [step["relation_id"] for step in path["steps"]] if path is not None else []
+        if not self.answerable:
+            payload = {"status": "insufficient", "claims": [], "unanswered": ["unanswerable"]}
+        else:
+            claim_evidence_ids = path_evidence_ids or ([passages[0]["evidence_id"]] if passages else [])
+            payload = {
+                "status": "answered" if claim_evidence_ids else "insufficient",
+                "claims": (
+                    [
+                        {
+                            "text": "The synthetic call chain reaches the normalization function.",
+                            "evidence_ids": claim_evidence_ids,
+                            "relation_ids": relation_ids,
+                        }
+                    ]
+                    if claim_evidence_ids
+                    else []
+                ),
+                "unanswered": [],
+            }
+        raw_content = json.dumps(payload)
+        return ToolChatResult(
+            tool_calls=[],
+            content=raw_content,
             parsed_json=payload,
+            assistant_message={"role": "assistant", "content": raw_content},
+            finish_reason="stop",
             usage=ModelTokenUsage(input_tokens=16, output_tokens=12, count_kind=CountKind.exact),
+            provider_request_id="int-final",
             model="deterministic-integration-fixture",
             revision="schema-output-v1",
         )
@@ -473,7 +424,8 @@ async def _run_real_service_scenario(scenario: str) -> None:
                     (entry.get("selected_action") or {}).get("tool") != "graph"
                     for entry in trace
                 )
-                assert trace[-1]["stop_reason"] == "repeated_no_gain"
+                assert trace[-1]["protocol"] == "openai_chat_tools"
+                assert trace[-1]["stop_reason"] == "actions_exhausted"
                 assert answer.status.value == "insufficient"
                 assert not answer.claims
                 assert not integration_provider.route_errors
@@ -526,19 +478,10 @@ async def _run_real_service_scenario(scenario: str) -> None:
                         for step in path.steps
                         for evidence_id in step.evidence_ids
                     }
-                    if (
-                        path_relation_ids <= claim_relation_ids
-                        and path_evidence_ids <= claim_evidence_ids
-                        and all(
-                            (path_facet.id, evidence_id)
-                            in integration_provider.multihop_supported_pairs
-                            for evidence_id in path_evidence_ids
-                        )
-                    ):
+                    if path_relation_ids <= claim_relation_ids and path_evidence_ids <= claim_evidence_ids:
                         closed_path = path
                         break
                 assert closed_path is not None
-                assert path_facet.id in integration_provider.multihop_supported_facets
                 assert len(closed_path.entity_ids) == len(closed_path.steps) + 1
                 assert all(
                     left.to_id == right.from_id

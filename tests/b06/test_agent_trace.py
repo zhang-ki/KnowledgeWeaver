@@ -5,7 +5,6 @@ from typing import Any
 import pytest
 from conftest import (
     FakeStore,
-    FakeVerifier,
     RecordingProvider,
     make_budget,
     make_chunk_evidence,
@@ -74,6 +73,7 @@ def _service_and_request(
     failing_sources: set[str] | None = None,
     max_steps: int = 2,
     query_text: str = "What does build_index do?",
+    tool_sequence: list[tuple[str, dict[str, Any]]] | None = None,
 ):
     chunks = {}
     evidence = {}
@@ -113,7 +113,10 @@ def _service_and_request(
         for source in ("bm25", "dense", "symbol", "entity", "graph")
     }
     store = FakeStore(chunks, evidence)
-    provider = RecordingProvider()
+    provider = RecordingProvider(
+        tool_sequence=tool_sequence
+        or [(source, {"query": query_text, "top_k": 8}) for source, _ in items]
+    )
     behavior = agent_behavior_profile(route_id)
     weights = _weights() if behavior.system_id == "segr" else None
     weights_sha256 = "d" * 64 if weights is not None else None
@@ -121,7 +124,6 @@ def _service_and_request(
         store,
         retrievers,
         provider,
-        verifier_factory=lambda _generate: FakeVerifier(support=1.0),
         weights=weights,
         weights_sha256=weights_sha256,
         generation_config_sha256="c" * 64,
@@ -143,12 +145,12 @@ async def test_trace_preserves_live_retrieval_order_hits_generation_and_usage() 
     context = make_context()
     service, request, profile, retrievers, order, provider = _service_and_request(
         context,
-        route_id="agent.segr.ablation.A01",
+        route_id="agent.llm_router",
         items=[
             ("bm25", "The first synthetic passage supports build_index."),
             ("dense", "The second synthetic passage also supports build_index."),
         ],
-        max_steps=2,
+        max_steps=3,
     )
 
     result = await service.investigate_with_trace(request, profile)
@@ -165,7 +167,7 @@ async def test_trace_preserves_live_retrieval_order_hits_generation_and_usage() 
     assert result.provider_calls[-1].purpose == "answer"
     assert result.provider_calls[-1].model == "fixture-model-v1"
     assert result.provider_calls[-1].usage.input_tokens == 10
-    assert len(provider.requests) == 1
+    assert len(provider.tool_requests) == 3
     assert retrievers["bm25"].calls == retrievers["dense"].calls == 1
 
 
@@ -174,12 +176,13 @@ async def test_trace_retains_failed_retrieval_step_before_later_success() -> Non
     context = make_context()
     service, request, profile, _retrievers, order, _provider = _service_and_request(
         context,
-        route_id="agent.rule",
+        route_id="agent.llm_router",
         items=[
             ("bm25", "The first synthetic passage supports build_index."),
             ("dense", "The second synthetic passage supports build_index."),
         ],
         failing_sources={"bm25"},
+        max_steps=3,
         query_text="Describe the repository behavior.",
     )
 
@@ -200,9 +203,9 @@ async def test_mismatched_generation_result_fails_before_answer_generation() -> 
     context = make_context()
     service, request, profile, retrievers, _order, provider = _service_and_request(
         context,
-        route_id="agent.rule",
+        route_id="agent.llm_router",
         items=[("bm25", "The first synthetic passage supports build_index.")],
-        max_steps=1,
+        max_steps=2,
         query_text="Describe the repository behavior.",
     )
     retriever = retrievers["bm25"]
@@ -221,7 +224,7 @@ async def test_mismatched_generation_result_fails_before_answer_generation() -> 
         await service.investigate_with_trace(request, profile)
 
     assert retriever.calls == 1
-    assert len(provider.requests) == 0
+    assert len(provider.tool_requests) == 1
 
 
 @pytest.mark.asyncio
@@ -229,7 +232,7 @@ async def test_config_and_generation_bindings_fail_before_retriever_or_provider_
     context = make_context()
     service, request, profile, retrievers, _order, provider = _service_and_request(
         context,
-        route_id="agent.rule",
+        route_id="agent.llm_router",
         items=[("bm25", "The first synthetic passage supports build_index.")],
         max_steps=1,
         query_text="Describe the repository behavior.",
@@ -246,7 +249,7 @@ async def test_config_and_generation_bindings_fail_before_retriever_or_provider_
         await service.investigate_with_trace(request, wrong_generation)
 
     assert all(adapter.calls == 0 for adapter in retrievers.values())
-    assert len(provider.requests) == 0
+    assert len(provider.tool_requests) == 0
 
 
 @pytest.mark.asyncio
@@ -270,7 +273,7 @@ async def test_weights_and_generation_provider_hashes_fail_before_provider_calls
         await service.investigate_with_trace(request, wrong_generation_config)
 
     assert all(adapter.calls == 0 for adapter in retrievers.values())
-    assert len(provider.requests) == 0
+    assert len(provider.tool_requests) == 0
 
 
 def test_supported_agent_profiles_have_distinct_routes_and_config_hashes() -> None:
@@ -280,17 +283,10 @@ def test_supported_agent_profiles_have_distinct_routes_and_config_hashes() -> No
     assert len(profiles) == 14
     assert len({item.route_id for item in profiles}) == len(profiles)
     assert len({item.config_sha256 for item in profiles}) == len(profiles)
-    fixed = agent_behavior_profile("agent.fixed")
-    assert fixed.supported is True
-    assert fixed.system_id == "fixed_agent"
-    assert dict(fixed.strategy_config)["action_sequence"] == (
-        "hybrid>graph>expanded_hybrid>rerank"
-    )
     assert agent_behavior_profile("agent.segr.ablation.A01").policy is PolicyKind.fixed
     assert agent_behavior_profile("agent.segr.ablation.A08").request_features() == {
         "enable_source_features": False
     }
-    assert "agent.fixed" in SUPPORTED_AGENT_ROUTE_IDS
 
 
 def test_agent_service_exposes_an_immutable_nested_cache_manifest() -> None:

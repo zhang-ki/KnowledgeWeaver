@@ -203,17 +203,22 @@ class FakeVerifier:
 
 
 class RecordingProvider:
-    def __init__(self, *, bad_citations: bool = False) -> None:
+    def __init__(
+        self,
+        *,
+        bad_citations: bool = False,
+        tool_sequence: list[tuple[str, dict[str, Any]]] | None = None,
+    ) -> None:
         self.requests: list[LLMRequest] = []
+        self.tool_requests: list[Any] = []
         self.bad_citations = bad_citations
+        self.tool_sequence = tool_sequence or [("bm25", {"query": "What does build_index do?", "top_k": 8})]
+        self._tool_idx = 0
 
     async def generate(self, request: LLMRequest) -> LLMResult:
         self.requests.append(request)
         context = json.loads(request.untrusted_context)
-        if "Choose exactly one offered action_id" in request.system_instruction:
-            action_id = context["candidates"][0]["action_id"]
-            payload = {"action_id": action_id, "reason_code": "facet_gap"}
-        elif "Assess only whether" in request.system_instruction:
+        if "Assess only whether" in request.system_instruction:
             payload = {
                 "rows": [
                     {
@@ -237,6 +242,71 @@ class RecordingProvider:
         return LLMResult(
             parsed_json=payload,
             usage=ModelTokenUsage(input_tokens=10, output_tokens=8, count_kind="exact"),
+            model="fixture-model-v1",
+            revision="fixture-revision-1",
+        )
+
+    async def generate_tool_turn(self, request: Any) -> Any:
+        from knowledge_weaver.providers.tool_calling import ToolCall, ToolChatResult
+
+        self.tool_requests.append(request)
+        offered_ids: list[str] = []
+        for msg in request.messages:
+            if msg.get("role") == "tool":
+                body = json.loads(msg["content"])
+                for p in body.get("passages", []):
+                    if p["evidence_id"] not in offered_ids:
+                        offered_ids.append(p["evidence_id"])
+
+        if request.tool_choice != "none" and self._tool_idx < len(self.tool_sequence):
+            allowed = {spec.name for spec in request.tools}
+            while self._tool_idx < len(self.tool_sequence):
+                name, args = self.tool_sequence[self._tool_idx]
+                self._tool_idx += 1
+                if name in allowed:
+                    raw = json.dumps(args)
+                    call_id = f"call_{self._tool_idx}_{name}"
+                    tc = ToolCall(id=call_id, name=name, arguments_raw=raw, arguments=dict(args))
+                    return ToolChatResult(
+                        tool_calls=[tc],
+                        content="",
+                        parsed_json=None,
+                        assistant_message={
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": [
+                                {
+                                    "id": call_id,
+                                    "type": "function",
+                                    "function": {"name": name, "arguments": raw},
+                                }
+                            ],
+                        },
+                        finish_reason="tool_calls",
+                        usage=ModelTokenUsage(input_tokens=10, output_tokens=8, count_kind="exact"),
+                        provider_request_id=f"req-{self._tool_idx}",
+                        model="fixture-model-v1",
+                        revision="fixture-revision-1",
+                    )
+
+        if not offered_ids:
+            payload = {"status": "insufficient", "claims": [], "unanswered": ["No evidence returned."]}
+        else:
+            selected = "00000000-0000-0000-0000-000000000001" if self.bad_citations else offered_ids[0]
+            payload = {
+                "status": "answered",
+                "claims": [{"text": "The supplied passage describes the function.", "evidence_ids": [selected], "relation_ids": []}],
+                "unanswered": [],
+            }
+        raw_content = json.dumps(payload)
+        return ToolChatResult(
+            tool_calls=[],
+            content=raw_content,
+            parsed_json=payload,
+            assistant_message={"role": "assistant", "content": raw_content},
+            finish_reason="stop",
+            usage=ModelTokenUsage(input_tokens=10, output_tokens=8, count_kind="exact"),
+            provider_request_id="req-final",
             model="fixture-model-v1",
             revision="fixture-revision-1",
         )

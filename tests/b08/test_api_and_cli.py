@@ -48,7 +48,7 @@ class _FakeProduct:
                 "local_embedding": "configured",
                 "local_chat": "configured",
                 "external_providers": "disabled",
-                "policy": "fixed; no trained SEGR weights loaded",
+                "routing": "native_function_calling",
             },
             "can_answer_with_local_model": True,
         }
@@ -134,9 +134,8 @@ class _FakeProduct:
                     ],
                     "unanswered": [],
                 },
-                "trace": [{"step": 1, "action": "hybrid"}],
-                "policy_profile": body.policy,
-                "training": "none; fixed/rule policy only",
+                "trace": [{"step": 1, "protocol": "openai_chat_tools"}],
+                "routing": "native_function_calling",
             },
         )
         self.jobs[job.job_id] = job
@@ -294,6 +293,13 @@ def test_fastapi_routes_and_error_envelopes() -> None:
             bad = await client.post("/v1/investigations", json={"query": "q", "unknown_field": 1})
             assert bad.status_code == 422
             assert bad.json()["code"] == "SCHEMA_INVALID"
+
+            legacy_policy = await client.post(
+                "/v1/investigations",
+                json={"query": "q", "idempotency_key": "legacy-p", "policy": "fixed"},
+            )
+            assert legacy_policy.status_code == 422
+            assert legacy_policy.json()["code"] == "SCHEMA_INVALID"
 
             deleted = await client.request(
                 "DELETE",

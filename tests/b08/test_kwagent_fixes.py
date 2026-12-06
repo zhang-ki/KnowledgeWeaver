@@ -264,7 +264,13 @@ def test_symbol_and_entity_index_match_qualified_suffix_and_nl_queries() -> None
 
 
 @pytest.mark.asyncio
-async def test_agent_records_verifier_failure_into_observation_error() -> None:
+async def test_agent_rejects_non_tool_provider_and_records_channel_fault_in_tool_trace() -> None:
+    from knowledge_weaver.providers.tool_calling import (
+        ToolCall,
+        ToolChatRequest,
+        ToolChatResult,
+    )
+
     now = datetime.now(UTC)
     context = QueryContext(
         corpus_id=deterministic_id("b08_corpus", "1"),
@@ -311,21 +317,20 @@ async def test_agent_records_verifier_failure_into_observation_error() -> None:
             return CitationCheck(valid_ids=[i for i in ids if i == evidence.id], invalid=[])
 
     class _Retriever:
-        def __init__(self, channel: str) -> None:
+        def __init__(self, channel: str, *, fail: bool = False) -> None:
             self.channel = channel
+            self.fail = fail
 
         async def retrieve(self, query: RetrievalQuery) -> RetrievalResult:
+            if self.fail:
+                raise ProviderUnavailable("dense channel offline", category="network_error", retryable=True)
             return RetrievalResult(
                 context=query.context,
                 hits=[RetrievalHit(chunk_id=chunk_id, evidence_ids=[evidence.id], score=1.0, channel=self.channel, rank=1)],
                 usage=Usage(tool_calls=1, count_kind=CountKind.exact),
             )
 
-    class _FailingVerifier:
-        async def evaluate(self, _request: Any) -> Any:
-            raise ProviderUnavailable("verifier output rejected", category="response_invalid", retryable=False)
-
-    class _AnswerProvider:
+    class _NonToolProvider:
         async def generate(self, _request: LLMRequest) -> LLMResult:
             return LLMResult(
                 parsed_json={"status": "insufficient", "claims": [], "unanswered": ["q"]},
@@ -333,15 +338,6 @@ async def test_agent_records_verifier_failure_into_observation_error() -> None:
                 model="fixture",
                 revision="1",
             )
-
-    trace_entries: list[dict[str, Any]] = []
-    service = AgentServiceImpl(
-        _Store(),
-        {name: _Retriever(name) for name in ("bm25", "dense", "symbol", "entity", "graph")},
-        _AnswerProvider(),
-        verifier_factory=lambda _gen: _FailingVerifier(),
-        trace_callback=lambda _inv_id, entry: trace_entries.append(entry),
-    )
 
     query_id = deterministic_id("b08_q", "1")
     request = InvestigationRequest(
@@ -353,27 +349,96 @@ async def test_agent_records_verifier_failure_into_observation_error() -> None:
         ),
         context=context,
         budget=Budget(
-            max_steps=1,
+            max_steps=2,
             max_tool_calls=4,
             max_llm_calls=4,
             max_total_tokens=4000,
             deadline_utc=context.deadline_utc,
             max_graph_edges=50,
         ),
-        policy=PolicyKind.fixed,
+        policy=PolicyKind.llm,
         language=Language.en,
     )
 
+    non_tool_service = AgentServiceImpl(
+        _Store(),
+        {name: _Retriever(name) for name in ("bm25", "dense", "symbol", "entity", "graph")},
+        _NonToolProvider(),
+    )
+    with pytest.raises(ProviderUnavailable) as exc_info:
+        await non_tool_service.investigate(request)
+    assert exc_info.value.category == "tool_calling_unsupported"
+
+    class _RecoveringToolProvider:
+        def __init__(self) -> None:
+            self.turn = 0
+
+        async def generate(self, _request: LLMRequest) -> LLMResult:
+            raise AssertionError("generate should not be used for native tool turns")
+
+        async def generate_tool_turn(self, req: ToolChatRequest) -> ToolChatResult:
+            self.turn += 1
+            if self.turn == 1:
+                tc = ToolCall(id="call_dense_1", name="dense", arguments_raw='{"query":"validate_prefix"}', arguments={"query": "validate_prefix"})
+                return ToolChatResult(
+                    tool_calls=[tc],
+                    content="",
+                    parsed_json=None,
+                    assistant_message={"role": "assistant", "content": "", "tool_calls": [{"id": tc.id, "type": "function", "function": {"name": tc.name, "arguments": tc.arguments_raw}}]},
+                    finish_reason="tool_calls",
+                    usage=ModelTokenUsage(input_tokens=12, output_tokens=6, count_kind=CountKind.exact),
+                    provider_request_id="r1",
+                    model="fixture",
+                    revision="1",
+                )
+            if self.turn == 2:
+                assert req.messages[-1]["role"] == "tool"
+                assert req.messages[-1]["tool_call_id"] == "call_dense_1"
+                tc = ToolCall(id="call_bm25_2", name="bm25", arguments_raw='{"query":"validate_prefix"}', arguments={"query": "validate_prefix"})
+                return ToolChatResult(
+                    tool_calls=[tc],
+                    content="",
+                    parsed_json=None,
+                    assistant_message={"role": "assistant", "content": "", "tool_calls": [{"id": tc.id, "type": "function", "function": {"name": tc.name, "arguments": tc.arguments_raw}}]},
+                    finish_reason="tool_calls",
+                    usage=ModelTokenUsage(input_tokens=16, output_tokens=6, count_kind=CountKind.exact),
+                    provider_request_id="r2",
+                    model="fixture",
+                    revision="1",
+                )
+            final = {
+                "status": "answered",
+                "claims": [{"text": "validate_prefix checks prefix kw_.", "evidence_ids": [evidence.id], "relation_ids": []}],
+                "unanswered": [],
+            }
+            return ToolChatResult(
+                tool_calls=[],
+                content=json.dumps(final),
+                parsed_json=final,
+                assistant_message={"role": "assistant", "content": json.dumps(final)},
+                finish_reason="stop",
+                usage=ModelTokenUsage(input_tokens=20, output_tokens=12, count_kind=CountKind.exact),
+                provider_request_id="r3",
+                model="fixture",
+                revision="1",
+            )
+
+    trace_entries: list[dict[str, Any]] = []
+    retrievers = {name: _Retriever(name, fail=(name == "dense")) for name in ("bm25", "dense", "symbol", "entity", "graph")}
+    service = AgentServiceImpl(
+        _Store(),
+        retrievers,
+        _RecoveringToolProvider(),
+        trace_callback=lambda _inv_id, entry: trace_entries.append(entry),
+    )
     answer = await service.investigate(request)
-    assert answer.status is AnswerStatus.insufficient
+    assert answer.status is AnswerStatus.answered
     obs_errors = [
         entry["observation"]["error"]
         for entry in trace_entries
         if isinstance(entry.get("observation"), dict) and entry["observation"].get("error") is not None
     ]
-    assert obs_errors, f"expected observation error in trace_entries={trace_entries}"
-    assert ErrorCode.PROVIDER_UNAVAILABLE.value in obs_errors[0]
-    assert "verifier output rejected" in obs_errors[0]
+    assert obs_errors == [ErrorCode.PROVIDER_UNAVAILABLE.value]
 
 
 def test_structured_verifier_budget_and_reason_enum() -> None:
@@ -593,8 +658,6 @@ def test_final_answer_includes_step2_dense_evidence_beyond_first_10_bm25_hits() 
         PythonLocator,
         RetrievalHit,
         RetrievalResult,
-        SupportMatrix,
-        SupportRow,
         Usage,
     )
 
@@ -672,41 +735,71 @@ def test_final_answer_includes_step2_dense_evidence_beyond_first_10_bm25_hits() 
         async def retrieve(self, q: Any) -> RetrievalResult:
             return RetrievalResult(context=q.context, hits=self._hits, paths=[], warnings=[], partial=False, usage=Usage(tool_calls=1, count_kind=CountKind.exact))
 
-    class _FakeVerifier:
-        async def evaluate(self, req: VerifyRequest) -> SupportMatrix:
-            rows = []
-            for facet in req.facets:
-                for ev in req.evidence:
-                    rows.append(
-                        SupportRow(
-                            facet_id=facet.id,
-                            evidence_id=ev.id,
-                            support=1.0 if ev.id == dense_eid else 0.0,
-                            conflict=False,
-                            reason_code="supports" if ev.id == dense_eid else "unrelated",
-                        )
-                    )
-            return SupportMatrix(rows=rows, usage=Usage(count_kind=CountKind.exact))
+    offered_in_tool_messages: list[str] = []
 
-    offered_in_synthesis: list[str] = []
+    class _FakeToolGenerator:
+        def __init__(self) -> None:
+            self.turn = 0
 
-    class _FakeGenerator:
         async def generate(self, req: LLMRequest) -> LLMResult:
-            payload = json.loads(req.untrusted_context)
-            offered_in_synthesis.extend(payload["allowed_evidence_ids"])
-            return LLMResult(
-                parsed_json={
-                    "status": "answered",
-                    "claims": [
-                        {
-                            "text": "Conv2d.backward computes input and weight gradients via conv2d_backward_input_array and conv2d_backward_weight.",
-                            "evidence_ids": [dense_eid],
-                            "relation_ids": [],
-                        }
-                    ],
-                    "unanswered": [],
-                },
+            del req
+            raise AssertionError("legacy generate must not be called")
+
+        async def generate_tool_turn(self, req: Any) -> Any:
+            from knowledge_weaver.providers.tool_calling import ToolCall, ToolChatResult
+
+            self.turn += 1
+            for msg in req.messages:
+                if msg.get("role") == "tool":
+                    body = json.loads(msg["content"])
+                    offered_in_tool_messages.extend(
+                        p["evidence_id"] for p in body.get("passages", [])
+                    )
+            if self.turn == 1:
+                tc = ToolCall(id="tc-bm25", name="bm25", arguments_raw='{"query":"Conv2d backward","top_k":10}', arguments={"query": "Conv2d backward", "top_k": 10})
+                return ToolChatResult(
+                    tool_calls=[tc],
+                    content="",
+                    parsed_json=None,
+                    assistant_message={"role": "assistant", "content": "", "tool_calls": [{"id": tc.id, "type": "function", "function": {"name": tc.name, "arguments": tc.arguments_raw}}]},
+                    finish_reason="tool_calls",
+                    usage=ModelTokenUsage(input_tokens=40, output_tokens=12, count_kind=CountKind.exact),
+                    provider_request_id="t1",
+                    model="fixture",
+                    revision="1",
+                )
+            if self.turn == 2:
+                tc = ToolCall(id="tc-dense", name="dense", arguments_raw='{"query":"Conv2d.backward input weight gradient","top_k":5}', arguments={"query": "Conv2d.backward input weight gradient", "top_k": 5})
+                return ToolChatResult(
+                    tool_calls=[tc],
+                    content="",
+                    parsed_json=None,
+                    assistant_message={"role": "assistant", "content": "", "tool_calls": [{"id": tc.id, "type": "function", "function": {"name": tc.name, "arguments": tc.arguments_raw}}]},
+                    finish_reason="tool_calls",
+                    usage=ModelTokenUsage(input_tokens=60, output_tokens=12, count_kind=CountKind.exact),
+                    provider_request_id="t2",
+                    model="fixture",
+                    revision="1",
+                )
+            final = {
+                "status": "answered",
+                "claims": [
+                    {
+                        "text": "Conv2d.backward computes input and weight gradients via conv2d_backward_input_array and conv2d_backward_weight.",
+                        "evidence_ids": [dense_eid],
+                        "relation_ids": [],
+                    }
+                ],
+                "unanswered": [],
+            }
+            return ToolChatResult(
+                tool_calls=[],
+                content=json.dumps(final),
+                parsed_json=final,
+                assistant_message={"role": "assistant", "content": json.dumps(final)},
+                finish_reason="stop",
                 usage=ModelTokenUsage(input_tokens=100, output_tokens=40, count_kind=CountKind.exact),
+                provider_request_id="t3",
                 model="fixture",
                 revision="1",
             )
@@ -720,8 +813,7 @@ def test_final_answer_includes_step2_dense_evidence_beyond_first_10_bm25_hits() 
             "entity": _FakeRetriever([]),
             "graph": _FakeRetriever([]),
         },  # type: ignore[arg-type]
-        lambda _budget: _FakeGenerator(),  # type: ignore[arg-type]
-        verifier_factory=lambda _gen: _FakeVerifier(),  # type: ignore[arg-type]
+        lambda _budget: _FakeToolGenerator(),  # type: ignore[arg-type]
     )
     query = Query(
         id=deterministic_id("b08_s2_q", "1"),
@@ -733,11 +825,11 @@ def test_final_answer_includes_step2_dense_evidence_beyond_first_10_bm25_hits() 
         query=query,
         context=context,
         budget=Budget(deadline_utc=context.deadline_utc, max_steps=4, max_tool_calls=12, max_llm_calls=8, max_total_tokens=20_000),
-        policy=PolicyKind.fixed,
+        policy=PolicyKind.llm,
         features={"enable_expansion": False, "enable_reranker": False, "enable_sufficiency_stop": True, "enable_dynamic_stop": True},
     )
     answer = asyncio.run(service.investigate(req))
-    assert dense_eid in offered_in_synthesis
+    assert dense_eid in offered_in_tool_messages
     assert answer.status is AnswerStatus.answered
     assert len(answer.claims) == 1
     assert answer.claims[0].evidence_ids == [dense_eid]

@@ -1,4 +1,4 @@
-"""Bounded evidence-gathering runtime and comparable retrieval policies."""
+"""Bounded evidence-gathering runtime with model-native Function Calling."""
 
 from .evidence import EvidenceEntry, EvidenceLedger
 from .execution_profiles import (
@@ -7,7 +7,7 @@ from .execution_profiles import (
     AgentBehaviorProfile,
     agent_behavior_profile,
 )
-from .policies import FixedAgentPolicy, FixedPolicy, LLMRoutingPolicy, RulePolicy, SegrPolicy
+from .policies import SegrPolicy
 from .service import FEATURE_DEFAULTS, AgentCacheStateManifest, AgentServiceImpl
 from .verifier import StructuredEvidenceVerifier
 from .weights import FEATURE_ORDER, SegrPolicyWeights, load_policy_weights
@@ -22,10 +22,6 @@ __all__ = [
     "AgentServiceImpl",
     "EvidenceEntry",
     "EvidenceLedger",
-    "FixedAgentPolicy",
-    "FixedPolicy",
-    "LLMRoutingPolicy",
-    "RulePolicy",
     "SegrPolicy",
     "SegrPolicyWeights",
     "StructuredEvidenceVerifier",

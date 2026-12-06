@@ -146,7 +146,6 @@ def _investigate(args: argparse.Namespace) -> int:
             "query": args.query,
             "idempotency_key": args.idempotency_key or str(uuid4()),
             "source_ids": args.source_id,
-            "policy": args.policy,
             "max_steps": args.max_steps,
             "timeout_seconds": args.timeout,
         },
@@ -295,7 +294,6 @@ def build_parser() -> argparse.ArgumentParser:
     investigate.add_argument("--run-id")
     investigate.add_argument("--idempotency-key")
     investigate.add_argument("--source-id", action="append")
-    investigate.add_argument("--policy", choices=("fixed", "rule"), default="fixed")
     investigate.add_argument("--max-steps", type=int, default=6)
     investigate.add_argument("--timeout", type=int, default=300)
     investigate.add_argument("--no-wait", dest="wait", action="store_false")

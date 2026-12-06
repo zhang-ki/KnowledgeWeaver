@@ -778,7 +778,6 @@ class KnowledgeWeaverMqBridge:
                     return events
                 source_ids = mapped_source_ids
 
-        policy = str(payload.get("policy") or "fixed")
         max_steps = int(payload.get("maxSteps") or payload.get("max_steps") or 6)
         conversation_history = extract_conversation_history(payload)
         conversation_summary = _extract_optional_text(
@@ -805,7 +804,6 @@ class KnowledgeWeaverMqBridge:
             "query": query,
             "corpus_id": cmd["corpus_id"],
             "source_ids": source_ids,
-            "policy": policy if policy in {"fixed", "rule"} else "fixed",
             "max_steps": max(1, min(6, max_steps)),
             "idempotency_key": f"mq:{cmd['message_id']}",
         }
@@ -841,15 +839,24 @@ class KnowledgeWeaverMqBridge:
                 time.sleep(0.5)
 
             if inv_state.get("state") != "succeeded":
+                raw_err = inv_state.get("error")
+                if isinstance(raw_err, dict):
+                    err_code = str(raw_err.get("code") or "INVESTIGATION_FAILED")
+                    err_msg = str(raw_err.get("message") or "Investigation did not succeed.")
+                    err_retryable = bool(raw_err.get("retryable", False))
+                else:
+                    err_code = "INVESTIGATION_FAILED"
+                    err_msg = str(raw_err or "Investigation did not succeed.")
+                    err_retryable = False
                 _emit(
                     "kw.event.task.failed",
                     build_failed_event(
                         task_id=cmd["task_id"],
                         trace_id=cmd["trace_id"],
                         command_message_id=cmd["message_id"],
-                        error_code="INVESTIGATION_FAILED",
-                        error_message=str(inv_state.get("error") or "Investigation did not succeed."),
-                        retryable=False,
+                        error_code=err_code,
+                        error_message=err_msg,
+                        retryable=err_retryable,
                     ),
                 )
                 return events
@@ -942,7 +949,7 @@ def _dispatch_command_in_worker(
         def _wrapped() -> None:
             try:
                 fn()
-            except BaseException as exc:  # noqa: BLE001 - marshal error back to worker thread.
+            except BaseException as exc:  # noqa: BLE001
                 err.append(exc)
             finally:
                 done.set()
@@ -997,7 +1004,7 @@ def _dispatch_command_in_worker(
                 flush=True,
             )
             _nack()
-        except Exception as exc:  # noqa: BLE001 - never silently wedge prefetch=1 on unexpected errors.
+        except Exception as exc:  # noqa: BLE001
             print(
                 f"[mq-bridge] unexpected command worker error (nack -> DLQ): {exc.__class__.__name__}: {exc}",
                 file=sys.stderr,

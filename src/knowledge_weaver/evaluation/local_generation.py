@@ -9,10 +9,11 @@ from collections.abc import Awaitable, Callable
 from copy import deepcopy
 from dataclasses import dataclass
 from decimal import Decimal
+from typing import Any
 from urllib.parse import urlsplit
 
 from knowledge_weaver.core.budget import BudgetLedger, BudgetReservation
-from knowledge_weaver.core.errors import ProviderUnavailable
+from knowledge_weaver.core.errors import KnowledgeWeaverError, ProviderUnavailable
 from knowledge_weaver.models import LLMRequest, LLMResult
 from knowledge_weaver.providers._common import (
     StructuredResponseInvalid,
@@ -22,6 +23,12 @@ from knowledge_weaver.providers._common import (
 )
 from knowledge_weaver.providers._retry import post_with_retries
 from knowledge_weaver.providers.http import HttpxJsonTransport, JsonTransport
+from knowledge_weaver.providers.tool_calling import (
+    ToolChatRequest,
+    ToolChatResult,
+    estimate_tool_request_tokens,
+    parse_openai_tool_chat_response,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -174,6 +181,77 @@ class DevLocalOpenAICompatibleGenerationProvider:
                 retryable=False,
             ) from None
         await reservation.finish(usage)
+        return result
+
+    async def generate_tool_turn(self, request: ToolChatRequest) -> ToolChatResult:
+        payload: dict[str, Any] = {
+            "model": self.profile.model,
+            "messages": [dict(msg) for msg in request.messages],
+            "max_tokens": request.max_output_tokens,
+            "temperature": 0,
+        }
+        response_schema = deepcopy(request.response_schema) if request.response_schema is not None else None
+        if request.tool_choice != "none" and request.tools:
+            payload["tools"] = [spec.to_openai_tool() for spec in request.tools]
+            payload["tool_choice"] = request.tool_choice
+        elif request.tool_choice == "none" and response_schema is not None:
+            payload["response_format"] = {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "kw_structured_answer",
+                    "strict": True,
+                    "schema": response_schema,
+                },
+            }
+
+        input_estimate = estimate_tool_request_tokens(request)
+
+        async def reserve() -> BudgetReservation:
+            return await self.budget.reserve_llm_call(
+                input_tokens_estimate=input_estimate,
+                max_output_tokens=request.max_output_tokens,
+                estimated_currency=Decimal(0),
+            )
+
+        body, reservation = await post_with_retries(
+            self.transport,
+            self.profile.endpoint_url,
+            payload,
+            {"Content-Type": "application/json"},
+            timeout_seconds=min(request.timeout_seconds, self.profile.timeout_seconds),
+            max_attempts=1,
+            backoff_seconds=0,
+            reserve=reserve,
+            local_only=True,
+            sleep=self.sleep,
+        )
+        try:
+            result = parse_openai_tool_chat_response(
+                body,
+                model=self.profile.model,
+                tool_choice=request.tool_choice,
+                response_schema=response_schema,
+            )
+            if (
+                result.parsed_json is not None
+                and result.parsed_json.get("status") == "answered"
+                and not result.parsed_json.get("claims")
+            ):
+                raise StructuredResponseInvalid(
+                    "an answered local response must contain at least one cited claim",
+                    diagnostic={"failure_stage": "answered_claim_validation"},
+                )
+        except KnowledgeWeaverError:
+            await reservation.finish(None)
+            raise
+        except (AttributeError, KeyError, IndexError, TypeError, ValueError, OverflowError):
+            await reservation.finish(None)
+            raise ProviderUnavailable(
+                "local chat response could not be validated",
+                category="response_invalid",
+                retryable=False,
+            ) from None
+        await reservation.finish(result.usage)
         return result
 
 

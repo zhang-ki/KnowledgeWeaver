@@ -9,7 +9,6 @@ import pytest
 from conftest import (
     FakeRetriever,
     FakeStore,
-    FakeVerifier,
     RecordingProvider,
     make_budget,
     make_chunk_evidence,
@@ -21,15 +20,13 @@ from knowledge_weaver.agent import (
     FEATURE_ORDER,
     AgentServiceImpl,
     EvidenceLedger,
-    RulePolicy,
     SegrPolicy,
     SegrPolicyWeights,
     load_policy_weights,
 )
 from knowledge_weaver.agent.features import extract_exact_symbol, feature_vector
 from knowledge_weaver.agent.service import (
-    _build_candidates,
-    _gain_reward,
+    _build_tool_specs,
     _metrics,
     _safe_features,
 )
@@ -40,7 +37,7 @@ from knowledge_weaver.agent.weights import (
     policy_fingerprint,
 )
 from knowledge_weaver.core.budget import BudgetLedger
-from knowledge_weaver.core.errors import KnowledgeWeaverError
+from knowledge_weaver.core.errors import ErrorCode, KnowledgeWeaverError
 from knowledge_weaver.core.ids import deterministic_id
 from knowledge_weaver.models import (
     Action,
@@ -50,7 +47,6 @@ from knowledge_weaver.models import (
     IndexChannel,
     InvestigationRequest,
     InvestigationState,
-    LLMResult,
     ModelTokenUsage,
     Observation,
     PolicyKind,
@@ -60,11 +56,10 @@ from knowledge_weaver.models import (
     RetrievalResult,
     SourceKind,
     StopReason,
-    SupportMatrix,
-    SupportRow,
     Usage,
     VerifyRequest,
 )
+from knowledge_weaver.providers import ToolCall, ToolChatRequest, ToolChatResult
 from knowledge_weaver.retrieval import DenseRetriever
 
 
@@ -145,7 +140,13 @@ def _weights(*, coefficient: float = 0.0) -> SegrPolicyWeights:
     return SegrPolicyWeights.model_validate(values)
 
 
-def _request(context: QueryContext, *, policy: PolicyKind = PolicyKind.fixed, features: dict[str, Any] | None = None, budget: Any | None = None) -> InvestigationRequest:
+def _request(
+    context: QueryContext,
+    *,
+    policy: PolicyKind = PolicyKind.llm,
+    features: dict[str, Any] | None = None,
+    budget: Any | None = None,
+) -> InvestigationRequest:
     query = make_query(context)
     return InvestigationRequest(
         query=query,
@@ -173,6 +174,7 @@ def _result_for(chunk: Any, evidence: Any, context: QueryContext) -> RetrievalRe
 
 
 def _fake_registry(context: QueryContext, result: RetrievalResult) -> dict[str, FakeRetriever]:
+    del context
     return {
         family: FakeRetriever(lambda query: result.model_copy(update={"context": query.context}))
         for family in ("bm25", "dense", "symbol", "entity", "graph")
@@ -187,8 +189,8 @@ def test_12d_features_and_query_ema_cost_are_hand_calculable() -> None:
     vector = feature_vector(state, action)
     assert len(vector) == 12
     assert vector[0:6] == pytest.approx([1.0, 1.0, 1.0, 0.0, 0.0, 1.0])
-    assert vector[6] == pytest.approx(0.5)  # EMA=0 maps to the frozen [0, 1] feature range.
-    assert vector[7] == pytest.approx(0.2)  # Four unique lexical tokens / 20.
+    assert vector[6] == pytest.approx(0.5)
+    assert vector[7] == pytest.approx(0.2)
     assert vector[8:12] == pytest.approx([1.0, 0.0, 0.0, 1.0])
     assert extract_exact_symbol("What is the repository structure?") is None
     assert extract_exact_symbol("What does build_index do?") == "build_index"
@@ -201,9 +203,9 @@ def test_12d_features_and_query_ema_cost_are_hand_calculable() -> None:
     assert observed.policy_memory["gain_ema"]["symbol"] == pytest.approx(0.3)
     decision = policy.choose(observed, [action])
     score = decision.candidate_scores[0]
-    assert score.predicted_gain == pytest.approx(0.54)  # 0.8 * 0.6 prior + 0.2 * 0.3 EMA.
-    assert score.estimated_cost == pytest.approx(0.1)  # 0.5*100/1000 + 0.5*1000/10000.
-    assert score.utility == pytest.approx(0.51)  # gain - 0.3*cost; no duplicate penalty.
+    assert score.predicted_gain == pytest.approx(0.54)
+    assert score.estimated_cost == pytest.approx(0.1)
+    assert score.utility == pytest.approx(0.51)
     assert "profile=prior" in (score.reason or "")
 
 
@@ -232,17 +234,6 @@ def test_cold_start_prior_is_frozen_and_a08_removes_source_signals() -> None:
     assert disabled_vector[2] == disabled_vector[5] == disabled_vector[8] == disabled_vector[9] == 0.0
     disabled = SegrPolicy(enable_source_features=False)
     assert disabled._predicted_gain(seeded_exact, exact_action, disabled_vector)[0] == pytest.approx(0.2)
-
-    no_source_state = _state(context, "Describe the repository behavior.")
-    rule_actions = [
-        _action(context, tool, facet_id=plain.subquestions[0].id)
-        for tool in (ActionTool.symbol, ActionTool.entity, ActionTool.bm25)
-    ]
-    with_source_terms = RulePolicy(enable_source_features=False).choose(plain, rule_actions)
-    without_source_terms = RulePolicy(enable_source_features=False).choose(no_source_state, rule_actions)
-    assert [item.predicted_gain for item in with_source_terms.candidate_scores] == [
-        item.predicted_gain for item in without_source_terms.candidate_scores
-    ]
 
 
 def test_dense_index_provider_must_use_the_investigation_ledger() -> None:
@@ -317,116 +308,6 @@ def test_learned_tie_is_resolved_by_stable_action_key() -> None:
     assert all("profile=learned" in (item.reason or "") for item in decision.candidate_scores)
 
 
-def test_rule_policy_routes_symbol_and_multihop_gaps_differently() -> None:
-    context = make_context()
-    symbol_state = _state(context, "Show the exact implementation of `build_index`.", required=[SourceKind.python_repo])
-    symbol_actions = [
-        _action(context, ActionTool.symbol, facet_id=symbol_state.subquestions[0].id),
-        _action(context, ActionTool.graph, facet_id=symbol_state.subquestions[0].id),
-    ]
-    assert RulePolicy().choose(symbol_state, symbol_actions).action.tool is ActionTool.symbol
-
-    graph_state = _state(
-        context,
-        "How does Pipeline connect to Evidence through Repository?",
-        required=[SourceKind.markdown, SourceKind.python_repo],
-        memory={"seed_available": True},
-    )
-    graph_actions = [
-        _action(context, ActionTool.symbol, facet_id=graph_state.subquestions[0].id),
-        _action(context, ActionTool.graph, facet_id=graph_state.subquestions[0].id),
-    ]
-    assert RulePolicy().choose(graph_state, graph_actions).action.tool is ActionTool.graph
-
-
-@pytest.mark.asyncio
-async def test_graph_actions_require_entity_seed_for_generation_and_execution(
-    evidence_bundle: Any,
-) -> None:
-    context = make_context()
-    store, chunk, evidence = evidence_bundle
-    result = _result_for(chunk, evidence, context)
-    retrievers = _fake_registry(context, result)
-    state = _state(context, "How does Pipeline connect to Evidence?")
-    actions, _ = _build_candidates(
-        state,
-        EvidenceLedger(),
-        retrievers,
-        _safe_features({"enable_expansion": False}),
-        None,
-        make_budget(context),
-        0,
-        0,
-        False,
-    )
-    assert all(action.tool is not ActionTool.graph for action in actions)
-
-    service = AgentServiceImpl(store, retrievers, RecordingProvider())
-    graph_action = _action(context, ActionTool.graph, facet_id=state.subquestions[0].id)
-    request = _request(context)
-    with pytest.raises(KnowledgeWeaverError, match="requires a resolved entity seed"):
-        await service._run_retriever(
-            graph_action,
-            request,
-            retrievers,
-            request.budget,
-            request.budget.deadline_utc,
-            state,
-        )
-    assert retrievers["graph"].queries == []
-
-    seeded = state.model_copy(
-        update={"policy_memory": {**state.policy_memory, "seed_available": True}}
-    )
-    seeded_actions, _ = _build_candidates(
-        seeded,
-        EvidenceLedger(),
-        retrievers,
-        _safe_features({"enable_expansion": False}),
-        None,
-        make_budget(context),
-        0,
-        0,
-        False,
-    )
-    assert any(action.tool is ActionTool.graph for action in seeded_actions)
-    await service._run_retriever(
-        graph_action,
-        request,
-        retrievers,
-        request.budget,
-        request.budget.deadline_utc,
-        seeded,
-    )
-    assert len(retrievers["graph"].queries) == 1
-
-    multihop_query = make_query(
-        context,
-        "How does `build_index` connect to the repository?",
-        required_source_types=[SourceKind.python_repo],
-    )
-    seeded_service = AgentServiceImpl(
-        store,
-        retrievers,
-        RecordingProvider(),
-        verifier_factory=lambda _generate: FakeVerifier(support=0.0),
-    )
-    investigation = _request(
-        context,
-        policy=PolicyKind.rule,
-        features={"enable_expansion": False, "enable_reranker": False},
-        budget=make_budget(context, max_steps=4),
-    ).model_copy(update={"query": multihop_query})
-    seeded_answer = await seeded_service.investigate(investigation)
-    selected_tools = [
-        (entry.get("selected_action") or {}).get("tool")
-        for entry in seeded_service.get_trace(seeded_answer.investigation_id)
-        if entry.get("selected_action")
-    ]
-    assert selected_tools[:2] == ["entity", "graph"]
-    assert len(retrievers["graph"].queries) == 2
-
-
 def test_policy_loader_validates_b07_artifact_fingerprint(tmp_path: Path) -> None:
     weights = _weights(coefficient=0.25)
     path = tmp_path / "segr.json"
@@ -456,7 +337,7 @@ async def test_evidence_ledger_keeps_citations_but_deduplicates_duplicate_group_
         new_ids = await ledger.absorb(result, store, context)
         assert new_ids == [evidence.id]
 
-    assert len(ledger.entries) == 2  # both original citations remain available
+    assert len(ledger.entries) == 2
     assert {entry.duplicate_key for entry in ledger.entries.values()} == {duplicate_group}
 
 
@@ -473,7 +354,7 @@ async def test_evidence_ledger_maps_python_locator_to_source_family() -> None:
 
 
 @pytest.mark.asyncio
-async def test_real_b04_channels_and_b05_graph_retriever_are_assembled(
+async def test_real_b04_channels_and_b05_graph_retriever_are_assembled_via_native_tools(
     evidence_bundle: Any,
     real_b04_retrievers: Any,
 ) -> None:
@@ -493,13 +374,8 @@ async def test_real_b04_channels_and_b05_graph_retriever_are_assembled(
     assert isinstance(tools["symbol"], SymbolRetriever)
     assert isinstance(tools["entity"], EntityRetriever)
     assert isinstance(tools["graph"], GraphRetriever)
-    provider = RecordingProvider()
-    service = AgentServiceImpl(
-        store,
-        tools,
-        provider,
-        verifier_factory=lambda generate: FakeVerifier(),
-    )
+    provider = RecordingProvider(tool_sequence=[("bm25", {"query": "build_index", "top_k": 8})])
+    service = AgentServiceImpl(store, tools, provider)
     answer = await service.investigate(_request(context))
 
     assert answer.status is AnswerStatus.answered
@@ -507,44 +383,11 @@ async def test_real_b04_channels_and_b05_graph_retriever_are_assembled(
     assert index.queries and index.queries[0].channel is IndexChannel.bm25
     assert not graph_index.queries
     assert store.validation_calls == 1
-    assert answer.usage.tool_calls == 2  # one B04 action plus stored-citation verification
+    assert answer.usage.tool_calls == 1
+    assert len(provider.tool_requests) == 2
+    assert provider.tool_requests[0].tool_choice == "required"
+    assert provider.tool_requests[1].messages[-1]["role"] == "tool"
     assert service.get_trace(answer.investigation_id)[-1]["stop_reason"] == StopReason.sufficient_evidence.value
-
-
-@pytest.mark.asyncio
-async def test_graph_action_is_omitted_when_entity_retrieval_has_no_seed(
-    real_b04_retrievers: Any,
-    evidence_bundle: Any,
-) -> None:
-    context = make_context()
-    store, _, _ = evidence_bundle
-    tools, _, graph_index = real_b04_retrievers
-    service = AgentServiceImpl(
-        store,
-        tools,
-        RecordingProvider(),
-        verifier_factory=lambda generate: FakeVerifier(support=0.0),
-    )
-    query = make_query(
-        context,
-        "How does Pipeline connect to Evidence through Repository?",
-        required_source_types=[SourceKind.markdown, SourceKind.python_repo],
-    )
-    request = InvestigationRequest(
-        query=query,
-        context=context,
-        budget=make_budget(context, max_steps=1),
-        policy=PolicyKind.rule,
-    )
-
-    answer = await service.investigate(request)
-
-    assert answer.status is AnswerStatus.insufficient
-    assert graph_index.queries == []
-    assert all(
-        (entry.get("selected_action") or {}).get("tool") != "graph"
-        for entry in service.get_trace(answer.investigation_id)
-    )
 
 
 @pytest.mark.asyncio
@@ -552,8 +395,8 @@ async def test_insufficient_answer_without_evidence_and_cancelled_request_stop_s
     context = make_context()
     empty = RetrievalResult(context=context, hits=[], usage=Usage(count_kind=CountKind.exact))
     retrievers = _fake_registry(context, empty)
-    provider = RecordingProvider()
-    service = AgentServiceImpl(FakeStore({}, {}), retrievers, provider, verifier_factory=lambda generate: FakeVerifier())
+    provider = RecordingProvider(tool_sequence=[("bm25", {"query": "missing", "top_k": 5})])
+    service = AgentServiceImpl(FakeStore({}, {}), retrievers, provider)
 
     no_evidence = await service.investigate(
         _request(context, budget=make_budget(context, max_steps=1))
@@ -561,35 +404,11 @@ async def test_insufficient_answer_without_evidence_and_cancelled_request_stop_s
     assert no_evidence.status is AnswerStatus.insufficient
     assert no_evidence.claims == []
     assert no_evidence.usage.tool_calls == 1
-    assert provider.requests == []  # no evidence means no answer-generation call
 
     cancelled = await service.investigate(_request(context, features={"cancelled": True}))
     assert cancelled.status is AnswerStatus.insufficient
     assert cancelled.usage.tool_calls == 0
     assert service.get_trace(cancelled.investigation_id)[-1]["stop_reason"] == StopReason.cancelled.value
-
-
-@pytest.mark.asyncio
-async def test_llm_router_and_answer_share_one_budgeted_generation_provider(evidence_bundle: Any) -> None:
-    context = make_context()
-    store, chunk, evidence = evidence_bundle
-    result = _result_for(chunk, evidence, context)
-    provider = RecordingProvider()
-    service = AgentServiceImpl(
-        store,
-        _fake_registry(context, result),
-        provider,
-        verifier_factory=lambda generate: FakeVerifier(),
-    )
-
-    answer = await service.investigate(_request(context, policy=PolicyKind.llm))
-
-    assert answer.status is AnswerStatus.answered
-    assert len(provider.requests) == 2
-    assert "Choose exactly one offered action_id" in provider.requests[0].system_instruction
-    assert "Answer only from the supplied evidence" in provider.requests[1].system_instruction
-    assert answer.usage.llm_calls == 2
-    assert "policy_profile" in service.get_trace(answer.investigation_id)[0]
 
 
 @pytest.mark.asyncio
@@ -601,110 +420,40 @@ async def test_unknown_dense_usage_is_conservatively_charged(evidence_bundle: An
         hits=[RetrievalHit(chunk_id=chunk.id, evidence_ids=[evidence.id], score=1.0, channel="dense", rank=1)],
         usage=Usage(count_kind=CountKind.unavailable),
     )
+
     def fail_bm25(query: RetrievalQuery) -> RetrievalResult:
+        del query
         raise RuntimeError("synthetic BM25 fault")
 
     retrievers = _fake_registry(context, unknown)
     retrievers["bm25"] = FakeRetriever(fail_bm25)
-    provider = RecordingProvider()
-    service = AgentServiceImpl(
-        store,
-        retrievers,
-        provider,
-        verifier_factory=lambda generate: FakeVerifier(),
+    provider = RecordingProvider(
+        tool_sequence=[
+            ("bm25", {"query": "Describe the retrieval result.", "top_k": 8}),
+            ("dense", {"query": "Describe the retrieval result.", "top_k": 8}),
+        ]
     )
-    request = _request(context, policy=PolicyKind.rule, budget=make_budget(context, max_steps=2))
+    service = AgentServiceImpl(store, retrievers, provider)
+    request = _request(context, budget=make_budget(context, max_steps=2))
     request = request.model_copy(update={"query": make_query(context, "Describe the retrieval result.")})
     answer = await service.investigate(request)
 
-    assert answer.usage.tool_calls == 3  # failed BM25, dense retrieval, citation validation
+    assert answer.usage.tool_calls == 2  # failed BM25 + dense retrieval
     assert answer.usage.input_tokens >= 128
     assert answer.usage.count_kind is CountKind.estimated
     assert answer.status is AnswerStatus.answered
 
 
-@pytest.mark.asyncio
-async def test_flags_disable_only_the_named_capability(evidence_bundle: Any) -> None:
+def test_enable_graph_flag_controls_registered_tool_specs(evidence_bundle: Any) -> None:
     context = make_context()
-    store, chunk, evidence = evidence_bundle
+    _store, chunk, evidence = evidence_bundle
     result = _result_for(chunk, evidence, context)
-    retrievers = _fake_registry(context, result)
-    reranker = __import__("conftest").FakeReranker()
-    service = AgentServiceImpl(
-        store,
-        retrievers,
-        RecordingProvider(),
-        reranker=reranker,
-        verifier_factory=lambda generate: FakeVerifier(),
-    )
-    answer = await service.investigate(
-        _request(context, features={"enable_graph": False, "enable_expansion": False, "enable_reranker": False})
-    )
-
-    trace = service.get_trace(answer.investigation_id)
-    assert all((entry.get("selected_action") or {}).get("tool") != "graph" for entry in trace)
-    assert all((entry.get("selected_action") or {}).get("query") == "What does build_index do?" for entry in trace if entry.get("selected_action"))
-    assert reranker.calls == 0
-
-
-@pytest.mark.asyncio
-async def test_capability_flags_are_independent_and_expansion_is_bounded(evidence_bundle: Any) -> None:
-    context = make_context()
-    store, chunk, evidence = evidence_bundle
-    ledger = EvidenceLedger()
-    result = _result_for(chunk, evidence, context)
-    await ledger.absorb(result, store, context)
-    base_query = make_query(context, "What does graph do?")
-    facet = base_query.subquestions[0]
-    query = base_query.model_copy(update={"text": "What does graph do in generation snapshots?"})
-    state = _state(context).model_copy(
-        update={
-            "query": query,
-            "subquestions": [facet],
-            "policy_memory": {
-                "remaining_budget_ms": 30_000,
-                "remaining_budget_ratio": 1.0,
-                "initial_budget_ms": 30_000,
-                "initial_max_steps": 6,
-                "family_counts": {},
-                "seed_available": True,
-                "support_rows": [
-                    {
-                        "facet_id": facet.id,
-                        "evidence_id": evidence.id,
-                        "support": 1.0,
-                        "conflict": False,
-                        "duplicate_key": chunk.id,
-                        "source_kind": "markdown",
-                    }
-                ],
-                "attempts": [],
-            },
-        }
-    )
-    tools = {family: FakeRetriever(lambda query: result) for family in ("bm25", "dense", "symbol", "entity", "graph")}
-    budget = make_budget(context)
+    tools = _fake_registry(context, result)
 
     defaults = _safe_features({})
     graph_off = _safe_features({"enable_graph": False})
-    expansion_off = _safe_features({"enable_expansion": False})
-    rerank_off = _safe_features({"enable_reranker": False})
-    assert graph_off["enable_graph"] is False and graph_off["enable_expansion"] is True
-    assert expansion_off["enable_expansion"] is False and expansion_off["enable_graph"] is True
-    assert rerank_off["enable_reranker"] is False and rerank_off["enable_graph"] is True
-    assert all(value is True for value in defaults.values())
-
-    actions, _ = _build_candidates(state, ledger, tools, defaults, None, budget, 0, 0, True)
-    assert any(item.query != facet.text for item in actions)
-    assert any(item.tool is ActionTool.rerank for item in actions)
-    assert any(item.tool is ActionTool.graph for item in actions)
-
-    graph_actions, _ = _build_candidates(state, ledger, tools, graph_off, None, budget, 0, 0, True)
-    expansion_actions, _ = _build_candidates(state, ledger, tools, expansion_off, None, budget, 0, 0, True)
-    rerank_actions, _ = _build_candidates(state, ledger, tools, rerank_off, None, budget, 0, 0, True)
-    assert not any(item.tool is ActionTool.graph for item in graph_actions)
-    assert all(item.query == facet.text for item in expansion_actions)
-    assert not any(item.tool is ActionTool.rerank for item in rerank_actions)
+    assert "graph" in _build_tool_specs(tools, defaults)
+    assert "graph" not in _build_tool_specs(tools, graph_off)
 
 
 @pytest.mark.asyncio
@@ -727,8 +476,7 @@ async def test_verifier_finds_code_name_after_sentence_starter(evidence_bundle: 
 @pytest.mark.asyncio
 async def test_structured_verifier_uses_bounded_matrix_and_marks_text_untrusted(evidence_bundle: Any) -> None:
     context = make_context()
-    store, _, evidence = evidence_bundle
-    del store
+    _, _, evidence = evidence_bundle
     query = make_query(context, "What does this passage establish?")
     provider = RecordingProvider()
     verifier = StructuredEvidenceVerifier(provider.generate)
@@ -750,12 +498,7 @@ async def test_fake_citation_id_is_rejected(evidence_bundle: Any) -> None:
     store, chunk, _ = evidence_bundle
     result = _result_for(chunk, next(iter(store.evidence.values())), context)
     provider = RecordingProvider(bad_citations=True)
-    service = AgentServiceImpl(
-        store,
-        _fake_registry(context, result),
-        provider,
-        verifier_factory=lambda generate: FakeVerifier(),
-    )
+    service = AgentServiceImpl(store, _fake_registry(context, result), provider)
 
     answer = await service.investigate(_request(context))
 
@@ -764,7 +507,7 @@ async def test_fake_citation_id_is_rejected(evidence_bundle: Any) -> None:
 
 
 @pytest.mark.asyncio
-async def test_conflicts_need_both_sides_and_resolution_is_rewarded() -> None:
+async def test_conflicts_require_both_sides_in_native_tool_answer() -> None:
     context = make_context()
     support_chunk, support_evidence = make_chunk_evidence(
         text="The cache remains enabled in the current release."
@@ -779,193 +522,79 @@ async def test_conflicts_need_both_sides_and_resolution_is_rewarded() -> None:
     result = RetrievalResult(
         context=context,
         hits=[
-            RetrievalHit(
-                chunk_id=support_chunk.id,
-                evidence_ids=[support_evidence.id],
-                score=1.0,
-                channel="bm25",
-                rank=1,
-            ),
-            RetrievalHit(
-                chunk_id=opposing_chunk.id,
-                evidence_ids=[opposing_evidence.id],
-                score=0.9,
-                channel="bm25",
-                rank=2,
-            ),
+            RetrievalHit(chunk_id=support_chunk.id, evidence_ids=[support_evidence.id], score=1.0, channel="bm25", rank=1),
+            RetrievalHit(chunk_id=opposing_chunk.id, evidence_ids=[opposing_evidence.id], score=0.9, channel="bm25", rank=2),
         ],
         usage=Usage(tool_calls=1, count_kind=CountKind.exact),
     )
-    ledger = EvidenceLedger()
-    await ledger.absorb(result, store, context)
-    query = make_query(context, "What do these passages say?")
-    facet_id = query.subquestions[0].id
-    support_rows = [
-        {
-            "facet_id": facet_id,
-            "evidence_id": support_evidence.id,
-            "support": 1.0,
-            "conflict": False,
-            "duplicate_key": support_chunk.id,
-            "source_kind": "markdown",
-        },
-        {
-            "facet_id": facet_id,
-            "evidence_id": opposing_evidence.id,
-            "support": 0.0,
-            "conflict": True,
-            "duplicate_key": opposing_chunk.id,
-            "source_kind": "markdown",
-        },
-    ]
-    base_state = _state(context, "What do these passages say?")
-    unresolved_conflict = base_state.model_copy(
-        update={
-            "policy_memory": {
-                **base_state.policy_memory,
-                "conflict_facet_ids": [facet_id],
-                "support_rows": support_rows,
-            }
-        }
-    )
-    unresolved_metrics = _metrics(unresolved_conflict, ledger, support_rows)
-    assert unresolved_metrics[2] == 0.0
-    assert _gain_reward(
-        (unresolved_metrics[0], unresolved_metrics[1], 0.0),
-        unresolved_metrics,
-    ) == 0.0
-    resolved = unresolved_conflict.model_copy(
-        update={
-            "policy_memory": {
-                **unresolved_conflict.policy_memory,
-                "resolved_conflict_facet_ids": [facet_id],
-            }
-        }
-    )
-    resolved_metrics = _metrics(resolved, ledger, support_rows)
-    assert resolved_metrics[2] == 1.0
-    assert _gain_reward(unresolved_metrics, resolved_metrics) == pytest.approx(0.1)
 
-    class TwoSidedVerifier:
-        async def evaluate(self, request: VerifyRequest) -> SupportMatrix:
-            return SupportMatrix(
-                rows=[
-                    SupportRow(
-                        facet_id=facet.id,
-                        evidence_id=evidence.id,
-                        support=1.0 if evidence.id == support_evidence.id else 0.0,
-                        conflict=evidence.id == opposing_evidence.id,
-                        reason_code="supports" if evidence.id == support_evidence.id else "contradicts",
-                    )
-                    for facet in request.facets
-                    for evidence in request.evidence
-                ],
-                usage=Usage(count_kind=CountKind.exact),
-            )
-
-    class ConflictAnswerProvider:
+    class ConflictToolProvider:
         def __init__(self, *, include_opposition: bool) -> None:
             self.include_opposition = include_opposition
+            self.turn = 0
 
-        async def generate(self, request: Any) -> LLMResult:
-            payload = json.loads(request.untrusted_context)
-            evidence_ids = [item["id"] for item in payload["evidence"]]
-            refs = (
-                evidence_ids
-                if self.include_opposition
-                else [support_evidence.id] if support_evidence.id in evidence_ids else evidence_ids[:1]
-            )
-            return LLMResult(
-                parsed_json={
-                    "status": "conflicted",
-                    "claims": [
-                        {
-                            "text": "The sources conflict about the cache state.",
-                            "evidence_ids": refs,
-                            "relation_ids": [],
-                        }
-                    ],
-                    "unanswered": [],
-                },
-                usage=ModelTokenUsage(input_tokens=8, output_tokens=8, count_kind=CountKind.exact),
+        async def generate(self, _req: Any) -> Any:
+            raise AssertionError
+
+        async def generate_tool_turn(self, req: ToolChatRequest) -> ToolChatResult:
+            del req
+            self.turn += 1
+            if self.turn == 1:
+                tc = ToolCall(id="call_conf_1", name="bm25", arguments_raw='{"query":"cache state"}', arguments={"query": "cache state"})
+                return ToolChatResult(
+                    tool_calls=[tc],
+                    content="",
+                    parsed_json=None,
+                    assistant_message={"role": "assistant", "content": "", "tool_calls": [{"id": tc.id, "type": "function", "function": {"name": tc.name, "arguments": tc.arguments_raw}}]},
+                    finish_reason="tool_calls",
+                    usage=ModelTokenUsage(input_tokens=8, output_tokens=6, count_kind=CountKind.exact),
+                    provider_request_id="c1",
+                    model="b06-test-provider",
+                    revision="v1",
+                )
+            refs = [support_evidence.id, opposing_evidence.id] if self.include_opposition else [support_evidence.id]
+            final = {
+                "status": "conflicted",
+                "claims": [
+                    {
+                        "text": "The sources conflict about the cache state.",
+                        "evidence_ids": refs,
+                        "relation_ids": [],
+                    }
+                ],
+                "unanswered": [],
+            }
+            return ToolChatResult(
+                tool_calls=[],
+                content=json.dumps(final),
+                parsed_json=final,
+                assistant_message={"role": "assistant", "content": json.dumps(final)},
+                finish_reason="stop",
+                usage=ModelTokenUsage(input_tokens=12, output_tokens=10, count_kind=CountKind.exact),
+                provider_request_id="c2",
                 model="b06-test-provider",
-                revision="deterministic-v1",
+                revision="v1",
             )
 
-    request = _request(
-        context,
-        features={"enable_graph": False, "enable_expansion": False, "enable_reranker": False},
-        budget=make_budget(context, max_steps=4),
-    ).model_copy(update={"query": query})
     retrievers = _fake_registry(context, result)
-    service = AgentServiceImpl(
-        store,
-        retrievers,
-        ConflictAnswerProvider(include_opposition=True),
-        verifier_factory=lambda _generate: TwoSidedVerifier(),
-    )
+    request = _request(context, budget=make_budget(context, max_steps=4))
+    service = AgentServiceImpl(store, retrievers, ConflictToolProvider(include_opposition=True))
     answer = await service.investigate(request)
     assert answer.status is AnswerStatus.conflicted
     assert set(answer.claims[0].evidence_ids) == {support_evidence.id, opposing_evidence.id}
-    assert "conflict" in answer.claims[0].text.casefold()
-    first_observation = next(
-        entry["observation"]
-        for entry in service.get_trace(answer.investigation_id)
-        if entry.get("observation") is not None
-    )
-    assert first_observation["conflict_resolution_reward"] == pytest.approx(0.1)
-    assert first_observation["reward"] == pytest.approx(0.8)
 
-    refusing_service = AgentServiceImpl(
-        store,
-        retrievers,
-        ConflictAnswerProvider(include_opposition=False),
-        verifier_factory=lambda _generate: TwoSidedVerifier(),
-    )
+    refusing_service = AgentServiceImpl(store, retrievers, ConflictToolProvider(include_opposition=False))
     incomplete = await refusing_service.investigate(request)
     assert incomplete.status is AnswerStatus.insufficient
     assert incomplete.claims == []
-    last_observation = next(
-        entry["observation"]
-        for entry in refusing_service.get_trace(incomplete.investigation_id)
-        if entry.get("observation") is not None
-    )
-    assert "conflict_resolution_reward" not in last_observation
 
 
 @pytest.mark.asyncio
-async def test_hard_token_budget_and_no_gain_soft_stop_are_distinct(evidence_bundle: Any) -> None:
+async def test_legacy_fixed_and_rule_policies_are_rejected() -> None:
     context = make_context()
     empty = RetrievalResult(context=context, hits=[], usage=Usage(count_kind=CountKind.exact))
-    provider = RecordingProvider()
-    service = AgentServiceImpl(FakeStore({}, {}), _fake_registry(context, empty), provider, verifier_factory=lambda generate: FakeVerifier())
-
-    exhausted = await service.investigate(
-        _request(context, budget=make_budget(context, max_total_tokens=64))
-    )
-    assert exhausted.status is AnswerStatus.insufficient
-    assert service.get_trace(exhausted.investigation_id)[-1]["stop_reason"] == StopReason.budget_exhausted.value
-
-    no_gain = await service.investigate(
-        _request(context, policy=PolicyKind.rule, budget=make_budget(context, max_steps=6, max_tool_calls=8))
-    )
-    assert no_gain.status is AnswerStatus.insufficient
-    assert service.get_trace(no_gain.investigation_id)[-1]["stop_reason"] == StopReason.repeated_no_gain.value
-
-
-@pytest.mark.asyncio
-async def test_dynamic_stop_flag_can_be_disabled_without_disabling_hard_limits() -> None:
-    context = make_context()
-    empty = RetrievalResult(context=context, hits=[], usage=Usage(count_kind=CountKind.exact))
-    retrievers = _fake_registry(context, empty)
-    service = AgentServiceImpl(FakeStore({}, {}), retrievers, RecordingProvider(), verifier_factory=lambda generate: FakeVerifier())
-    request = _request(
-        context,
-        policy=PolicyKind.rule,
-        features={"enable_dynamic_stop": False},
-        budget=make_budget(context, max_steps=1),
-    )
-
-    answer = await service.investigate(request)
-    assert answer.status is AnswerStatus.insufficient
-    assert service.get_trace(answer.investigation_id)[-1]["stop_reason"] == StopReason.budget_exhausted.value
+    service = AgentServiceImpl(FakeStore({}, {}), _fake_registry(context, empty), RecordingProvider())
+    for legacy in (PolicyKind.fixed, PolicyKind.rule):
+        with pytest.raises(KnowledgeWeaverError) as exc_info:
+            await service.investigate(_request(context, policy=legacy))
+        assert exc_info.value.code is ErrorCode.INVALID_INPUT

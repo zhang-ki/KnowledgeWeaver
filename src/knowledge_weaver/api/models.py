@@ -72,10 +72,9 @@ class InvestigationCreate(ApiModel):
     previous_conversation_summary: str | None = Field(default=None, max_length=2_500)
     turns_to_compress: list[ConversationTurn] | None = Field(default=None, max_length=24)
     idempotency_key: str = Field(min_length=1, max_length=200)
-    policy: Literal["fixed", "rule"] = "fixed"
     max_steps: int = Field(default=6, ge=1, le=6)
     max_tool_calls: int = Field(default=12, ge=1, le=12)
-    max_llm_calls: int = Field(default=8, ge=1, le=16)
+    max_llm_calls: int = Field(default=10, ge=1, le=16)
     max_total_tokens: int = Field(default=48_000, ge=1, le=128_000)
     max_graph_edges: int = Field(default=200, ge=1, le=200)
     timeout_seconds: int = Field(default=300, ge=5, le=600)

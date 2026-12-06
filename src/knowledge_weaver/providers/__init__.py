@@ -5,6 +5,13 @@ from .fake import FakeEmbeddingProvider, FakeGenerationProvider, FakeProvider
 from .generation import CloudGenerationProvider
 from .profiles import LocalQwenProfile, OpenAIChatProfile, OpenAIEmbeddingProfile, RerankProfile
 from .reranking import ChunkTextResolver, CloudReranker
+from .tool_calling import (
+    ToolCall,
+    ToolCallingProvider,
+    ToolChatRequest,
+    ToolChatResult,
+    ToolSpec,
+)
 
 __all__ = [
     "ChunkTextResolver",
@@ -19,4 +26,9 @@ __all__ = [
     "OpenAIChatProfile",
     "OpenAIEmbeddingProfile",
     "RerankProfile",
+    "ToolCall",
+    "ToolCallingProvider",
+    "ToolChatRequest",
+    "ToolChatResult",
+    "ToolSpec",
 ]
