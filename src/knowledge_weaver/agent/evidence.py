@@ -184,9 +184,9 @@ class EvidenceLedger:
                 if evidence_id in self.entries and evidence_id not in seen:
                     ordered.append(evidence_id)
                     seen.add(evidence_id)
-        for evidence_id in self.entries:
-            if evidence_id not in seen:
-                ordered.append(evidence_id)
+        ordered.extend(
+            evidence_id for evidence_id in self.entries if evidence_id not in seen
+        )
         return ordered
 
     def support_evidence(self, evidence_ids: list[str]) -> list[Evidence]:

@@ -135,6 +135,7 @@ def create_app(product: LocalProduct | None = None) -> FastAPI:
 
     @application.exception_handler(Exception)
     async def unexpected_error_handler(request: Request, exc: Exception) -> JSONResponse:
+        del exc
         envelope = ErrorEnvelope(
             code=ErrorCode.INTERNAL_ERROR,
             message="The request could not be completed. Check local service status with doctor.",

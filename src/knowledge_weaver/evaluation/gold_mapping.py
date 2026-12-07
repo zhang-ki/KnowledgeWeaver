@@ -536,6 +536,7 @@ def _is_direct_callsite_evidence(
     expectation: GoldRelationExpectation,
 ) -> bool:
     """Prove Evidence is an AST call or its direct containing statement."""
+    del evidence
     text = document.normalized_text
     try:
         tree = ast.parse(text)

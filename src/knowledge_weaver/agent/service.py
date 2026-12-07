@@ -1188,7 +1188,7 @@ class AgentServiceImpl(AgentService):
                 try:
                     turn_result = await generator.generate_tool_turn(
                         ToolChatRequest(
-                            messages=messages,
+                            messages=list(messages),
                             tools=registered_tool_list,
                             tool_choice=current_tool_choice,
                             response_schema=_ANSWER_SCHEMA,

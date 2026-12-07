@@ -189,39 +189,39 @@ def build_formal_matrix(
     runs_per_case = len(cache_states)
     suites: list[ExperimentSuite] = []
 
-    for system in protocol.systems:
-        for budget in protocol.budgets:
-            for seed in protocol.seeds:
-                suites.append(
-                    ExperimentSuite(
-                        suite_id=_suite_id("system", system.id, budget.id, seed),
-                        kind="system",
-                        system_id=system.id,
-                        budget_id=budget.id,
-                        seed=seed,
-                        ablation_id=None,
-                        status=suite_status,
-                        blockers=suite_blockers,
-                        cache_states=cache_states,
-                        expected_query_runs=MINIMUM_TEST_CASES * runs_per_case,
-                    )
-                )
-    for ablation in protocol.ablations:
-        for seed in protocol.seeds:
-            suites.append(
-                ExperimentSuite(
-                    suite_id=_suite_id("ablation", ablation.id, "standard", seed),
-                    kind="ablation",
-                    system_id="segr",
-                    budget_id="standard",
-                    seed=seed,
-                    ablation_id=ablation.id,
-                    status=suite_status,
-                    blockers=suite_blockers,
-                    cache_states=cache_states,
-                    expected_query_runs=MINIMUM_TEST_CASES * runs_per_case,
-                )
-            )
+    suites.extend(
+        ExperimentSuite(
+            suite_id=_suite_id("system", system.id, budget.id, seed),
+            kind="system",
+            system_id=system.id,
+            budget_id=budget.id,
+            seed=seed,
+            ablation_id=None,
+            status=suite_status,
+            blockers=suite_blockers,
+            cache_states=cache_states,
+            expected_query_runs=MINIMUM_TEST_CASES * runs_per_case,
+        )
+        for system in protocol.systems
+        for budget in protocol.budgets
+        for seed in protocol.seeds
+    )
+    suites.extend(
+        ExperimentSuite(
+            suite_id=_suite_id("ablation", ablation.id, "standard", seed),
+            kind="ablation",
+            system_id="segr",
+            budget_id="standard",
+            seed=seed,
+            ablation_id=ablation.id,
+            status=suite_status,
+            blockers=suite_blockers,
+            cache_states=cache_states,
+            expected_query_runs=MINIMUM_TEST_CASES * runs_per_case,
+        )
+        for ablation in protocol.ablations
+        for seed in protocol.seeds
+    )
 
     if len(suites) != protocol.formal_suite_count:
         raise ValueError("the generated matrix does not match the frozen formal suite count")

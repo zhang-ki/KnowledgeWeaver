@@ -105,6 +105,7 @@ def citation_metrics(
     citations: Sequence[CitationJudgment], *, answerable: bool, abstained: bool
 ) -> CitationMetrics:
     """Keep semantic support and citation resolvability as separate measures."""
+    del abstained
     if not citations:
         precision = 0.0 if answerable else None
         return CitationMetrics(precision=precision, validity=None, citation_count=0)

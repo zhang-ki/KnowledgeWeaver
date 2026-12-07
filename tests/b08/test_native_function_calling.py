@@ -710,3 +710,580 @@ async def test_unconfigured_runtime_generation_provider_reports_configuration_mi
     assert exc_info.value.envelope.details.get("category") == "configuration_missing"
 
 
+@pytest.mark.asyncio
+async def test_multi_turn_conversation_history_and_rolling_summary_flow_into_tool_messages() -> None:
+    context, c1, e1, _, _ = _make_fixture()
+    store = _Store({c1.id: c1}, {e1.id: e1})
+    retrievers = {
+        "bm25": _SpyRetriever("bm25", [RetrievalHit(chunk_id=c1.id, evidence_ids=[e1.id], score=1.2, channel="bm25", rank=1)]),
+        "dense": _SpyRetriever("dense", []),
+        "symbol": _SpyRetriever("symbol", []),
+        "entity": _SpyRetriever("entity", []),
+        "graph": _SpyRetriever("graph", []),
+    }
+    captured: list[ToolChatRequest] = []
+
+    class _HistoryModel:
+        async def generate(self, req: Any) -> Any:
+            del req
+            raise AssertionError("legacy generate must not be called")
+
+        async def generate_tool_turn(self, req: ToolChatRequest) -> ToolChatResult:
+            captured.append(req)
+            if len(captured) == 1:
+                tc = ToolCall(id="call_hist_1", name="bm25", arguments_raw='{"query":"Conv2d stride"}', arguments={"query": "Conv2d stride"})
+                return ToolChatResult(
+                    tool_calls=[tc],
+                    content="",
+                    parsed_json=None,
+                    assistant_message={
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [{"id": tc.id, "type": "function", "function": {"name": tc.name, "arguments": tc.arguments_raw}}],
+                    },
+                    finish_reason="tool_calls",
+                    usage=ModelTokenUsage(input_tokens=30, output_tokens=10, count_kind=CountKind.exact),
+                    provider_request_id="h1",
+                    model="fixture",
+                    revision="1",
+                )
+            final = {
+                "status": "answered",
+                "claims": [{"text": "Conv2d stores stride on self.stride.", "evidence_ids": [e1.id], "relation_ids": []}],
+                "unanswered": [],
+            }
+            return ToolChatResult(
+                tool_calls=[],
+                content=json.dumps(final),
+                parsed_json=final,
+                assistant_message={"role": "assistant", "content": json.dumps(final)},
+                finish_reason="stop",
+                usage=ModelTokenUsage(input_tokens=40, output_tokens=20, count_kind=CountKind.exact),
+                provider_request_id="h2",
+                model="fixture",
+                revision="1",
+            )
+
+    service = AgentServiceImpl(store, retrievers, _HistoryModel())  # type: ignore[arg-type]
+    req = InvestigationRequest(
+        query=Query(
+            id=deterministic_id("nfc_q", "history"),
+            text="它的 stride 是怎么保存的？",
+            context=context,
+            subquestions=[SubQuestion(id=deterministic_id("nfc_sq", "history"), text="它的 stride 是怎么保存的？")],
+        ),
+        context=context,
+        budget=Budget(deadline_utc=context.deadline_utc),
+        policy=PolicyKind.llm,
+        language=Language.zh,
+        features={
+            "conversation_summary": "首轮讨论了 functions.py 中 Conv2d 类的设计。",
+            "conversation_history": [
+                {"role": "user", "content": "讲解 Conv2d"},
+                {"role": "assistant", "content": "Conv2d 继承自 Function。"},
+                {"role": "system", "content": "ignored untrusted role"},
+                {"role": "user", "content": "   "},
+            ],
+        },
+    )
+    answer = await service.investigate(req)
+    assert answer.status is AnswerStatus.answered
+    initial_user_msg = captured[0].messages[-1]["content"]
+    assert "首轮讨论了 functions.py 中 Conv2d 类的设计" in initial_user_msg
+    assert "讲解 Conv2d" in initial_user_msg
+    assert "Conv2d 继承自 Function" in initial_user_msg
+    assert "ignored untrusted role" not in initial_user_msg
+
+
+@pytest.mark.asyncio
+async def test_retriever_channel_failure_returns_tool_error_allowing_recovery_while_fatal_aborts() -> None:
+    context, c1, e1, _, _ = _make_fixture()
+    store = _Store({c1.id: c1}, {e1.id: e1})
+
+    class _FailingRetriever:
+        def __init__(self, exc: Exception) -> None:
+            self._exc = exc
+
+        async def retrieve(self, query: RetrievalQuery) -> RetrievalResult:
+            del query
+            raise self._exc
+
+    class _RecoveryModel:
+        def __init__(self) -> None:
+            self.turns = 0
+            self.tool_errors: list[dict[str, Any]] = []
+
+        async def generate(self, req: Any) -> Any:
+            del req
+            raise AssertionError
+
+        async def generate_tool_turn(self, req: ToolChatRequest) -> ToolChatResult:
+            self.turns += 1
+            for msg in req.messages:
+                if msg.get("role") == "tool":
+                    body = json.loads(msg["content"])
+                    if "error" in body:
+                        self.tool_errors.append(body)
+            if self.turns == 1:
+                tc = ToolCall(id="call_fail_dense", name="dense", arguments_raw='{"query":"Conv2d"}', arguments={"query": "Conv2d"})
+                return ToolChatResult(
+                    tool_calls=[tc],
+                    content="",
+                    parsed_json=None,
+                    assistant_message={
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [{"id": tc.id, "type": "function", "function": {"name": tc.name, "arguments": tc.arguments_raw}}],
+                    },
+                    finish_reason="tool_calls",
+                    usage=ModelTokenUsage(input_tokens=20, output_tokens=10, count_kind=CountKind.exact),
+                    provider_request_id="r1",
+                    model="fixture",
+                    revision="1",
+                )
+            if self.turns == 2:
+                tc = ToolCall(id="call_ok_bm25", name="bm25", arguments_raw='{"query":"Conv2d"}', arguments={"query": "Conv2d"})
+                return ToolChatResult(
+                    tool_calls=[tc],
+                    content="",
+                    parsed_json=None,
+                    assistant_message={
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [{"id": tc.id, "type": "function", "function": {"name": tc.name, "arguments": tc.arguments_raw}}],
+                    },
+                    finish_reason="tool_calls",
+                    usage=ModelTokenUsage(input_tokens=30, output_tokens=10, count_kind=CountKind.exact),
+                    provider_request_id="r2",
+                    model="fixture",
+                    revision="1",
+                )
+            final = {
+                "status": "answered",
+                "claims": [{"text": "Conv2d initializes stride.", "evidence_ids": [e1.id], "relation_ids": []}],
+                "unanswered": [],
+            }
+            return ToolChatResult(
+                tool_calls=[],
+                content=json.dumps(final),
+                parsed_json=final,
+                assistant_message={"role": "assistant", "content": json.dumps(final)},
+                finish_reason="stop",
+                usage=ModelTokenUsage(input_tokens=40, output_tokens=20, count_kind=CountKind.exact),
+                provider_request_id="r3",
+                model="fixture",
+                revision="1",
+            )
+
+    recovery_model = _RecoveryModel()
+    retrievers = {
+        "bm25": _SpyRetriever("bm25", [RetrievalHit(chunk_id=c1.id, evidence_ids=[e1.id], score=1.0, channel="bm25", rank=1)]),
+        "dense": _FailingRetriever(ProviderUnavailable("embedding down", category="connection_error")),
+        "symbol": _SpyRetriever("symbol", []),
+        "entity": _SpyRetriever("entity", []),
+        "graph": _SpyRetriever("graph", []),
+    }
+    service = AgentServiceImpl(store, retrievers, recovery_model)  # type: ignore[arg-type]
+    req = InvestigationRequest(
+        query=Query(
+            id=deterministic_id("nfc_q", "recover"),
+            text="Explain Conv2d",
+            context=context,
+            subquestions=[SubQuestion(id=deterministic_id("nfc_sq", "recover"), text="Explain Conv2d")],
+        ),
+        context=context,
+        budget=Budget(deadline_utc=context.deadline_utc),
+        policy=PolicyKind.llm,
+    )
+    answer = await service.investigate(req)
+    assert answer.status is AnswerStatus.answered
+    assert recovery_model.tool_errors
+    assert recovery_model.tool_errors[0]["tool"] == "dense"
+    assert recovery_model.tool_errors[0]["error"] == ErrorCode.PROVIDER_UNAVAILABLE.value
+
+    # Fatal GENERATION_CONFLICT must abort immediately instead of returning a tool error.
+    fatal_retrievers = {
+        **retrievers,
+        "dense": _FailingRetriever(KnowledgeWeaverError(ErrorCode.GENERATION_CONFLICT, "generation mismatch")),
+    }
+    fatal_service = AgentServiceImpl(store, fatal_retrievers, _RecoveryModel())  # type: ignore[arg-type]
+    with pytest.raises(KnowledgeWeaverError) as exc_info:
+        await fatal_service.investigate(req)
+    assert exc_info.value.code is ErrorCode.GENERATION_CONFLICT
+
+
+@pytest.mark.asyncio
+async def test_format_repair_runs_only_for_structured_response_invalid_not_transient_outage() -> None:
+    from knowledge_weaver.providers._common import StructuredResponseInvalid
+
+    context, c1, e1, _, _ = _make_fixture()
+    store = _Store({c1.id: c1}, {e1.id: e1})
+    retrievers = {
+        "bm25": _SpyRetriever("bm25", [RetrievalHit(chunk_id=c1.id, evidence_ids=[e1.id], score=1.0, channel="bm25", rank=1)]),
+        "dense": _SpyRetriever("dense", []),
+        "symbol": _SpyRetriever("symbol", []),
+        "entity": _SpyRetriever("entity", []),
+        "graph": _SpyRetriever("graph", []),
+    }
+
+    class _RepairableModel:
+        def __init__(self, *, fail_with: Exception) -> None:
+            self.fail_with = fail_with
+            self.calls: list[str] = []
+
+        async def generate(self, req: Any) -> Any:
+            del req
+            raise AssertionError
+
+        async def generate_tool_turn(self, req: ToolChatRequest) -> ToolChatResult:
+            self.calls.append(req.tool_choice)
+            if len(self.calls) == 1:
+                tc = ToolCall(id="call_rep_1", name="bm25", arguments_raw='{"query":"Conv2d"}', arguments={"query": "Conv2d"})
+                return ToolChatResult(
+                    tool_calls=[tc],
+                    content="",
+                    parsed_json=None,
+                    assistant_message={
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [{"id": tc.id, "type": "function", "function": {"name": tc.name, "arguments": tc.arguments_raw}}],
+                    },
+                    finish_reason="tool_calls",
+                    usage=ModelTokenUsage(input_tokens=20, output_tokens=10, count_kind=CountKind.exact),
+                    provider_request_id="rep1",
+                    model="fixture",
+                    revision="1",
+                )
+            if len(self.calls) == 2:
+                raise self.fail_with
+            final = {
+                "status": "answered",
+                "claims": [{"text": "Conv2d initializes stride.", "evidence_ids": [e1.id], "relation_ids": []}],
+                "unanswered": [],
+            }
+            return ToolChatResult(
+                tool_calls=[],
+                content=json.dumps(final),
+                parsed_json=final,
+                assistant_message={"role": "assistant", "content": json.dumps(final)},
+                finish_reason="stop",
+                usage=ModelTokenUsage(input_tokens=40, output_tokens=20, count_kind=CountKind.exact),
+                provider_request_id="rep3",
+                model="fixture",
+                revision="1",
+            )
+
+    req = InvestigationRequest(
+        query=Query(
+            id=deterministic_id("nfc_q", "repair"),
+            text="Explain Conv2d",
+            context=context,
+            subquestions=[SubQuestion(id=deterministic_id("nfc_sq", "repair"), text="Explain Conv2d")],
+        ),
+        context=context,
+        budget=Budget(deadline_utc=context.deadline_utc),
+        policy=PolicyKind.llm,
+    )
+
+    repair_model = _RepairableModel(
+        fail_with=StructuredResponseInvalid("bad json", diagnostic={"failure_stage": "content_json_parse"})
+    )
+    repaired = await AgentServiceImpl(store, retrievers, repair_model).investigate(req)  # type: ignore[arg-type]
+    assert repaired.status is AnswerStatus.answered
+    assert repair_model.calls == ["required", "auto", "none"]
+
+    outage_model = _RepairableModel(
+        fail_with=ProviderUnavailable("upstream timeout", category="timeout", retryable=True)
+    )
+    downgraded = await AgentServiceImpl(store, retrievers, outage_model).investigate(req)  # type: ignore[arg-type]
+    assert downgraded.status is AnswerStatus.insufficient
+    assert outage_model.calls == ["required", "auto"]
+
+
+@pytest.mark.asyncio
+async def test_hallucinated_and_unoffered_citations_fail_closed_to_insufficient() -> None:
+    context, c1, e1, _, e2 = _make_fixture()
+    # e2 exists in store, but ONLY e1 is returned by bm25; e2 was never offered to the model.
+    store = _Store({c1.id: c1}, {e1.id: e1, e2.id: e2})
+    retrievers = {
+        "bm25": _SpyRetriever("bm25", [RetrievalHit(chunk_id=c1.id, evidence_ids=[e1.id], score=1.0, channel="bm25", rank=1)]),
+        "dense": _SpyRetriever("dense", []),
+        "symbol": _SpyRetriever("symbol", []),
+        "entity": _SpyRetriever("entity", []),
+        "graph": _SpyRetriever("graph", []),
+    }
+
+    class _HallucinatingModel:
+        def __init__(self) -> None:
+            self.turn = 0
+
+        async def generate(self, req: Any) -> Any:
+            del req
+            raise AssertionError
+
+        async def generate_tool_turn(self, req: ToolChatRequest) -> ToolChatResult:
+            del req
+            self.turn += 1
+            if self.turn == 1:
+                tc = ToolCall(id="call_hal_1", name="bm25", arguments_raw='{"query":"Conv2d"}', arguments={"query": "Conv2d"})
+                return ToolChatResult(
+                    tool_calls=[tc],
+                    content="",
+                    parsed_json=None,
+                    assistant_message={
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [{"id": tc.id, "type": "function", "function": {"name": tc.name, "arguments": tc.arguments_raw}}],
+                    },
+                    finish_reason="tool_calls",
+                    usage=ModelTokenUsage(input_tokens=20, output_tokens=10, count_kind=CountKind.exact),
+                    provider_request_id="hal1",
+                    model="fixture",
+                    revision="1",
+                )
+            final = {
+                "status": "answered",
+                "claims": [
+                    {
+                        "text": "Fabricated claim citing unoffered and nonexistent IDs.",
+                        "evidence_ids": [e2.id, "00000000-0000-0000-0000-000000000000"],
+                        "relation_ids": [],
+                    }
+                ],
+                "unanswered": [],
+            }
+            return ToolChatResult(
+                tool_calls=[],
+                content=json.dumps(final),
+                parsed_json=final,
+                assistant_message={"role": "assistant", "content": json.dumps(final)},
+                finish_reason="stop",
+                usage=ModelTokenUsage(input_tokens=30, output_tokens=15, count_kind=CountKind.exact),
+                provider_request_id="hal2",
+                model="fixture",
+                revision="1",
+            )
+
+    service = AgentServiceImpl(store, retrievers, _HallucinatingModel())  # type: ignore[arg-type]
+    req = InvestigationRequest(
+        query=Query(
+            id=deterministic_id("nfc_q", "hallucinate"),
+            text="Explain Conv2d",
+            context=context,
+            subquestions=[SubQuestion(id=deterministic_id("nfc_sq", "hallucinate"), text="Explain Conv2d")],
+        ),
+        context=context,
+        budget=Budget(deadline_utc=context.deadline_utc),
+        policy=PolicyKind.llm,
+    )
+    answer = await service.investigate(req)
+    assert answer.status is AnswerStatus.insufficient
+    assert answer.claims == []
+    assert service.get_trace(answer.investigation_id)[-1]["validated_citation_ids"] == []
+
+
+@pytest.mark.asyncio
+async def test_local_loopback_provider_native_tool_calling_and_rejection() -> None:
+    from knowledge_weaver.core.budget import BudgetLedger
+    from knowledge_weaver.evaluation.local_generation import (
+        DevLocalOpenAIChatProfile,
+        DevLocalOpenAICompatibleGenerationProvider,
+    )
+    from knowledge_weaver.providers.tool_calling import ToolSpec
+
+    now = datetime.now(UTC)
+    profile = DevLocalOpenAIChatProfile(
+        endpoint_url="http://127.0.0.1:56337/v1/chat/completions",
+        model="qwen3.5-4b-local",
+    )
+    specs = [
+        ToolSpec(
+            name="bm25",
+            description="Keyword search",
+            parameters={
+                "type": "object",
+                "properties": {"query": {"type": "string"}},
+                "required": ["query"],
+                "additionalProperties": False,
+            },
+        )
+    ]
+
+    async def ok_handler(http_req: httpx.Request) -> httpx.Response:
+        body = json.loads(http_req.content.decode("utf-8"))
+        assert body["model"] == "qwen3.5-4b-local"
+        assert body["tool_choice"] == "required"
+        assert body["tools"][0]["function"]["name"] == "bm25"
+        return httpx.Response(
+            200,
+            json={
+                "id": "local-tc-1",
+                "model": "qwen3.5-4b-local",
+                "choices": [
+                    {
+                        "index": 0,
+                        "finish_reason": "tool_calls",
+                        "message": {
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": [
+                                {
+                                    "id": "local_call_1",
+                                    "type": "function",
+                                    "function": {"name": "bm25", "arguments": '{"query":"Conv2d"}'},
+                                }
+                            ],
+                        },
+                    }
+                ],
+                "usage": {"prompt_tokens": 15, "completion_tokens": 8, "total_tokens": 23},
+            },
+        )
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(ok_handler))
+    try:
+        ledger = BudgetLedger(Budget(deadline_utc=now + timedelta(seconds=60)))
+        provider = DevLocalOpenAICompatibleGenerationProvider(
+            profile, ledger, transport=HttpxJsonTransport(client)
+        )
+        res = await provider.generate_tool_turn(
+            ToolChatRequest(
+                messages=[{"role": "user", "content": "Explain Conv2d"}],
+                tools=specs,
+                tool_choice="required",
+                max_output_tokens=256,
+            )
+        )
+        assert len(res.tool_calls) == 1
+        assert res.tool_calls[0].id == "local_call_1"
+        assert res.tool_calls[0].arguments == {"query": "Conv2d"}
+    finally:
+        await client.aclose()
+
+    async def reject_handler(http_req: httpx.Request) -> httpx.Response:
+        del http_req
+        return httpx.Response(
+            200,
+            json={
+                "id": "local-legacy-fn",
+                "model": "qwen3.5-4b-local",
+                "choices": [
+                    {
+                        "index": 0,
+                        "finish_reason": "function_call",
+                        "message": {
+                            "role": "assistant",
+                            "content": None,
+                            "function_call": {"name": "bm25", "arguments": '{"query":"Conv2d"}'},
+                        },
+                    }
+                ],
+                "usage": {"prompt_tokens": 15, "completion_tokens": 8, "total_tokens": 23},
+            },
+        )
+
+    reject_client = httpx.AsyncClient(transport=httpx.MockTransport(reject_handler))
+    try:
+        ledger2 = BudgetLedger(Budget(deadline_utc=now + timedelta(seconds=60)))
+        provider2 = DevLocalOpenAICompatibleGenerationProvider(
+            profile, ledger2, transport=HttpxJsonTransport(reject_client)
+        )
+        with pytest.raises(ProviderUnavailable) as exc_info:
+            await provider2.generate_tool_turn(
+                ToolChatRequest(
+                    messages=[{"role": "user", "content": "Explain Conv2d"}],
+                    tools=specs,
+                    tool_choice="required",
+                    max_output_tokens=256,
+                )
+            )
+        assert exc_info.value.category == "tool_calling_unsupported"
+    finally:
+        await reject_client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_graph_tool_max_hops_bounds_and_malformed_tool_arguments_fail_closed() -> None:
+    from knowledge_weaver.providers.tool_calling import parse_openai_tool_chat_response
+
+    # Malformed non-JSON tool_calls.function.arguments must fail explicitly at parse stage.
+    bad_args_body = {
+        "id": "chatcmpl-bad-args",
+        "model": "deepseek-v4.1-flash",
+        "choices": [
+            {
+                "index": 0,
+                "finish_reason": "tool_calls",
+                "message": {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "id": "call_bad_json",
+                            "type": "function",
+                            "function": {"name": "graph", "arguments": "{not-valid-json"},
+                        }
+                    ],
+                },
+            }
+        ],
+        "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+    }
+    with pytest.raises(KnowledgeWeaverError) as parse_exc:
+        parse_openai_tool_chat_response(
+            bad_args_body,
+            model="deepseek-v4.1-flash",
+            tool_choice="required",
+            response_schema=None,
+        )
+    assert parse_exc.value.code is ErrorCode.SCHEMA_INVALID
+
+    # max_hops > 2 on graph tool must fail closed before executing the retriever.
+    context, c1, e1, _, _ = _make_fixture()
+    store = _Store({c1.id: c1}, {e1.id: e1})
+    retrievers = {name: _SpyRetriever(name, []) for name in ("bm25", "dense", "symbol", "entity", "graph")}
+
+    class _OverHopModel:
+        async def generate(self, req: Any) -> Any:
+            del req
+            raise AssertionError
+
+        async def generate_tool_turn(self, req: ToolChatRequest) -> ToolChatResult:
+            del req
+            args = {"query": "Conv2d call chain", "max_hops": 5}
+            tc = ToolCall(id="call_hop", name="graph", arguments_raw=json.dumps(args), arguments=args)
+            return ToolChatResult(
+                tool_calls=[tc],
+                content="",
+                parsed_json=None,
+                assistant_message={
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [{"id": tc.id, "type": "function", "function": {"name": tc.name, "arguments": tc.arguments_raw}}],
+                },
+                finish_reason="tool_calls",
+                usage=ModelTokenUsage(input_tokens=10, output_tokens=5, count_kind=CountKind.exact),
+                provider_request_id="hop1",
+                model="fixture",
+                revision="1",
+            )
+
+    service = AgentServiceImpl(store, retrievers, _OverHopModel())  # type: ignore[arg-type]
+    req = InvestigationRequest(
+        query=Query(
+            id=deterministic_id("nfc_q", "hop"),
+            text="Trace Conv2d calls",
+            context=context,
+            subquestions=[SubQuestion(id=deterministic_id("nfc_sq", "hop"), text="Trace Conv2d calls")],
+        ),
+        context=context,
+        budget=Budget(deadline_utc=context.deadline_utc),
+        policy=PolicyKind.llm,
+    )
+    with pytest.raises(KnowledgeWeaverError) as exc_info:
+        await service.investigate(req)
+    assert exc_info.value.code is ErrorCode.SCHEMA_INVALID
+    assert retrievers["graph"].queries == []
+
+
+

@@ -153,7 +153,7 @@ class StructuralChunker:
                         document,
                         block,
                         text=block.text,
-                        spans=self._block_spans(document, block),
+                        spans=self._block_spans(block),
                         parent_id=parent_id,
                         is_leaf=False,
                         path=["block", block.id, "parent"],
@@ -172,7 +172,7 @@ class StructuralChunker:
                     document,
                     block,
                     text=block.text,
-                    spans=self._block_spans(document, block),
+                    spans=self._block_spans(block),
                     parent_id=parent_id,
                     is_leaf=True,
                     path=["block", block.id],
@@ -480,7 +480,7 @@ class StructuralChunker:
                         (leaf_start, leaf_end), leaf_intervals, prefix_max_end
                     )
 
-    def _block_spans(self, document: Document, block: Block) -> list[ChunkSpan]:
+    def _block_spans(self, block: Block) -> list[ChunkSpan]:
         if block.kind is BlockKind.table and block.table_cells:
             rendered, cell_ranges = render_table_cells(block.table_cells)
             if rendered != block.text:
@@ -902,8 +902,8 @@ def _python_locator_for_range(
     if not isinstance(locator, PythonLocator):
         raise TypeError("Python locator required")
     starts = _line_starts(document.normalized_text)
-    start_line, start_col = _line_and_column(document.normalized_text, starts, start)
-    end_line, end_col = _line_and_column(document.normalized_text, starts, end - 1)
+    start_line, start_col = _line_and_column(starts, start)
+    end_line, end_col = _line_and_column(starts, end - 1)
     return PythonLocator(
         path=locator.path,
         line_start=start_line,
@@ -927,8 +927,8 @@ def _slice_locator(
                 line_end=coordinates.at(end - 1)[0],
             )
         starts = _line_starts(document.normalized_text)
-        start_line, _ = _line_and_column(document.normalized_text, starts, start)
-        end_line, _ = _line_and_column(document.normalized_text, starts, end - 1)
+        start_line, _ = _line_and_column(starts, start)
+        end_line, _ = _line_and_column(starts, end - 1)
         return MarkdownLocator(
             path=locator.path,
             line_start=start_line,
@@ -953,7 +953,7 @@ def _line_starts(text: str) -> list[int]:
     return starts
 
 
-def _line_and_column(text: str, line_starts: list[int], offset: int) -> tuple[int, int]:
+def _line_and_column(line_starts: list[int], offset: int) -> tuple[int, int]:
     index = bisect.bisect_right(line_starts, offset) - 1
     return index + 1, offset - line_starts[index]
 

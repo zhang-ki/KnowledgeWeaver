@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import ipaddress
 import os
 from collections.abc import Mapping
@@ -24,10 +25,8 @@ def _validate_endpoint(value: str, *, loopback_only: bool = False) -> str:
     if loopback_only:
         host = parts.hostname.casefold()
         is_loopback = host == "localhost"
-        try:
+        with contextlib.suppress(ValueError):
             is_loopback = is_loopback or ipaddress.ip_address(host).is_loopback
-        except ValueError:
-            pass
         if not is_loopback:
             raise ValueError("local embedding endpoint must use a loopback host")
     return value.rstrip("/")

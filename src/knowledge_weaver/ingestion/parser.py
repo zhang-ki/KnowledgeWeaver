@@ -440,10 +440,10 @@ class StructuralParser:
             warnings = []
         elif source_kind is SourceKind.docx:
             validate_docx_archive(path)
-            block_specs, warnings = _docx_specs(raw, relative_path)
+            block_specs, warnings = _docx_specs(raw)
             document_text, located_specs = _compose_specs(block_specs)
         else:
-            block_specs, warnings = _pdf_specs(path, relative_path)
+            block_specs, warnings = _pdf_specs(path)
             document_text, located_specs = _compose_specs(block_specs)
             if os.environ.get("KW_DOCLING_MODEL_FINGERPRINT") is None:
                 warnings.append("PDF_MODEL_FINGERPRINT_UNPINNED: local Docling model revision is not configured.")
@@ -490,8 +490,8 @@ def _python_specs(text: str, relative_path: str) -> list[tuple[_BlockSpec, int]]
         value = text[start:end]
         if not value.strip():
             return
-        start_line, start_column = _line_and_column(text, line_starts, start)
-        end_line, end_column = _line_and_column(text, line_starts, end - 1)
+        start_line, start_column = _line_and_column(line_starts, start)
+        end_line, end_column = _line_and_column(line_starts, end - 1)
         locator = PythonLocator(
             path=relative_path,
             line_start=start_line,
@@ -649,7 +649,7 @@ def _line_starts(text: str) -> list[int]:
     return starts
 
 
-def _line_and_column(text: str, line_starts: list[int], offset: int) -> tuple[int, int]:
+def _line_and_column(line_starts: list[int], offset: int) -> tuple[int, int]:
     import bisect
 
     index = bisect.bisect_right(line_starts, offset) - 1
@@ -724,7 +724,7 @@ def _markdown_specs(text: str, relative_path: str) -> list[tuple[_BlockSpec, int
     return specs
 
 
-def _docx_specs(raw: bytes, relative_path: str) -> tuple[list[_BlockSpec], list[str]]:
+def _docx_specs(raw: bytes) -> tuple[list[_BlockSpec], list[str]]:
     from docx import Document as load_docx
     from docx.opc.exceptions import PackageNotFoundError
     from docx.oxml.table import CT_Tbl
@@ -888,7 +888,7 @@ def _try_fast_pypdfium_specs(path: Path, threshold: int) -> tuple[list[_BlockSpe
         pdf_doc.close()
 
 
-def _pdf_specs(path: Path, relative_path: str) -> tuple[list[_BlockSpec], list[str]]:
+def _pdf_specs(path: Path) -> tuple[list[_BlockSpec], list[str]]:
     fast_threshold = _fast_pdf_page_threshold()
     if fast_threshold is not None:
         fast_result = _try_fast_pypdfium_specs(path, fast_threshold)

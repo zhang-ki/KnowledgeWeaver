@@ -22,9 +22,11 @@ def tokenize(text: str) -> list[str]:
         latin = _LATIN.findall(part)
         if latin:
             result.extend(token.casefold() for token in latin)
-        for char in part:
-            if "CJK" in unicodedata.name(char, "") and unicodedata.category(char).startswith("L"):
-                result.append(char)
+        result.extend(
+            char
+            for char in part
+            if "CJK" in unicodedata.name(char, "") and unicodedata.category(char).startswith("L")
+        )
     return result
 
 

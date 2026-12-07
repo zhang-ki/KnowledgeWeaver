@@ -23,8 +23,7 @@ def redact_text(value: str, secret_values: Sequence[str] = ()) -> str:
     result = _URL_CREDENTIALS.sub(r"\1[REDACTED]@", result)
     result = _SECRET_ASSIGNMENT.sub(r"\1[REDACTED]", result)
     result = _BEARER.sub("Bearer [REDACTED]", result)
-    result = _QUERY_SECRET.sub(r"\1[REDACTED]", result)
-    return result
+    return _QUERY_SECRET.sub(r"\1[REDACTED]", result)
 
 
 def redact_value(value: Any, secret_values: Sequence[str] = (), key: str | None = None) -> Any:

@@ -77,10 +77,22 @@ function Test-TcpPort {
     }
 }
 
+function Test-DockerEngineReady {
+    $prevPref = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        & docker info 2>$null | Out-Null
+        return ($LASTEXITCODE -eq 0)
+    } catch {
+        return $false
+    } finally {
+        $ErrorActionPreference = $prevPref
+    }
+}
+
 function Ensure-DockerReady {
     param([int]$TimeoutSec, [bool]$SkipLaunch)
-    docker info 2>$null | Out-Null
-    if ($LASTEXITCODE -eq 0) {
+    if (Test-DockerEngineReady) {
         Write-Host "[KW] Docker 引擎已就绪。" -ForegroundColor Green
         return
     }
@@ -101,8 +113,7 @@ function Ensure-DockerReady {
     $deadline = (Get-Date).AddSeconds($TimeoutSec)
     while ((Get-Date) -lt $deadline) {
         Start-Sleep -Seconds 3
-        docker info 2>$null | Out-Null
-        if ($LASTEXITCODE -eq 0) {
+        if (Test-DockerEngineReady) {
             Write-Host "[KW] Docker 引擎已就绪。" -ForegroundColor Green
             return
         }
@@ -208,8 +219,14 @@ $dbReady = $false
 $qdrantReady = $false
 while ((Get-Date) -lt $deadline) {
     if (-not $dbReady) {
-        & docker compose --env-file $composeEnvFile -f $ComposeFile exec -T postgres pg_isready -U kw -d knowledgeweaver 2>$null | Out-Null
-        if ($LASTEXITCODE -eq 0) { $dbReady = $true }
+        $prevPref = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"
+        try {
+            & docker compose --env-file $composeEnvFile -f $ComposeFile exec -T postgres pg_isready -U kw -d knowledgeweaver 2>$null | Out-Null
+            if ($LASTEXITCODE -eq 0) { $dbReady = $true }
+        } finally {
+            $ErrorActionPreference = $prevPref
+        }
     }
     if (-not $qdrantReady) {
         if (Test-TcpPort -Port 56333) { $qdrantReady = $true }

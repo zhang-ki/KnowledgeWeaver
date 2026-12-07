@@ -32,6 +32,7 @@ class FakeGenerationProvider:
         self.calls = 0
 
     async def generate(self, request: LLMRequest) -> LLMResult:
+        del request
         self.calls += 1
         if self.timeout:
             raise TimeoutError("deterministic fake provider timeout")
@@ -95,6 +96,7 @@ class FakeEmbeddingProvider:
         context: Any,
         limit: int,
     ) -> list[RetrievalHit]:
+        del query, context
         if limit < 1:
             raise ValueError("limit must be positive")
         self.calls += 1

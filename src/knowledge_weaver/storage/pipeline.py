@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import inspect
 import json
 from collections.abc import Awaitable, Callable, Mapping
@@ -325,7 +326,7 @@ class PipelineService:
                 members = await self._replace_source_members(session, old_members, source.id, active_id)
                 members.setdefault("source_version", set()).add(version.id)
                 await self._persist_version(session, version)
-                parse_version, reused = await self._parse_incremental(session, source, root, version, previous)
+                parse_version, reused = await self._parse_incremental(session, version, previous)
                 parsed = await self.parser.parse_detailed(ParseRequest(source=source, source_version=parse_version, allowed_root=str(root), limits=self.limits))
                 if request.strict and (manifest.rejected_files or parsed.parsed_source.rejected_files):
                     raise KnowledgeWeaverError(ErrorCode.PARSE_FAILED, "Strict ingest rejected one or more source files.")
@@ -473,15 +474,7 @@ class PipelineService:
                 await session.rollback()
                 if self.dense is not None:
                     await self.dense.delete_generation(request.corpus_id, generation_id)
-                artifact_dir = self.data_dir / "indexes" / request.corpus_id / generation_id
-                if artifact_dir.exists() and self.data_dir.resolve() in artifact_dir.resolve().parents:
-                    for artifact in artifact_dir.iterdir():
-                        if artifact.is_file() and artifact.name in {"bm25.json", "symbol.json", "entity.json"}:
-                            artifact.unlink()
-                    try:
-                        artifact_dir.rmdir()
-                    except OSError:
-                        pass
+                self._cleanup_generation_artifacts(request.corpus_id, generation_id)
                 raise
 
     async def delete_source(self, request: DeleteSourceRequest) -> IndexReport:
@@ -491,15 +484,7 @@ class PipelineService:
         except Exception:
             if self.dense is not None:
                 await self.dense.delete_generation(request.corpus_id, generation_id)
-            artifact_dir = self.data_dir / "indexes" / request.corpus_id / generation_id
-            if artifact_dir.exists() and self.data_dir.resolve() in artifact_dir.resolve().parents:
-                for artifact in artifact_dir.iterdir():
-                    if artifact.is_file() and artifact.name in {"bm25.json", "symbol.json", "entity.json"}:
-                        artifact.unlink()
-                try:
-                    artifact_dir.rmdir()
-                except OSError:
-                    pass
+            self._cleanup_generation_artifacts(request.corpus_id, generation_id)
             raise
 
     async def _delete_source_transaction(self, request: DeleteSourceRequest, new_generation_id: str) -> IndexReport:
@@ -653,7 +638,17 @@ class PipelineService:
         if existing is None:
             session.add(SourceVersionRow(id=version.id, source_id=version.source_id, manifest_hash=version.manifest_hash, revision=version.revision, dirty=version.dirty, files=[item.model_dump(mode="json") for item in version.files]))
 
-    async def _parse_incremental(self, session: AsyncSession, source: Source, root: Path, version: SourceVersion, previous: SourceVersion | None) -> tuple[SourceVersion, set[str]]:
+    def _cleanup_generation_artifacts(self, corpus_id: str, generation_id: str) -> None:
+        artifact_dir = self.data_dir / "indexes" / corpus_id / generation_id
+        if artifact_dir.exists() and self.data_dir.resolve() in artifact_dir.resolve().parents:
+            for name in ("bm25.json", "symbol.json", "entity.json"):
+                artifact = artifact_dir / name
+                if artifact.is_file():
+                    artifact.unlink()
+            with contextlib.suppress(OSError):
+                artifact_dir.rmdir()
+
+    async def _parse_incremental(self, session: AsyncSession, version: SourceVersion, previous: SourceVersion | None) -> tuple[SourceVersion, set[str]]:
         old_by_path = {item.relative_path.casefold(): item for item in previous.files} if previous else {}
         changed: list[FileManifestEntry] = []
         reused: set[str] = set()
@@ -862,16 +857,7 @@ class PipelineService:
                     continue
                 if self.dense is not None:
                     await self.dense.delete_generation(corpus_id, generation.id)
-                directory = self.data_dir / "indexes" / corpus_id / generation.id
-                if directory.exists() and self.data_dir.resolve() in directory.resolve().parents:
-                    for name in ("bm25.json", "symbol.json", "entity.json"):
-                        file = directory / name
-                        if file.is_file():
-                            file.unlink()
-                    try:
-                        directory.rmdir()
-                    except OSError:
-                        pass
+                self._cleanup_generation_artifacts(corpus_id, generation.id)
                 await session.delete(generation)
                 removed.append(generation.id)
             await session.commit()

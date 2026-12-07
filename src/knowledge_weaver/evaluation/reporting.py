@@ -480,7 +480,7 @@ def build_report(
         else records
     )
     summary = summarize_query_runs(report_records)
-    report = {
+    return {
         "schema_version": 3,
         "status": status,
         "execution_mode": execution_mode,
@@ -526,7 +526,6 @@ def build_report(
         ),
         "policy_training_summary": matrix_manifest.get("policy_training_summary"),
     }
-    return report
 
 
 def render_markdown_report(report: Mapping[str, Any]) -> str:
@@ -590,20 +589,20 @@ def render_markdown_report(report: Mapping[str, Any]) -> str:
                     "|---|---:|---:|---:|---:|---:|---:|",
                 ]
             )
-            for item in summaries:
-                lines.append(
-                    "| {suite} ({cache}) | {count} | {failed} | {tokens} | {usd} | {cny} | {p50}/{p95} |".format(
-                        suite=item["suite_id"],
-                        cache=item["cache_state"],
-                        count=item["query_count"],
-                        failed=item["failed_query_count"],
-                        tokens=item["total_tokens"],
-                        usd=item["currency_cost_usd"],
-                        cny=item["currency_cost_cny"],
-                        p50=item["end_to_end_latency_p50_ms"],
-                        p95=item["end_to_end_latency_p95_ms"],
-                    )
+            lines.extend(
+                "| {suite} ({cache}) | {count} | {failed} | {tokens} | {usd} | {cny} | {p50}/{p95} |".format(
+                    suite=item["suite_id"],
+                    cache=item["cache_state"],
+                    count=item["query_count"],
+                    failed=item["failed_query_count"],
+                    tokens=item["total_tokens"],
+                    usd=item["currency_cost_usd"],
+                    cny=item["currency_cost_cny"],
+                    p50=item["end_to_end_latency_p50_ms"],
+                    p95=item["end_to_end_latency_p95_ms"],
                 )
+                for item in summaries
+            )
         else:
             lines.extend(
                 [
@@ -613,44 +612,44 @@ def render_markdown_report(report: Mapping[str, Any]) -> str:
                     "|---|---:|---:|---:|---:|---:|---:|---:|---:|",
                 ]
             )
-            for item in summaries:
-                lines.append(
-                    "| {suite} ({cache}) | {count} | {failed} | {recall} | {correct} | {tokens} | {usd} | {cny} | {p50}/{p95} |".format(
-                        suite=item["suite_id"],
-                        cache=item["cache_state"],
-                        count=item["query_count"],
-                        failed=item["failed_query_count"],
-                        recall=item["mean_evidence_recall"],
-                        correct=item["answer_correctness_mean_0_to_2"],
-                        tokens=item["total_tokens"],
-                        usd=item["currency_cost_usd"],
-                        cny=item["currency_cost_cny"],
-                        p50=item["end_to_end_latency_p50_ms"],
-                        p95=item["end_to_end_latency_p95_ms"],
-                    )
+            lines.extend(
+                "| {suite} ({cache}) | {count} | {failed} | {recall} | {correct} | {tokens} | {usd} | {cny} | {p50}/{p95} |".format(
+                    suite=item["suite_id"],
+                    cache=item["cache_state"],
+                    count=item["query_count"],
+                    failed=item["failed_query_count"],
+                    recall=item["mean_evidence_recall"],
+                    correct=item["answer_correctness_mean_0_to_2"],
+                    tokens=item["total_tokens"],
+                    usd=item["currency_cost_usd"],
+                    cny=item["currency_cost_cny"],
+                    p50=item["end_to_end_latency_p50_ms"],
+                    p95=item["end_to_end_latency_p95_ms"],
                 )
+                for item in summaries
+            )
         lines.append("")
     comparisons = [] if display_only else report.get("standard_paired_comparisons", [])
     if comparisons:
         lines.extend(["## Paired source-family comparisons", ""])
-        for item in comparisons:
-            lines.append(
-                f"- {item['challenger']} vs {item['baseline']} ({item['metric']}): "
-                f"difference={item['mean_difference']:.4f}, "
-                f"95% CI [{item['lower']:.4f}, {item['upper']:.4f}], "
-                f"clusters={item['family_cluster_count']}, "
-                f"confirmatory={item['confirmatory_family_count']}"
-            )
+        lines.extend(
+            f"- {item['challenger']} vs {item['baseline']} ({item['metric']}): "
+            f"difference={item['mean_difference']:.4f}, "
+            f"95% CI [{item['lower']:.4f}, {item['upper']:.4f}], "
+            f"clusters={item['family_cluster_count']}, "
+            f"confirmatory={item['confirmatory_family_count']}"
+            for item in comparisons
+        )
         lines.append("")
     frontier = [] if display_only else report.get("standard_quality_cost_pareto", [])
     if frontier:
         lines.extend(["## Standard-budget quality/cost Pareto frontier", ""])
-        for item in frontier:
-            lines.append(
-                f"- {item['system_id']}: quality={item['quality']:.4f}, "
-                f"tokens={item['total_tokens']}, latency_ms={item['latency_ms']}, "
-                f"USD={item['currency_cost']}"
-            )
+        lines.extend(
+            f"- {item['system_id']}: quality={item['quality']:.4f}, "
+            f"tokens={item['total_tokens']}, latency_ms={item['latency_ms']}, "
+            f"USD={item['currency_cost']}"
+            for item in frontier
+        )
         lines.append("")
     missing = report.get("missing_runs", [])
     if missing:

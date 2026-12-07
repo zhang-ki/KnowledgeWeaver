@@ -12,7 +12,7 @@ KnowledgeWeaver 本地产品由以下组件组成（均仅绑定 `127.0.0.1` 回
 - **RabbitMQ 联调桥接 (`kw mq-bridge`)**：与 KnowSphere 通过 `kw-external-v1` 契约联动，处理受控文件同步（`RESOURCE_UPLOADED` → SHA-256 校验 → 暂存 → 自动入库 → 记录 `ks_source_map.json`）以及 fail-closed 知识库范围问答（`PLATFORM_TASK_SUBMITTED` / `TASK_DISPATCHED`）与引用元数据回填。
 
 > [!NOTE]
-> 当前本地 Agent 默认使用 `policy=fixed`（或显式 `rule`），未加载训练后的 SEGR 权重。正式 Gold G3 与研究 Benchmark 评测状态仍为 `DEFERRED` / `BLOCKED`，产品交付状态为 `PRODUCT_READY_WITH_G3_DEFERRED`。KS ↔ KW 联合业务验收已于 2026-12-01 通过 4/4 全绿独立复核（`run_tag = 28ef0dde`）。
+> 当前问答链路统一采用 OpenAI 兼容 Chat Completions 原生 Function Calling（`tools` → `tool_calls` → `role: "tool"`），由模型自主选择检索工具，已移除旧版 `fixed` / `rule` 与 `action_id` JSON 路由；未加载训练后的 SEGR 权重。默认通过云端 API（`deepseek-v4.1-flash`）执行对话与工具调用，向量检索默认使用本地 `Qwen3-Embedding-0.6B`。正式 Gold G3 与研究 Benchmark 评测状态仍为 `DEFERRED` / `BLOCKED`，产品交付状态为 `PRODUCT_READY_WITH_G3_DEFERRED`。
 
 ## 2. 必需环境变量
 
@@ -84,7 +84,7 @@ $py = "D:\agent\KnowledgeWeaver\.venv\Scripts\python.exe"
 # 知识源导入与检索
 & $py -m knowledge_weaver.cli ingest --path D:\path\to\repo --kind python_repo --display-name "Sample Repo"
 & $py -m knowledge_weaver.cli search "authentication token" --channel hybrid --top-k 10
-& $py -m knowledge_weaver.cli investigate "How does token validation work?" --policy fixed --max-steps 6
+& $py -m knowledge_weaver.cli investigate "How does token validation work?" --max-steps 6
 & $py -m knowledge_weaver.cli investigation-status <run_id>
 & $py -m knowledge_weaver.cli evaluate
 ```
