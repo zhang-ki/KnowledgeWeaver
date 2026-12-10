@@ -116,7 +116,9 @@ class HybridRetriever:
             if isinstance(outcome, _ChannelOutcome):
                 outcomes.append(outcome)
             elif isinstance(outcome, BaseException):
-                outcomes.append(_ChannelOutcome(name, warning=f"CHANNEL_FAILED:{type(outcome).__name__}"))
+                outcomes.append(
+                    _ChannelOutcome(name, warning=f"CHANNEL_FAILED:{type(outcome).__name__}")
+                )
             else:
                 raise TypeError("retrieval channel returned an invalid internal outcome")
 

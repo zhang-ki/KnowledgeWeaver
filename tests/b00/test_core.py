@@ -94,5 +94,5 @@ def test_error_envelopes_and_logs_redact_secrets() -> None:
     assert "private-value" not in stream.getvalue()
 
 
-async def _never_called(*args, **kwargs):
+async def _never_called(*_args, **_kwargs):
     raise AssertionError("transport should not be reached")

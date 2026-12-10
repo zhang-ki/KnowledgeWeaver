@@ -19,7 +19,7 @@ from knowledge_weaver.ports import KnowledgeStore
 @dataclass(frozen=True, slots=True)
 class EvidenceEntry:
     evidence: Evidence
-    chunk: Chunk
+    chunk: Chunk | None
     duplicate_key: str
 
     @property
@@ -129,23 +129,6 @@ class EvidenceLedger:
                 )
         return new_ids
 
-    def set_ranked_hits(self, hits: list[RetrievalHit]) -> None:
-        ranked: OrderedDict[str, RetrievalHit] = OrderedDict()
-        for hit in sorted(hits, key=lambda item: (item.rank, item.chunk_id)):
-            if hit.chunk_id not in self.hits:
-                continue
-            original = self.hits[hit.chunk_id]
-            ranked[hit.chunk_id] = original.model_copy(
-                update={
-                    "rank": len(ranked) + 1,
-                    "rerank_score": hit.rerank_score,
-                }
-            )
-        for chunk_id, hit in self.hits.items():
-            if chunk_id not in ranked:
-                ranked[chunk_id] = hit.model_copy(update={"rank": len(ranked) + 1})
-        self.hits = ranked
-
     def evidence_for_display(self, *, limit: int = 10) -> list[EvidenceEntry]:
         displayed: list[EvidenceEntry] = []
         seen: set[str] = set()
@@ -176,33 +159,13 @@ class EvidenceLedger:
                         return displayed
         return displayed
 
-    def evidence_ids(self) -> list[str]:
-        ordered: list[str] = []
-        seen: set[str] = set()
-        for hit in self.hits.values():
-            for evidence_id in hit.evidence_ids:
-                if evidence_id in self.entries and evidence_id not in seen:
-                    ordered.append(evidence_id)
-                    seen.add(evidence_id)
-        ordered.extend(
-            evidence_id for evidence_id in self.entries if evidence_id not in seen
-        )
-        return ordered
-
-    def support_evidence(self, evidence_ids: list[str]) -> list[Evidence]:
-        return [self.entries[item].evidence for item in evidence_ids if item in self.entries]
-
-    def relation_ids(self) -> set[str]:
-        relation_ids: set[str] = set()
-        for path in self.paths.values():
-            relation_ids.update(step.relation_id for step in path.steps)
-        return relation_ids
-
     def cited_paths(self, hit_ids: set[str] | None = None) -> list[Path]:
         if hit_ids is None:
             return list(self.paths.values())
         return [
             path
             for path in self.paths.values()
-            if any(evidence_id in hit_ids for step in path.steps for evidence_id in step.evidence_ids)
+            if any(
+                evidence_id in hit_ids for step in path.steps for evidence_id in step.evidence_ids
+            )
         ]

@@ -201,7 +201,11 @@ def build_case(
         method = method or (relation_method_overrides or {}).get(
             name, ProvenanceMethod.LLM_EXTRACTED
         )
-        premises = [deterministic_id("b05_relation", "ab")] if method == ProvenanceMethod.RULE_INFERRED else []
+        premises = (
+            [deterministic_id("b05_relation", "ab")]
+            if method == ProvenanceMethod.RULE_INFERRED
+            else []
+        )
         if method == ProvenanceMethod.RULE_INFERRED and rule_id is None:
             rule_id = "fixture_rule"
         relation_provenance = _provenance(
@@ -250,12 +254,42 @@ def build_case(
             ]
         )
     mentions = [
-        Mention(id=deterministic_id("b05_mention", "a-ab"), entity_id=entities["Pipeline"]["id"], evidence_id=deterministic_id("b05_evidence", "ab"), surface_form="Pipeline"),
-        Mention(id=deterministic_id("b05_mention", "b-ab"), entity_id=entities["Evidence"]["id"], evidence_id=deterministic_id("b05_evidence", "ab"), surface_form="Evidence"),
-        Mention(id=deterministic_id("b05_mention", "b-bc"), entity_id=entities["Evidence"]["id"], evidence_id=deterministic_id("b05_evidence", "bc"), surface_form="Evidence"),
-        Mention(id=deterministic_id("b05_mention", "c-bc"), entity_id=entities["Repository"]["id"], evidence_id=deterministic_id("b05_evidence", "bc"), surface_form="repository source"),
-        Mention(id=deterministic_id("b05_mention", "c-cd"), entity_id=entities["Repository"]["id"], evidence_id=deterministic_id("b05_evidence", "cd"), surface_form="repository source"),
-        Mention(id=deterministic_id("b05_mention", "d-cd"), entity_id=entities["Graph"]["id"], evidence_id=deterministic_id("b05_evidence", "cd"), surface_form="graph path"),
+        Mention(
+            id=deterministic_id("b05_mention", "a-ab"),
+            entity_id=entities["Pipeline"]["id"],
+            evidence_id=deterministic_id("b05_evidence", "ab"),
+            surface_form="Pipeline",
+        ),
+        Mention(
+            id=deterministic_id("b05_mention", "b-ab"),
+            entity_id=entities["Evidence"]["id"],
+            evidence_id=deterministic_id("b05_evidence", "ab"),
+            surface_form="Evidence",
+        ),
+        Mention(
+            id=deterministic_id("b05_mention", "b-bc"),
+            entity_id=entities["Evidence"]["id"],
+            evidence_id=deterministic_id("b05_evidence", "bc"),
+            surface_form="Evidence",
+        ),
+        Mention(
+            id=deterministic_id("b05_mention", "c-bc"),
+            entity_id=entities["Repository"]["id"],
+            evidence_id=deterministic_id("b05_evidence", "bc"),
+            surface_form="repository source",
+        ),
+        Mention(
+            id=deterministic_id("b05_mention", "c-cd"),
+            entity_id=entities["Repository"]["id"],
+            evidence_id=deterministic_id("b05_evidence", "cd"),
+            surface_form="repository source",
+        ),
+        Mention(
+            id=deterministic_id("b05_mention", "d-cd"),
+            entity_id=entities["Graph"]["id"],
+            evidence_id=deterministic_id("b05_evidence", "cd"),
+            surface_form="graph path",
+        ),
     ]
 
     for index in range(fan_out):
@@ -371,10 +405,12 @@ class FakeKnowledgeStore:
         self.chunk_requests: list[list[str]] = []
 
     async def get_evidence(self, ids: list[str], context: QueryContext) -> list[Evidence]:
+        _ = context
         self.evidence_requests.append(ids)
         return [self.evidence[item] for item in ids if item in self.evidence]
 
     async def get_chunks(self, ids: list[str], context: QueryContext) -> list[Chunk]:
+        _ = context
         self.chunk_requests.append(ids)
         return [self.chunks[item] for item in ids if item in self.chunks]
 

@@ -103,11 +103,7 @@ class ActionExplorationRecord(TrainingModel):
         gain = (
             0.7 * (self.gold_coverage_after - self.gold_coverage_before)
             + 0.2 * (self.source_coverage_after - self.source_coverage_before)
-            + 0.1
-            * (
-                self.resolved_conflict_fraction_after
-                - self.resolved_conflict_fraction_before
-            )
+            + 0.1 * (self.resolved_conflict_fraction_after - self.resolved_conflict_fraction_before)
         )
         return max(-1.0, min(1.0, gain))
 
@@ -260,7 +256,9 @@ def build_policy_fit_context(
     )
 
 
-def select_stratified_actions(actions: Sequence[Action], *, limit: int = MAX_BRANCHES_PER_STATE) -> tuple[Action, ...]:
+def select_stratified_actions(
+    actions: Sequence[Action], *, limit: int = MAX_BRANCHES_PER_STATE
+) -> tuple[Action, ...]:
     """Select at most eight stable actions, first covering each available action family."""
     if not 1 <= limit <= MAX_BRANCHES_PER_STATE:
         raise ValueError("exploration branch limit must be between 1 and 8")
@@ -327,7 +325,9 @@ def validate_exploration_records(
 
 def _hash_jsonl(records: Sequence[JsonModelT]) -> str:
     rows = [
-        json.dumps(item.model_dump(mode="json"), ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        json.dumps(
+            item.model_dump(mode="json"), ensure_ascii=False, sort_keys=True, separators=(",", ":")
+        )
         for item in records
     ]
     payload = "\n".join(rows) + ("\n" if rows else "")
@@ -381,7 +381,11 @@ def _round_up_median(values: Sequence[int]) -> int:
 
 
 def _observed_token_count(row: ActionExplorationRecord) -> int:
-    return row.observed_tokens if row.count_kind != "unavailable" and row.observed_tokens > 0 else row.estimated_tokens
+    return (
+        row.observed_tokens
+        if row.count_kind != "unavailable" and row.observed_tokens > 0
+        else row.estimated_tokens
+    )
 
 
 def _sum_known_decimals(values: Sequence[Decimal | None]) -> Decimal | None:
@@ -404,9 +408,7 @@ def _select_ridge_lambda(
         train_by_family[row.action_family].append(row)
     for row in dev_rows:
         dev_by_family[row.action_family].append(row)
-    fitted_families = {
-        family for family, rows in train_by_family.items() if len(rows) >= 24
-    }
+    fitted_families = {family for family, rows in train_by_family.items() if len(rows) >= 24}
     if not fitted_families:
         return 1.0, {}, {}
 
@@ -418,12 +420,15 @@ def _select_ridge_lambda(
             for family in sorted(fitted_families)
         }
         validation = [
-            (row.observed_gain - _predict(family_coefficients[row.action_family], row.features)) ** 2
+            (row.observed_gain - _predict(family_coefficients[row.action_family], row.features))
+            ** 2
             for row in dev_rows
             if row.action_family in family_coefficients
         ]
         if not validation:
-            raise ValueError("dev action records must cover at least one fitted train action family")
+            raise ValueError(
+                "dev action records must cover at least one fitted train action family"
+            )
         mse_by_lambda[ridge_lambda] = sum(validation) / len(validation)
         coefficients_by_lambda[ridge_lambda] = family_coefficients
     selected = min(RIDGE_GRID, key=lambda value: (mse_by_lambda[value], value))
@@ -438,13 +443,11 @@ def select_dev_parameters(
         raise ValueError("dev rollout outcomes are required to select policy parameters")
     if selected_ridge_lambda not in RIDGE_GRID:
         raise ValueError("ridge_lambda must come from the frozen grid")
-    if len({(row.case_id, row.seed, row.lambda_cost, row.stop_threshold) for row in outcomes}) != len(
-        outcomes
-    ):
+    if len(
+        {(row.case_id, row.seed, row.lambda_cost, row.stop_threshold) for row in outcomes}
+    ) != len(outcomes):
         raise ValueError("dev parameter grid contains duplicate case/seed observations")
-    combinations = {
-        (row.lambda_cost, row.stop_threshold) for row in outcomes
-    }
+    combinations = {(row.lambda_cost, row.stop_threshold) for row in outcomes}
     expected = {
         (lambda_cost, threshold)
         for lambda_cost in LAMBDA_COST_GRID
@@ -456,8 +459,7 @@ def select_dev_parameters(
     if {seed for _case_id, seed in paired_keys} != set(FIXED_SEEDS):
         raise ValueError("dev tuning must include the three frozen seeds 17, 29, and 43")
     if any(
-        {seed for case_id, seed in paired_keys if case_id == case}
-        != set(FIXED_SEEDS)
+        {seed for case_id, seed in paired_keys if case_id == case} != set(FIXED_SEEDS)
         for case in {case_id for case_id, _seed in paired_keys}
     ):
         raise ValueError("every dev case must be evaluated with all three frozen seeds")
@@ -501,7 +503,14 @@ def select_dev_parameters(
     ) / len(selected_rows)
     mean_tokens = sum(row.total_tokens for row in selected_rows) / len(selected_rows)
     mean_latency = sum(row.end_to_end_latency_ms for row in selected_rows) / len(selected_rows)
-    return selected_ridge_lambda, selected_cost, selected_threshold, quality, mean_tokens, mean_latency
+    return (
+        selected_ridge_lambda,
+        selected_cost,
+        selected_threshold,
+        quality,
+        mean_tokens,
+        mean_latency,
+    )
 
 
 def fit_segr_policy(
@@ -586,11 +595,7 @@ def fit_segr_policy(
         family: coefficients[family] for family in ACTION_FAMILIES if family in coefficients
     }
     policy_mode: Literal["learned", "mixed", "prior_only"] = (
-        "prior_only"
-        if not learned_coefficients
-        else "mixed"
-        if prior_families
-        else "learned"
+        "prior_only" if not learned_coefficients else "mixed" if prior_families else "learned"
     )
     payload: dict[str, Any] = {
         "schema_version": 1,
@@ -630,7 +635,8 @@ def fit_segr_policy(
             (
                 "dev action-reward MSE selected ridge lambda; "
                 if mse_by_lambda
-                else "no train action family reached 24 samples; prior-only fallback used ridge lambda 1.0; "
+                else "no train action family reached 24 samples; "
+                "prior-only fallback used ridge lambda 1.0; "
             )
             + "complete paired dev outcomes selected lambda_cost and stop threshold; "
             "quality ties use lower token then latency use"
@@ -679,7 +685,9 @@ def write_policy_artifact(
 ) -> Path:
     """Persist only a real, frozen-Gold, dev-selected artifact under benchmarks/policies."""
     if not result.formal_ready or result.synthetic_fixture:
-        raise ValueError("synthetic or non-frozen policy weights cannot be written as formal artifacts")
+        raise ValueError(
+            "synthetic or non-frozen policy weights cannot be written as formal artifacts"
+        )
     if ":" in relative_path or "\\" in relative_path:
         raise ValueError("policy artifact path must use normalized relative POSIX syntax")
     target_root = (repository_root / "benchmarks" / "policies").resolve()
@@ -690,51 +698,61 @@ def write_policy_artifact(
         raise ValueError("policy artifacts must stay under benchmarks/policies") from exc
     if target.suffix.casefold() != ".json":
         raise ValueError("policy artifacts must use .json")
-    payload = json.dumps(
-        result.artifact.model_dump(mode="json"),
-        ensure_ascii=False,
-        sort_keys=True,
-        indent=2,
-    ) + "\n"
+    payload = (
+        json.dumps(
+            result.artifact.model_dump(mode="json"),
+            ensure_ascii=False,
+            sort_keys=True,
+            indent=2,
+        )
+        + "\n"
+    )
     artifact_hash = hashlib.sha256(payload.encode("utf-8")).hexdigest()
     selection_path = target.with_name(f"{target.stem}.selection.json")
-    selection_payload = json.dumps(
-        {
-            "schema_version": 1,
-            "evidence_kind": "real_frozen_gold",
-            "artifact_sha256": artifact_hash,
-            "train_action_log_sha256": result.train_action_log_sha256,
-            "dev_action_log_sha256": result.dev_action_log_sha256,
-            "dev_outcomes_sha256": result.dev_outcomes_sha256,
-            "selection_split": "dev",
-            "test_split_accessed": False,
-            "ridge_lambda": result.parameter_selection.ridge_lambda,
-            "lambda_cost": result.parameter_selection.lambda_cost,
-            "stop_threshold": result.parameter_selection.stop_threshold,
-            "dev_quality": result.parameter_selection.dev_quality,
-            "dev_mean_tokens": result.parameter_selection.dev_mean_tokens,
-            "dev_mean_latency_ms": result.parameter_selection.dev_mean_latency_ms,
-            "train_action_counts": result.train_action_counts,
-            "training_observed_tokens": result.training_observed_tokens,
-            "training_cost_usd": (
-                str(result.training_cost_usd) if result.training_cost_usd is not None else None
-            ),
-            "training_cost_cny": (
-                str(result.training_cost_cny) if result.training_cost_cny is not None else None
-            ),
-            "training_elapsed_ms": result.training_elapsed_ms,
-            "training_count_kind": result.training_count_kind,
-            "dev_total_tokens": result.dev_total_tokens,
-            "dev_cost_usd": str(result.dev_cost_usd) if result.dev_cost_usd is not None else None,
-            "dev_cost_cny": str(result.dev_cost_cny) if result.dev_cost_cny is not None else None,
-            "dev_elapsed_ms": result.dev_elapsed_ms,
-            "dev_count_kind": result.dev_count_kind,
-            "selection_reason": result.parameter_selection.selection_reason,
-        },
-        ensure_ascii=False,
-        sort_keys=True,
-        indent=2,
-    ) + "\n"
+    selection_payload = (
+        json.dumps(
+            {
+                "schema_version": 1,
+                "evidence_kind": "real_frozen_gold",
+                "artifact_sha256": artifact_hash,
+                "train_action_log_sha256": result.train_action_log_sha256,
+                "dev_action_log_sha256": result.dev_action_log_sha256,
+                "dev_outcomes_sha256": result.dev_outcomes_sha256,
+                "selection_split": "dev",
+                "test_split_accessed": False,
+                "ridge_lambda": result.parameter_selection.ridge_lambda,
+                "lambda_cost": result.parameter_selection.lambda_cost,
+                "stop_threshold": result.parameter_selection.stop_threshold,
+                "dev_quality": result.parameter_selection.dev_quality,
+                "dev_mean_tokens": result.parameter_selection.dev_mean_tokens,
+                "dev_mean_latency_ms": result.parameter_selection.dev_mean_latency_ms,
+                "train_action_counts": result.train_action_counts,
+                "training_observed_tokens": result.training_observed_tokens,
+                "training_cost_usd": (
+                    str(result.training_cost_usd) if result.training_cost_usd is not None else None
+                ),
+                "training_cost_cny": (
+                    str(result.training_cost_cny) if result.training_cost_cny is not None else None
+                ),
+                "training_elapsed_ms": result.training_elapsed_ms,
+                "training_count_kind": result.training_count_kind,
+                "dev_total_tokens": result.dev_total_tokens,
+                "dev_cost_usd": str(result.dev_cost_usd)
+                if result.dev_cost_usd is not None
+                else None,
+                "dev_cost_cny": str(result.dev_cost_cny)
+                if result.dev_cost_cny is not None
+                else None,
+                "dev_elapsed_ms": result.dev_elapsed_ms,
+                "dev_count_kind": result.dev_count_kind,
+                "selection_reason": result.parameter_selection.selection_reason,
+            },
+            ensure_ascii=False,
+            sort_keys=True,
+            indent=2,
+        )
+        + "\n"
+    )
     if target.exists() or selection_path.exists():
         if (
             target.exists()

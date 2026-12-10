@@ -75,31 +75,8 @@ def _stop_decision(
     )
 
 
-class _StatePolicy:
-    def __init__(self, name: str, config: Mapping[str, Any] | None = None) -> None:
-        self.policy_fingerprint = _fingerprint(name, config)
-
-    def _observe(
-        self,
-        state: InvestigationState,
-        observation: Observation,
-        *,
-        update_ema: bool,
-    ) -> InvestigationState:
-        memory = dict(state.policy_memory)
-        memory["observations_seen"] = int(memory.get("observations_seen", 0)) + 1
-        state_no_gain = state.no_gain_count + 1 if observation.reward <= 0.0 else 0
-        if update_ema:
-            ema = dict(memory.get("gain_ema", {}))
-            family = observation.action.tool.value
-            previous = float(ema.get(family, 0.0))
-            ema[family] = 0.5 * previous + 0.5 * observation.reward
-            memory["gain_ema"] = ema
-        return state.model_copy(update={"policy_memory": memory, "no_gain_count": state_no_gain})
-
-
-class SegrPolicy(_StatePolicy):
-    """Offline Ridge weight utility calculator for B06/B07 training artifacts (not used for live Q&A routing)."""
+class SegrPolicy:
+    """Offline Ridge weight utility calculator for B06/B07 artifacts (not live Q&A routing)."""
 
     def __init__(
         self,
@@ -119,10 +96,16 @@ class SegrPolicy(_StatePolicy):
         self.enable_cost = enable_cost
         self.enable_dynamic_stop = enable_dynamic_stop
         self.enable_sufficiency_stop = enable_sufficiency_stop
-        self.lambda_cost = lambda_cost if lambda_cost is not None else (weights.lambda_cost if weights else 0.3)
-        self.stop_threshold = stop_threshold if stop_threshold is not None else (weights.stop_threshold if weights else 0.05)
+        self.lambda_cost = (
+            lambda_cost if lambda_cost is not None else (weights.lambda_cost if weights else 0.3)
+        )
+        self.stop_threshold = (
+            stop_threshold
+            if stop_threshold is not None
+            else (weights.stop_threshold if weights else 0.05)
+        )
         profile = "prior" if weights is None or not enable_learned_gain else weights.policy_mode
-        super().__init__(
+        self.policy_fingerprint = _fingerprint(
             "segr",
             {
                 "weights": weights.policy_fingerprint if weights else "published_prior_v1",
@@ -141,14 +124,21 @@ class SegrPolicy(_StatePolicy):
     def _estimate_cost(self, action: Action, remaining_tokens: int, remaining_ms: int) -> float:
         token_denominator = max(1, remaining_tokens)
         time_denominator = max(1, remaining_ms)
-        return 0.5 * action.estimated_tokens / token_denominator + 0.5 * action.estimated_ms / time_denominator
+        return (
+            0.5 * action.estimated_tokens / token_denominator
+            + 0.5 * action.estimated_ms / time_denominator
+        )
 
-    def _predicted_gain(self, state: InvestigationState, action: Action, vector: list[float]) -> tuple[float, str]:
+    def _predicted_gain(
+        self, state: InvestigationState, action: Action, vector: list[float]
+    ) -> tuple[float, str]:
         family = action.tool.value
         weights = self.weights
         if self.enable_learned_gain and weights and family in weights.action_coefficients:
             theta = weights.action_coefficients[family]
-            linear = sum(coefficient * value for coefficient, value in zip(theta, vector, strict=True))
+            linear = sum(
+                coefficient * value for coefficient, value in zip(theta, vector, strict=True)
+            )
             ema_values = state.policy_memory.get("gain_ema", {})
             ema = float(ema_values.get(family, 0.0)) if isinstance(ema_values, Mapping) else 0.0
             return max(-1.0, min(1.0, 0.8 * linear + 0.2 * ema)), "learned"
@@ -162,11 +152,7 @@ class SegrPolicy(_StatePolicy):
         else:
             gain = 0.2
         ema_values = state.policy_memory.get("gain_ema", {})
-        if (
-            self.enable_learned_gain
-            and isinstance(ema_values, Mapping)
-            and family in ema_values
-        ):
+        if self.enable_learned_gain and isinstance(ema_values, Mapping) and family in ema_values:
             gain = 0.8 * gain + 0.2 * float(ema_values[family])
         return max(-1.0, min(1.0, gain)), "prior"
 
@@ -174,11 +160,20 @@ class SegrPolicy(_StatePolicy):
         if not candidates:
             return _stop_decision(StopReason.actions_exhausted, self.policy_fingerprint)
         remaining_tokens = max(0, state.remaining_budget.max_total_tokens)
-        initial_ms = max(1, int(state.policy_memory.get("initial_budget_ms", state.remaining_budget.max_steps * 10_000)))
+        initial_ms = max(
+            1,
+            int(
+                state.policy_memory.get(
+                    "initial_budget_ms", state.remaining_budget.max_steps * 10_000
+                )
+            ),
+        )
         remaining_ms = max(1, int(state.policy_memory.get("remaining_budget_ms", initial_ms)))
         scores_by_id: dict[str, CandidateScore] = {}
         for action in candidates:
-            vector = feature_vector(state, action, enable_source_features=self.enable_source_features)
+            vector = feature_vector(
+                state, action, enable_source_features=self.enable_source_features
+            )
             predicted, profile = self._predicted_gain(state, action, vector)
             estimated_cost = self._estimate_cost(action, remaining_tokens, remaining_ms)
             risk = duplicate_risk(state, action) if self.enable_source_features else 0.0
@@ -215,13 +210,20 @@ class SegrPolicy(_StatePolicy):
             )
         return Decision(
             action=best,
-            candidate_scores=[scores_by_id[item.id] for item in sorted(candidates, key=stable_action_key)],
+            candidate_scores=[
+                scores_by_id[item.id] for item in sorted(candidates, key=stable_action_key)
+            ],
             policy_fingerprint=self.policy_fingerprint,
         )
 
     def observe(self, state: InvestigationState, observation: Observation) -> InvestigationState:
-        return self._observe(
-            state,
-            observation,
-            update_ema=self.enable_learned_gain,
-        )
+        memory = dict(state.policy_memory)
+        memory["observations_seen"] = int(memory.get("observations_seen", 0)) + 1
+        state_no_gain = state.no_gain_count + 1 if observation.reward <= 0.0 else 0
+        if self.enable_learned_gain:
+            ema = dict(memory.get("gain_ema", {}))
+            family = observation.action.tool.value
+            previous = float(ema.get(family, 0.0))
+            ema[family] = 0.5 * previous + 0.5 * observation.reward
+            memory["gain_ema"] = ema
+        return state.model_copy(update={"policy_memory": memory, "no_gain_count": state_no_gain})

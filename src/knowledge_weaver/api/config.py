@@ -71,7 +71,9 @@ def _local_chat_profile(env: dict[str, str]) -> tuple[str, str] | None:
     return endpoint, model
 
 
-def _remote_chat_profile(env: dict[str, str], settings: RuntimeSettings) -> OpenAIChatProfile | None:
+def _remote_chat_profile(
+    env: dict[str, str], settings: RuntimeSettings
+) -> OpenAIChatProfile | None:
     if not settings.allow_remote or settings.model_offline:
         return None
     base_url = env.get("KW_LLM_BASE_URL", "").strip()
@@ -114,7 +116,10 @@ class AppConfig:
             database_is_loopback = bool(host and ipaddress.ip_address(host).is_loopback)
         except ValueError:
             database_is_loopback = host == "localhost"
-        if parsed_database.scheme not in {"postgresql", "postgresql+psycopg"} or not database_is_loopback:
+        if (
+            parsed_database.scheme not in {"postgresql", "postgresql+psycopg"}
+            or not database_is_loopback
+        ):
             raise ValueError("KW_DATABASE_URL must point to a loopback PostgreSQL service")
 
         qdrant_url = env.get("KW_QDRANT_URL", "").strip() or None
@@ -150,5 +155,6 @@ class AppConfig:
             local_chat_model=chat_profile[1] if chat_profile else None,
             runtime_settings=runtime_settings,
             remote_chat_profile=remote_chat_profile,
-            multi_corpus=env.get("KW_MULTI_CORPUS", "").strip().lower() in {"1", "true", "yes", "on"},
+            multi_corpus=env.get("KW_MULTI_CORPUS", "").strip().lower()
+            in {"1", "true", "yes", "on"},
         )

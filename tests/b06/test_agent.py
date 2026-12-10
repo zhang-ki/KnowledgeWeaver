@@ -219,9 +219,15 @@ def test_cold_start_prior_is_frozen_and_a08_removes_source_signals() -> None:
     other_action = _action(context, ActionTool.bm25, facet_id=other.subquestions[0].id)
 
     policy = SegrPolicy()
-    assert policy._predicted_gain(exact, exact_action, feature_vector(exact, exact_action))[0] == pytest.approx(0.6)
-    assert policy._predicted_gain(plain, source_action, feature_vector(plain, source_action))[0] == pytest.approx(0.4)
-    assert policy._predicted_gain(other, other_action, feature_vector(other, other_action))[0] == pytest.approx(0.2)
+    assert policy._predicted_gain(exact, exact_action, feature_vector(exact, exact_action))[
+        0
+    ] == pytest.approx(0.6)
+    assert policy._predicted_gain(plain, source_action, feature_vector(plain, source_action))[
+        0
+    ] == pytest.approx(0.4)
+    assert policy._predicted_gain(other, other_action, feature_vector(other, other_action))[
+        0
+    ] == pytest.approx(0.2)
 
     seeded_exact = exact.model_copy(
         update={"policy_memory": {**exact.policy_memory, "seed_available": True}}
@@ -231,9 +237,13 @@ def test_cold_start_prior_is_frozen_and_a08_removes_source_signals() -> None:
         exact_action,
         enable_source_features=False,
     )
-    assert disabled_vector[2] == disabled_vector[5] == disabled_vector[8] == disabled_vector[9] == 0.0
+    assert (
+        disabled_vector[2] == disabled_vector[5] == disabled_vector[8] == disabled_vector[9] == 0.0
+    )
     disabled = SegrPolicy(enable_source_features=False)
-    assert disabled._predicted_gain(seeded_exact, exact_action, disabled_vector)[0] == pytest.approx(0.2)
+    assert disabled._predicted_gain(seeded_exact, exact_action, disabled_vector)[
+        0
+    ] == pytest.approx(0.2)
 
 
 def test_dense_index_provider_must_use_the_investigation_ledger() -> None:
@@ -325,8 +335,12 @@ def test_policy_loader_validates_b07_artifact_fingerprint(tmp_path: Path) -> Non
 async def test_evidence_ledger_keeps_citations_but_deduplicates_duplicate_group_coverage() -> None:
     context = make_context()
     duplicate_group = deterministic_id("b06_duplicate_group", "same source text")
-    chunk_a, evidence_a = make_chunk_evidence(text="The graph stores source evidence.", duplicate_group=duplicate_group)
-    chunk_b, evidence_b = make_chunk_evidence(text="The graph stores source evidence copied.", duplicate_group=duplicate_group)
+    chunk_a, evidence_a = make_chunk_evidence(
+        text="The graph stores source evidence.", duplicate_group=duplicate_group
+    )
+    chunk_b, evidence_b = make_chunk_evidence(
+        text="The graph stores source evidence copied.", duplicate_group=duplicate_group
+    )
     store = FakeStore(
         {chunk_a.id: chunk_a, chunk_b.id: chunk_b},
         {evidence_a.id: evidence_a, evidence_b.id: evidence_b},
@@ -387,7 +401,10 @@ async def test_real_b04_channels_and_b05_graph_retriever_are_assembled_via_nativ
     assert len(provider.tool_requests) == 2
     assert provider.tool_requests[0].tool_choice == "required"
     assert provider.tool_requests[1].messages[-1]["role"] == "tool"
-    assert service.get_trace(answer.investigation_id)[-1]["stop_reason"] == StopReason.sufficient_evidence.value
+    assert (
+        service.get_trace(answer.investigation_id)[-1]["stop_reason"]
+        == StopReason.sufficient_evidence.value
+    )
 
 
 @pytest.mark.asyncio
@@ -408,7 +425,10 @@ async def test_insufficient_answer_without_evidence_and_cancelled_request_stop_s
     cancelled = await service.investigate(_request(context, features={"cancelled": True}))
     assert cancelled.status is AnswerStatus.insufficient
     assert cancelled.usage.tool_calls == 0
-    assert service.get_trace(cancelled.investigation_id)[-1]["stop_reason"] == StopReason.cancelled.value
+    assert (
+        service.get_trace(cancelled.investigation_id)[-1]["stop_reason"]
+        == StopReason.cancelled.value
+    )
 
 
 @pytest.mark.asyncio
@@ -417,7 +437,11 @@ async def test_unknown_dense_usage_is_conservatively_charged(evidence_bundle: An
     store, chunk, evidence = evidence_bundle
     unknown = RetrievalResult(
         context=context,
-        hits=[RetrievalHit(chunk_id=chunk.id, evidence_ids=[evidence.id], score=1.0, channel="dense", rank=1)],
+        hits=[
+            RetrievalHit(
+                chunk_id=chunk.id, evidence_ids=[evidence.id], score=1.0, channel="dense", rank=1
+            )
+        ],
         usage=Usage(count_kind=CountKind.unavailable),
     )
 
@@ -435,7 +459,9 @@ async def test_unknown_dense_usage_is_conservatively_charged(evidence_bundle: An
     )
     service = AgentServiceImpl(store, retrievers, provider)
     request = _request(context, budget=make_budget(context, max_steps=2))
-    request = request.model_copy(update={"query": make_query(context, "Describe the retrieval result.")})
+    request = request.model_copy(
+        update={"query": make_query(context, "Describe the retrieval result.")}
+    )
     answer = await service.investigate(request)
 
     assert answer.usage.tool_calls == 2  # failed BM25 + dense retrieval
@@ -474,7 +500,9 @@ async def test_verifier_finds_code_name_after_sentence_starter(evidence_bundle: 
 
 
 @pytest.mark.asyncio
-async def test_structured_verifier_uses_bounded_matrix_and_marks_text_untrusted(evidence_bundle: Any) -> None:
+async def test_structured_verifier_uses_bounded_matrix_and_marks_text_untrusted(
+    evidence_bundle: Any,
+) -> None:
     context = make_context()
     _, _, evidence = evidence_bundle
     query = make_query(context, "What does this passage establish?")
@@ -522,8 +550,20 @@ async def test_conflicts_require_both_sides_in_native_tool_answer() -> None:
     result = RetrievalResult(
         context=context,
         hits=[
-            RetrievalHit(chunk_id=support_chunk.id, evidence_ids=[support_evidence.id], score=1.0, channel="bm25", rank=1),
-            RetrievalHit(chunk_id=opposing_chunk.id, evidence_ids=[opposing_evidence.id], score=0.9, channel="bm25", rank=2),
+            RetrievalHit(
+                chunk_id=support_chunk.id,
+                evidence_ids=[support_evidence.id],
+                score=1.0,
+                channel="bm25",
+                rank=1,
+            ),
+            RetrievalHit(
+                chunk_id=opposing_chunk.id,
+                evidence_ids=[opposing_evidence.id],
+                score=0.9,
+                channel="bm25",
+                rank=2,
+            ),
         ],
         usage=Usage(tool_calls=1, count_kind=CountKind.exact),
     )
@@ -540,19 +580,40 @@ async def test_conflicts_require_both_sides_in_native_tool_answer() -> None:
             del req
             self.turn += 1
             if self.turn == 1:
-                tc = ToolCall(id="call_conf_1", name="bm25", arguments_raw='{"query":"cache state"}', arguments={"query": "cache state"})
+                tc = ToolCall(
+                    id="call_conf_1",
+                    name="bm25",
+                    arguments_raw='{"query":"cache state"}',
+                    arguments={"query": "cache state"},
+                )
                 return ToolChatResult(
                     tool_calls=[tc],
                     content="",
                     parsed_json=None,
-                    assistant_message={"role": "assistant", "content": "", "tool_calls": [{"id": tc.id, "type": "function", "function": {"name": tc.name, "arguments": tc.arguments_raw}}]},
+                    assistant_message={
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "id": tc.id,
+                                "type": "function",
+                                "function": {"name": tc.name, "arguments": tc.arguments_raw},
+                            }
+                        ],
+                    },
                     finish_reason="tool_calls",
-                    usage=ModelTokenUsage(input_tokens=8, output_tokens=6, count_kind=CountKind.exact),
+                    usage=ModelTokenUsage(
+                        input_tokens=8, output_tokens=6, count_kind=CountKind.exact
+                    ),
                     provider_request_id="c1",
                     model="b06-test-provider",
                     revision="v1",
                 )
-            refs = [support_evidence.id, opposing_evidence.id] if self.include_opposition else [support_evidence.id]
+            refs = (
+                [support_evidence.id, opposing_evidence.id]
+                if self.include_opposition
+                else [support_evidence.id]
+            )
             final = {
                 "status": "conflicted",
                 "claims": [
@@ -570,7 +631,9 @@ async def test_conflicts_require_both_sides_in_native_tool_answer() -> None:
                 parsed_json=final,
                 assistant_message={"role": "assistant", "content": json.dumps(final)},
                 finish_reason="stop",
-                usage=ModelTokenUsage(input_tokens=12, output_tokens=10, count_kind=CountKind.exact),
+                usage=ModelTokenUsage(
+                    input_tokens=12, output_tokens=10, count_kind=CountKind.exact
+                ),
                 provider_request_id="c2",
                 model="b06-test-provider",
                 revision="v1",
@@ -583,7 +646,9 @@ async def test_conflicts_require_both_sides_in_native_tool_answer() -> None:
     assert answer.status is AnswerStatus.conflicted
     assert set(answer.claims[0].evidence_ids) == {support_evidence.id, opposing_evidence.id}
 
-    refusing_service = AgentServiceImpl(store, retrievers, ConflictToolProvider(include_opposition=False))
+    refusing_service = AgentServiceImpl(
+        store, retrievers, ConflictToolProvider(include_opposition=False)
+    )
     incomplete = await refusing_service.investigate(request)
     assert incomplete.status is AnswerStatus.insufficient
     assert incomplete.claims == []
@@ -593,7 +658,9 @@ async def test_conflicts_require_both_sides_in_native_tool_answer() -> None:
 async def test_legacy_fixed_and_rule_policies_are_rejected() -> None:
     context = make_context()
     empty = RetrievalResult(context=context, hits=[], usage=Usage(count_kind=CountKind.exact))
-    service = AgentServiceImpl(FakeStore({}, {}), _fake_registry(context, empty), RecordingProvider())
+    service = AgentServiceImpl(
+        FakeStore({}, {}), _fake_registry(context, empty), RecordingProvider()
+    )
     for legacy in (PolicyKind.fixed, PolicyKind.rule):
         with pytest.raises(KnowledgeWeaverError) as exc_info:
             await service.investigate(_request(context, policy=legacy))

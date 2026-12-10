@@ -62,7 +62,10 @@ class SegrPolicyWeights(BaseModel):
         for family, coefficients in value.items():
             if not family or len(coefficients) != 12:
                 raise ValueError("each action family must have exactly 12 coefficients")
-            if any(not isinstance(item, (int, float)) or not math.isfinite(item) for item in coefficients):
+            if any(
+                not isinstance(item, (int, float)) or not math.isfinite(item)
+                for item in coefficients
+            ):
                 raise ValueError("policy coefficients must be finite")
         return value
 

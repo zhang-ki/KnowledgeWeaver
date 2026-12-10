@@ -13,11 +13,14 @@ MAX_ARCHIVE_MEMBERS = 10_000
 MAX_ARCHIVE_UNCOMPRESSED_BYTES = 64 * 1024 * 1024
 MAX_ARCHIVE_COMPRESSION_RATIO = 1_000
 
+PYTHON_CODE_SUFFIXES: frozenset[str] = frozenset({".py", ".pyi"})
+REPO_DOC_SUFFIXES: frozenset[str] = frozenset({".md", ".markdown", ".txt", ".html"})
+
 SUPPORTED_SUFFIXES: dict[SourceKind, frozenset[str]] = {
-    SourceKind.python_repo: frozenset({".py"}),
+    SourceKind.python_repo: frozenset({".py"}) | REPO_DOC_SUFFIXES,
     SourceKind.pdf: frozenset({".pdf"}),
     SourceKind.docx: frozenset({".docx"}),
-    SourceKind.markdown: frozenset({".md", ".markdown", ".txt", ".html"}),
+    SourceKind.markdown: REPO_DOC_SUFFIXES,
 }
 
 
@@ -90,42 +93,78 @@ def is_supported_path(source_kind: SourceKind, relative_path: str) -> bool:
 
 def validate_docx_archive(path: Path) -> None:
     try:
+        archive_size = max(1, path.stat().st_size)
         with zipfile.ZipFile(path) as archive:
             members = archive.infolist()
+            if len(members) > MAX_ARCHIVE_MEMBERS:
+                raise ArchiveSafetyError("DOCX archive exceeds the member-count limit")
+
+            declared_total = 0
+            actual_total = 0
+            for member in members:
+                name = member.filename.replace("\\", "/")
+                path_parts = name.rstrip("/").split("/") if name.rstrip("/") else []
+                if (
+                    not name
+                    or name.startswith("/")
+                    or PureWindowsPath(member.filename).drive
+                    or any(part in {"", "..", "."} for part in path_parts)
+                ):
+                    raise ArchiveSafetyError(
+                        "DOCX archive contains an unsafe member path", code="PATH_DENIED"
+                    )
+                if member.flag_bits & 0x1:
+                    raise ArchiveSafetyError(
+                        "encrypted DOCX archives are not supported", code="UNSUPPORTED_FORMAT"
+                    )
+                raw_mode = member.external_attr >> 16
+                file_type = stat.S_IFMT(raw_mode)
+                if stat.S_ISLNK(raw_mode):
+                    raise ArchiveSafetyError(
+                        "DOCX archive contains a symbolic link", code="PATH_DENIED"
+                    )
+                if file_type not in {0, stat.S_IFREG, stat.S_IFDIR}:
+                    raise ArchiveSafetyError(
+                        "DOCX archive contains an unsupported special file entry",
+                        code="PATH_DENIED",
+                    )
+
+                declared_total += member.file_size
+                if declared_total > MAX_ARCHIVE_UNCOMPRESSED_BYTES:
+                    raise ArchiveSafetyError("DOCX archive exceeds the uncompressed-size limit")
+                if member.file_size and member.compress_size == 0:
+                    raise ArchiveSafetyError("DOCX archive has an invalid compression ratio")
+                if member.compress_size > archive_size:
+                    raise ArchiveSafetyError("DOCX archive has an invalid compression ratio")
+                effective_compress = max(1, min(member.compress_size, archive_size))
+                member_ratio_cap = effective_compress * MAX_ARCHIVE_COMPRESSION_RATIO
+                if member.compress_size and member.file_size > member_ratio_cap:
+                    raise ArchiveSafetyError("DOCX archive exceeds the compression-ratio limit")
+
+                if member.is_dir() or file_type == stat.S_IFDIR:
+                    continue
+                member_actual = 0
+                with archive.open(member, "r") as source:
+                    while True:
+                        chunk = source.read(65_536)
+                        if not chunk:
+                            break
+                        member_actual += len(chunk)
+                        actual_total += len(chunk)
+                        if actual_total > MAX_ARCHIVE_UNCOMPRESSED_BYTES:
+                            raise ArchiveSafetyError(
+                                "DOCX archive exceeds the uncompressed-size limit"
+                            )
+                        if member.compress_size == 0 and member_actual > 0:
+                            raise ArchiveSafetyError("DOCX archive has an invalid compression ratio")
+                        if member_actual > member_ratio_cap:
+                            raise ArchiveSafetyError(
+                                "DOCX archive exceeds the compression-ratio limit"
+                            )
+    except ArchiveSafetyError:
+        raise
     except (OSError, zipfile.BadZipFile, zipfile.LargeZipFile) as exc:
         raise ArchiveSafetyError("DOCX archive is invalid", code="PARSE_FAILED") from exc
-
-    if len(members) > MAX_ARCHIVE_MEMBERS:
-        raise ArchiveSafetyError("DOCX archive exceeds the member-count limit")
-
-    total_size = 0
-    for member in members:
-        name = member.filename.replace("\\", "/")
-        path_parts = name.rstrip("/").split("/") if name.rstrip("/") else []
-        if (
-            not name
-            or name.startswith("/")
-            or PureWindowsPath(member.filename).drive
-            or any(part in {"", "..", "."} for part in path_parts)
-        ):
-            raise ArchiveSafetyError("DOCX archive contains an unsafe member path", code="PATH_DENIED")
-        if member.flag_bits & 0x1:
-            raise ArchiveSafetyError(
-                "encrypted DOCX archives are not supported", code="UNSUPPORTED_FORMAT"
-            )
-        mode = member.external_attr >> 16
-        if stat.S_ISLNK(mode):
-            raise ArchiveSafetyError("DOCX archive contains a symbolic link", code="PATH_DENIED")
-
-        total_size += member.file_size
-        if total_size > MAX_ARCHIVE_UNCOMPRESSED_BYTES:
-            raise ArchiveSafetyError("DOCX archive exceeds the uncompressed-size limit")
-        if member.file_size and member.compress_size == 0:
-            raise ArchiveSafetyError("DOCX archive has an invalid compression ratio")
-        if member.compress_size:
-            ratio = member.file_size / member.compress_size
-            if ratio > MAX_ARCHIVE_COMPRESSION_RATIO:
-                raise ArchiveSafetyError("DOCX archive exceeds the compression-ratio limit")
 
 
 def sha256_file(path: Path) -> str:

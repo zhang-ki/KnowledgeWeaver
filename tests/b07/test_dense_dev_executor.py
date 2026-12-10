@@ -92,10 +92,13 @@ class _RetryOnceGenerationProvider(FakeGenerationProvider):
         self.fail_once = True
 
     async def generate(self, request):
+        _ = request
         if self.fail_once:
             self.calls += 1
             self.fail_once = False
-            raise ProviderUnavailable("temporary provider limit", category="rate_limit", retryable=True)
+            raise ProviderUnavailable(
+                "temporary provider limit", category="rate_limit", retryable=True
+            )
         self.calls += 1
         return LLMResult(
             parsed_json=dict(self.response),
@@ -107,17 +110,20 @@ class _RetryOnceGenerationProvider(FakeGenerationProvider):
 
 class _MissingReceiptController:
     def config_sha256_for(self, route_id):
+        _ = route_id
         return "c" * 64
 
     async def prepare(self, route_id, context, requested_state):
-        return None
+        _ = (route_id, context, requested_state)
 
 
 class _WrongHashReceiptController:
     def config_sha256_for(self, route_id):
+        _ = route_id
         return "c" * 64
 
     async def prepare(self, route_id, context, requested_state):
+        _ = context
         return CacheStateReceipt(
             route_id=route_id,
             requested_state=requested_state,

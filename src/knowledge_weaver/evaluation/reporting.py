@@ -67,7 +67,9 @@ def summarize_query_runs(records: Sequence[QueryRunRecord]) -> dict[str, Any]:
         ].append(record)
 
     summaries: list[dict[str, Any]] = []
-    for (suite_id, system_id, budget_id, ablation_id, cache_state), rows in sorted(by_suite.items()):
+    for (suite_id, system_id, budget_id, ablation_id, cache_state), rows in sorted(
+        by_suite.items()
+    ):
         formal_rows = [row for row in rows if row.formal_quality_eligible]
         measurements = [row.measurements for row in formal_rows if row.measurements is not None]
         summary: dict[str, Any] = {
@@ -90,66 +92,136 @@ def summarize_query_runs(records: Sequence[QueryRunRecord]) -> dict[str, Any]:
             "end_to_end_latency_p95_ms": _percentile(
                 [row.end_to_end_latency_ms for row in rows], 0.95
             ),
-            "strategy_latency_p50_ms": _percentile(
-                [row.strategy_latency_ms for row in rows], 0.5
-            ),
-            "strategy_latency_p95_ms": _percentile(
-                [row.strategy_latency_ms for row in rows], 0.95
-            ),
+            "strategy_latency_p50_ms": _percentile([row.strategy_latency_ms for row in rows], 0.5),
+            "strategy_latency_p95_ms": _percentile([row.strategy_latency_ms for row in rows], 0.95),
             "currency_cost_usd": _decimal_sum([row.currency_cost_usd for row in rows]),
             "currency_cost_cny": _decimal_sum([row.currency_cost_cny for row in rows]),
             "mean_evidence_recall": _mean(
-                [metric.evidence_recall for metric in measurements if metric.evidence_recall is not None]
+                [
+                    metric.evidence_recall
+                    for metric in measurements
+                    if metric.evidence_recall is not None
+                ]
             ),
             "retrieval_precision_at_k": {
-                k: _mean([metric.retrieval_precision_at_k[k] for metric in measurements if k in metric.retrieval_precision_at_k])
+                k: _mean(
+                    [
+                        metric.retrieval_precision_at_k[k]
+                        for metric in measurements
+                        if k in metric.retrieval_precision_at_k
+                    ]
+                )
                 for k in (5, 10, 20)
             },
             "retrieval_recall_at_k": {
-                k: _mean([metric.retrieval_recall_at_k[k] for metric in measurements if k in metric.retrieval_recall_at_k])
+                k: _mean(
+                    [
+                        metric.retrieval_recall_at_k[k]
+                        for metric in measurements
+                        if k in metric.retrieval_recall_at_k
+                    ]
+                )
                 for k in (5, 10, 20)
             },
             "retrieval_ndcg_at_k": {
-                k: _mean([metric.retrieval_ndcg_at_k[k] for metric in measurements if k in metric.retrieval_ndcg_at_k])
+                k: _mean(
+                    [
+                        metric.retrieval_ndcg_at_k[k]
+                        for metric in measurements
+                        if k in metric.retrieval_ndcg_at_k
+                    ]
+                )
                 for k in (5, 10, 20)
             },
             "gold_evidence_group_recall_at_k": {
-                k: _mean([metric.gold_evidence_group_recall_at_k[k] for metric in measurements if k in metric.gold_evidence_group_recall_at_k])
+                k: _mean(
+                    [
+                        metric.gold_evidence_group_recall_at_k[k]
+                        for metric in measurements
+                        if k in metric.gold_evidence_group_recall_at_k
+                    ]
+                )
                 for k in (5, 10, 20)
             },
             "strict_chunk_recall_at_k": {
-                k: _mean([metric.strict_chunk_recall_at_k[k] for metric in measurements if k in metric.strict_chunk_recall_at_k])
+                k: _mean(
+                    [
+                        metric.strict_chunk_recall_at_k[k]
+                        for metric in measurements
+                        if k in metric.strict_chunk_recall_at_k
+                    ]
+                )
                 for k in (5, 10, 20)
             },
             "mean_mrr": _mean(
-                [metric.reciprocal_rank for metric in measurements if metric.reciprocal_rank is not None]
+                [
+                    metric.reciprocal_rank
+                    for metric in measurements
+                    if metric.reciprocal_rank is not None
+                ]
             ),
             "mean_strict_chunk_recall": _mean(
-                [metric.strict_chunk_recall for metric in measurements if metric.strict_chunk_recall is not None]
+                [
+                    metric.strict_chunk_recall
+                    for metric in measurements
+                    if metric.strict_chunk_recall is not None
+                ]
             ),
             "mean_citation_precision": _mean(
-                [metric.citation_precision for metric in measurements if metric.citation_precision is not None]
+                [
+                    metric.citation_precision
+                    for metric in measurements
+                    if metric.citation_precision is not None
+                ]
             ),
             "mean_citation_validity": _mean(
-                [metric.citation_validity for metric in measurements if metric.citation_validity is not None]
+                [
+                    metric.citation_validity
+                    for metric in measurements
+                    if metric.citation_validity is not None
+                ]
             ),
             "mean_complete_path_accuracy": _mean(
-                [metric.complete_path_accuracy for metric in measurements if metric.complete_path_accuracy is not None]
+                [
+                    metric.complete_path_accuracy
+                    for metric in measurements
+                    if metric.complete_path_accuracy is not None
+                ]
             ),
             "mean_gold_path_coverage": _mean(
-                [metric.gold_path_coverage for metric in measurements if metric.gold_path_coverage is not None]
+                [
+                    metric.gold_path_coverage
+                    for metric in measurements
+                    if metric.gold_path_coverage is not None
+                ]
             ),
             "unanswerable_refusal_accuracy": _mean(
-                [metric.unanswerable_refusal_accuracy for metric in measurements if metric.unanswerable_refusal_accuracy is not None]
+                [
+                    metric.unanswerable_refusal_accuracy
+                    for metric in measurements
+                    if metric.unanswerable_refusal_accuracy is not None
+                ]
             ),
             "unanswerable_false_citation_rate": _mean(
-                [metric.unanswerable_false_citation_rate for metric in measurements if metric.unanswerable_false_citation_rate is not None]
+                [
+                    metric.unanswerable_false_citation_rate
+                    for metric in measurements
+                    if metric.unanswerable_false_citation_rate is not None
+                ]
             ),
             "answer_correctness_mean_0_to_2": _mean(
-                [metric.answer_correctness for metric in measurements if metric.answer_correctness is not None]
+                [
+                    metric.answer_correctness
+                    for metric in measurements
+                    if metric.answer_correctness is not None
+                ]
             ),
             "mean_quality_score": _mean(
-                [value for value in (_quality_value(row) for row in formal_rows) if value is not None]
+                [
+                    value
+                    for value in (_quality_value(row) for row in formal_rows)
+                    if value is not None
+                ]
             ),
         }
         summaries.append(summary)
@@ -180,29 +252,27 @@ def _seed_averaged_metric(
     values: dict[str, float] = {}
     families: dict[str, tuple[str, ...]] = {}
     expected_profiles = {
-        (seed, cache_state)
-        for seed in (17, 29, 43)
-        for cache_state in ("cold", "warm")
+        (seed, cache_state) for seed in (17, 29, 43) for cache_state in ("cold", "warm")
     }
     for case_id, rows in by_case.items():
         profiles = {(seed, cache_state) for seed, cache_state, _value, _families in rows}
         if profiles != expected_profiles:
             continue
         family_values = {
-            tuple(sorted(family_ids))
-            for _seed, _cache_state, _value, family_ids in rows
+            tuple(sorted(family_ids)) for _seed, _cache_state, _value, family_ids in rows
         }
         if len(family_values) != 1:
             raise ValueError("source-family attribution changed across fixed seeds")
-        values[case_id] = statistics.fmean(
-            value for _seed, _cache_state, value, _families in rows
-        )
+        values[case_id] = statistics.fmean(value for _seed, _cache_state, value, _families in rows)
         families[case_id] = next(iter(family_values))
     return values, families
 
 
 def paired_system_comparisons(
-    records: Sequence[QueryRunRecord], *, baseline: str = "hybrid_rerank", budget_id: str = "standard"
+    records: Sequence[QueryRunRecord],
+    *,
+    baseline: str = "hybrid_rerank",
+    budget_id: str = "standard",
 ) -> list[dict[str, Any]]:
     comparisons: list[dict[str, Any]] = []
     systems = sorted({row.system_id for row in records if row.ablation_id is None})
@@ -220,10 +290,7 @@ def paired_system_comparisons(
             common = sorted(set(left) & set(right))
             if len(common) < 2:
                 continue
-            family_map = {
-                case_id: left_families[case_id]
-                for case_id in common
-            }
+            family_map = {case_id: left_families[case_id] for case_id in common}
             if any(family_map[case_id] != right_families[case_id] for case_id in common):
                 raise ValueError("paired systems disagree on source-family attribution")
             ci = paired_source_family_bootstrap(
@@ -325,7 +392,9 @@ def _validate_query_coverage(
             for suite_id, suite in suites.items():
                 expected_count = suite.get("expected_query_runs")
                 if expected_count is not None and expected_counts[suite_id] != expected_count:
-                    raise ValueError("expected query keys do not match a suite's scheduled query count")
+                    raise ValueError(
+                        "expected query keys do not match a suite's scheduled query count"
+                    )
 
     actual_keys: set[tuple[str, str, str]] = set()
     actual_counts: dict[str, int] = defaultdict(int)
@@ -395,10 +464,10 @@ def _validate_query_coverage(
             matrix_manifest.get("display_only") is True
             or schedule.get("gold_mapping_mode") == "LEGACY_COMPATIBILITY"
         )
-        if not display_only and any(
-            not record.formal_quality_eligible for record in records
-        ):
-            raise ValueError("complete formal matrix contains a query without required quality review")
+        if not display_only and any(not record.formal_quality_eligible for record in records):
+            raise ValueError(
+                "complete formal matrix contains a query without required quality review"
+            )
 
 
 def build_report(
@@ -456,18 +525,16 @@ def build_report(
     generation_sha256 = manifest_generation_sha256 or schedule_generation_sha256
     if records:
         if not generation_id or not generation_sha256:
-            raise ValueError("matrix manifest is missing the generation identity for per-query results")
+            raise ValueError(
+                "matrix manifest is missing the generation identity for per-query results"
+            )
         if any(
-            record.generation_id != generation_id
-            or record.generation_sha256 != generation_sha256
+            record.generation_id != generation_id or record.generation_sha256 != generation_sha256
             for record in records
         ):
             raise ValueError("per-query generation identity does not match the matrix manifest")
     suite_statuses = matrix_manifest.get("suite_statuses", [])
-    blocked_count = sum(
-        item.get("status") == "BLOCKED"
-        for item in schedule.get("suites", [])
-    )
+    blocked_count = sum(item.get("status") == "BLOCKED" for item in schedule.get("suites", []))
     failed_count = sum(item.get("status") == "FAILED" for item in suite_statuses)
     complete_count = sum(item.get("status") == "COMPLETE" for item in suite_statuses)
     status = matrix_manifest.get("status", schedule.get("status", "BLOCKED"))
@@ -506,7 +573,9 @@ def build_report(
         "blocked_suite_count": blocked_count,
         "failed_suite_count": failed_count,
         "complete_suite_count": complete_count,
-        "expected_query_runs": matrix_manifest.get("expected_query_runs", schedule.get("expected_query_runs")),
+        "expected_query_runs": matrix_manifest.get(
+            "expected_query_runs", schedule.get("expected_query_runs")
+        ),
         "expected_quality_query_runs": (
             0
             if display_only
@@ -529,18 +598,20 @@ def build_report(
 
 
 def render_markdown_report(report: Mapping[str, Any]) -> str:
-    display_only = report.get("display_only") is True or report.get(
-        "execution_mode"
-    ) == "LEGACY_DISPLAY_ONLY"
+    display_only = (
+        report.get("display_only") is True or report.get("execution_mode") == "LEGACY_DISPLAY_ONLY"
+    )
     lines = [
         "# B07.final compatibility display" if display_only else "# B07.final experiment report",
         "",
         f"- Mode: **{'DISPLAY_ONLY' if display_only else 'FORMAL_G3'}**",
         f"- Status: **{report.get('status', 'UNKNOWN')}**",
         (
-            f"- {'Execution' if display_only else 'Formal'} suites: {report.get('complete_suite_count', 0)}/"
+            f"- {'Execution' if display_only else 'Formal'} suites: "
+            f"{report.get('complete_suite_count', 0)}/"
             f"{report.get('formal_suite_count', 111)} complete; "
-            f"{report.get('blocked_suite_count', 0)} blocked; {report.get('failed_suite_count', 0)} failed"
+            f"{report.get('blocked_suite_count', 0)} blocked; "
+            f"{report.get('failed_suite_count', 0)} failed"
         ),
         (
             f"- {'Formal quality cases' if display_only else 'Quality cases'}: "
@@ -561,14 +632,20 @@ def render_markdown_report(report: Mapping[str, Any]) -> str:
                 "",
                 "| Stage | Tokens | USD | CNY | Elapsed ms | Count kind |",
                 "|---|---:|---:|---:|---:|---|",
-                "| Train action exploration | {tokens} | {usd} | {cny} | {elapsed} | {kind} |".format(
+                (
+                    "| Train action exploration | {tokens} | {usd} | {cny} | "
+                    "{elapsed} | {kind} |"
+                ).format(
                     tokens=training.get("training_tokens"),
                     usd=training.get("training_cost_usd"),
                     cny=training.get("training_cost_cny"),
                     elapsed=training.get("training_elapsed_ms"),
                     kind=training.get("training_count_kind"),
                 ),
-                "| Dev parameter selection | {tokens} | {usd} | {cny} | {elapsed} | {kind} |".format(
+                (
+                    "| Dev parameter selection | {tokens} | {usd} | {cny} | "
+                    "{elapsed} | {kind} |"
+                ).format(
                     tokens=training.get("dev_tokens"),
                     usd=training.get("dev_cost_usd"),
                     cny=training.get("dev_cost_cny"),
@@ -585,12 +662,18 @@ def render_markdown_report(report: Mapping[str, Any]) -> str:
                 [
                     "## Suite usage (display only)",
                     "",
-                    "| Suite and cache | Queries | Failures | Tokens | USD | CNY | Latency p50/p95 ms |",
+                    (
+                        "| Suite and cache | Queries | Failures | Tokens | "
+                        "USD | CNY | Latency p50/p95 ms |"
+                    ),
                     "|---|---:|---:|---:|---:|---:|---:|",
                 ]
             )
             lines.extend(
-                "| {suite} ({cache}) | {count} | {failed} | {tokens} | {usd} | {cny} | {p50}/{p95} |".format(
+                (
+                    "| {suite} ({cache}) | {count} | {failed} | {tokens} | "
+                    "{usd} | {cny} | {p50}/{p95} |"
+                ).format(
                     suite=item["suite_id"],
                     cache=item["cache_state"],
                     count=item["query_count"],
@@ -608,12 +691,18 @@ def render_markdown_report(report: Mapping[str, Any]) -> str:
                 [
                     "## Suite metrics and usage",
                     "",
-                    "| Suite and cache | Queries | Failures | Evidence recall | Answer correctness (0–2) | Tokens | USD | CNY | Latency p50/p95 ms |",
+                    (
+                        "| Suite and cache | Queries | Failures | Evidence recall | "
+                        "Answer correctness (0–2) | Tokens | USD | CNY | Latency p50/p95 ms |"
+                    ),
                     "|---|---:|---:|---:|---:|---:|---:|---:|---:|",
                 ]
             )
             lines.extend(
-                "| {suite} ({cache}) | {count} | {failed} | {recall} | {correct} | {tokens} | {usd} | {cny} | {p50}/{p95} |".format(
+                (
+                    "| {suite} ({cache}) | {count} | {failed} | {recall} | "
+                    "{correct} | {tokens} | {usd} | {cny} | {p50}/{p95} |"
+                ).format(
                     suite=item["suite_id"],
                     cache=item["cache_state"],
                     count=item["query_count"],

@@ -79,7 +79,8 @@ class CloudGenerationProvider:
         system_content = request.system_instruction
         if self.profile.json_mode == "json_object" and request.response_schema:
             system_content = (
-                f"{system_content}\n\nRequired JSON Schema (include all required fields and valid enum values): "
+                f"{system_content}\n\nRequired JSON Schema "
+                "(include all required fields and valid enum values): "
                 f"{json.dumps(request.response_schema, ensure_ascii=False, separators=(',', ':'))}"
             )
         payload: dict[str, Any] = {
@@ -142,9 +143,7 @@ class CloudGenerationProvider:
             await reservation.finish(None)
             choices = body.get("choices")
             choice = choices[0] if isinstance(choices, list) and choices else {}
-            finish_reason = (
-                choice.get("finish_reason") if isinstance(choice, dict) else None
-            )
+            finish_reason = choice.get("finish_reason") if isinstance(choice, dict) else None
             message = choice.get("message") if isinstance(choice, dict) else None
             reasoning_exhausted = bool(
                 finish_reason == "length"

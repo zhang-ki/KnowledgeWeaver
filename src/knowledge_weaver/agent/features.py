@@ -51,7 +51,9 @@ def facet_coverage(state: InvestigationState, facet_id: str) -> float:
 def support_coverage(state: InvestigationState) -> float:
     if not state.subquestions:
         return 0.0
-    return sum(facet_coverage(state, facet.id) for facet in state.subquestions) / len(state.subquestions)
+    return sum(facet_coverage(state, facet.id) for facet in state.subquestions) / len(
+        state.subquestions
+    )
 
 
 def unresolved_ratio(state: InvestigationState) -> float:
@@ -65,9 +67,7 @@ def conflict_ratio(state: InvestigationState) -> float:
     if not state.subquestions:
         return 0.0
     conflicted = {
-        str(row.get("facet_id"))
-        for row in _support_rows(state)
-        if row.get("conflict") is True
+        str(row.get("facet_id")) for row in _support_rows(state) if row.get("conflict") is True
     }
     return len(conflicted) / len(state.subquestions)
 
@@ -149,8 +149,7 @@ def feature_vector(
     symbol_flag = 1.0 if enable_source_features and _exact_symbol(query) else 0.0
     seed_available = (
         1.0
-        if enable_source_features
-        and (state.policy_memory.get("seed_available") or state.paths)
+        if enable_source_features and (state.policy_memory.get("seed_available") or state.paths)
         else 0.0
     )
 

@@ -67,7 +67,13 @@ def make_sample_pdf(path: Path) -> str:
             b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
             b"/Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>"
         ),
-        b"<< /Length " + str(len(stream)).encode("ascii") + b" >>\nstream\n" + stream + b"endstream",
+        (
+            b"<< /Length "
+            + str(len(stream)).encode("ascii")
+            + b" >>\nstream\n"
+            + stream
+            + b"endstream"
+        ),
         b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
     ]
     pdf = bytearray(b"%PDF-1.4\n%KW P1 generated fixture\n")
@@ -209,8 +215,9 @@ def run_probe(sample_path: Path, result_path: Path | None = None) -> dict[str, A
     finally:
         root_logger.removeHandler(collector)
     after = _memory_snapshot()
+    expected_found = all(line in extracted for line in SAMPLE_TEXT)
     report: dict[str, Any] = {
-        "status": "pass" if page_count >= 1 and all(line in extracted for line in SAMPLE_TEXT) else "fail",
+        "status": "pass" if page_count >= 1 and expected_found else "fail",
         "platform": platform.platform(),
         "python_version": platform.python_version(),
         "python_executable": _interpreter_path(),
@@ -225,7 +232,9 @@ def run_probe(sample_path: Path, result_path: Path | None = None) -> dict[str, A
         "expected_text_found": all(line in extracted for line in SAMPLE_TEXT),
         "docling_status": status,
         "warnings": collector.messages + caught_warnings + result_errors,
-        "conversion_seconds": round(conversion_seconds, 3) if conversion_seconds is not None else None,
+        "conversion_seconds": (
+            round(conversion_seconds, 3) if conversion_seconds is not None else None
+        ),
         "total_seconds": round(time.perf_counter() - start_total, 3),
         "memory_before_mb": before,
         "memory_after_mb": after,
@@ -245,7 +254,8 @@ def run_probe(sample_path: Path, result_path: Path | None = None) -> dict[str, A
     report["expected_text_found"] = all(line in extracted for line in SAMPLE_TEXT)
     if result_path is not None:
         result_path.parent.mkdir(parents=True, exist_ok=True)
-        result_path.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        serialized = json.dumps(report, indent=2, ensure_ascii=False) + "\n"
+        result_path.write_text(serialized, encoding="utf-8")
     return report
 
 

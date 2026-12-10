@@ -9,11 +9,13 @@ _SECRET_ASSIGNMENT = re.compile(
     r"(?i)(\b(?:api[_-]?key|access[_-]?token|secret|password|authorization)\b\s*[:=]\s*)((?:Bearer\s+)?[^\s,;]+)"
 )
 _BEARER = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+")
-_URL_CREDENTIALS = re.compile(r"(?i)(https?://)[^/@\s:]+:[^/@\s]+@")
+_URL_CREDENTIALS = re.compile(r"(?i)([a-z][a-z0-9+.-]*://)[^/@\s:]+:[^/@\s]+@")
 _QUERY_SECRET = re.compile(
     r"(?i)([?&](?:api[_-]?key|access[_-]?token|token|secret|password)=)[^&#\s]*"
 )
-_SENSITIVE_KEY = re.compile(r"(?i)(api[_-]?key|access[_-]?token|secret|password|authorization|credential|dsn)")
+_SENSITIVE_KEY = re.compile(
+    r"(?i)(api[_-]?key|access[_-]?token|secret|password|authorization|credential|dsn)"
+)
 
 
 def redact_text(value: str, secret_values: Sequence[str] = ()) -> str:

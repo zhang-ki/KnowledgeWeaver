@@ -39,7 +39,12 @@ def test_four_source_fixture_round_trips_with_typed_locators() -> None:
     source_versions = [SourceVersion.model_validate(item) for item in payload["source_versions"]]
 
     assert {item.kind for item in sources} == set(SourceKind)
-    assert {item.blocks[0].locator.kind for item in documents} == {"python", "pdf", "docx", "markdown"}
+    assert {item.blocks[0].locator.kind for item in documents} == {
+        "python",
+        "pdf",
+        "docx",
+        "markdown",
+    }
     assert len(source_versions) == 4
     for raw_block in [block for doc in payload["documents"] for block in doc["blocks"]]:
         parsed = Block.model_validate(raw_block)
@@ -49,13 +54,18 @@ def test_four_source_fixture_round_trips_with_typed_locators() -> None:
 
 def test_graph_fixture_is_closed_and_two_hops() -> None:
     payload = fixture("closed_two_hop_graph.json")
-    graph = GraphSnapshot.model_validate({key: value for key, value in payload.items() if key != "path"})
+    graph = GraphSnapshot.model_validate(
+        {key: value for key, value in payload.items() if key != "path"}
+    )
     path = GraphPath.model_validate(payload["path"])
 
     assert len(path.steps) == 2
     assert len(path.entity_ids) == 3
     assert path.steps[0].to_id == path.steps[1].from_id
-    assert all(set(step.evidence_ids).issubset({item.id for item in graph.evidence}) for step in path.steps)
+    assert all(
+        set(step.evidence_ids).issubset({item.id for item in graph.evidence})
+        for step in path.steps
+    )
     assert GraphSnapshot.model_validate(graph.model_dump(mode="json")) == graph
 
 

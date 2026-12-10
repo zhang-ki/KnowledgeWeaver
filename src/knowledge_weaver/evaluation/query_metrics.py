@@ -109,8 +109,8 @@ def compute_query_measurements(
             for group, gold_chunks in chunks_by_claim.items()
             if chunk_id in gold_chunks
         }
-        evidence_recall_value = (
-            len(required_claim_groups & returned_claim_groups) / len(required_claim_groups)
+        evidence_recall_value = len(required_claim_groups & returned_claim_groups) / len(
+            required_claim_groups
         )
         all_gold_chunks = {chunk for values in chunks_by_claim.values() for chunk in values}
         for k in (5, 10, 20):
@@ -159,9 +159,7 @@ def compute_query_measurements(
         citation_validity=citation_validity,
         unanswerable_refusal_accuracy=no_answer.refusal_accuracy,
         unanswerable_false_citation_rate=(
-            no_answer.false_citation_rate
-            if not case.answerable
-            else None
+            no_answer.false_citation_rate if not case.answerable else None
         ),
         complete_path_accuracy=complete_path_accuracy,
         gold_path_coverage=gold_path_coverage,

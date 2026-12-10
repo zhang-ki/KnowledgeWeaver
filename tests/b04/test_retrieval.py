@@ -186,11 +186,18 @@ class FakeStore:
         return [self.chunks[chunk_id] for chunk_id in ids]
 
     async def get_chunk_evidence(self, ids: list[str], context: QueryContext) -> list[Any]:
+        _ = context
         return [item for item in self.evidence if item.chunk_id in ids]
 
 
 class FakeRetriever:
-    def __init__(self, result: RetrievalResult | None = None, *, error: Exception | None = None, delay: float = 0) -> None:
+    def __init__(
+        self,
+        result: RetrievalResult | None = None,
+        *,
+        error: Exception | None = None,
+        delay: float = 0,
+    ) -> None:
         self.result = result
         self.error = error
         self.delay = delay
@@ -343,9 +350,7 @@ def test_rrf_golden_manual_scores_duplicate_and_stable_tie() -> None:
     )
     first = channel_hits["bm25"][0]
     duplicate = channel_hits["bm25"][2]
-    assert len(
-        [item for item in reciprocal_rank_fusion({"bm25": [first, duplicate]})[0].contributions]
-    ) == 1
+    assert len(list(reciprocal_rank_fusion({"bm25": [first, duplicate]})[0].contributions)) == 1
     tied = reciprocal_rank_fusion(
         {
             "one": [make_hit(uid(701), channel="one"), make_hit(uid(702), channel="one")],
@@ -404,7 +409,14 @@ async def test_rerank_preserves_evidence_paths_and_contributions(
     path = RetrievalPath(
         id=path_id,
         entity_ids=[uid(905), uid(906)],
-        steps=[PathStep(relation_id=uid(907), from_id=uid(905), to_id=uid(906), evidence_ids=[evidence_id])],
+        steps=[
+            PathStep(
+                relation_id=uid(907),
+                from_id=uid(905),
+                to_id=uid(906),
+                evidence_ids=[evidence_id],
+            )
+        ],
     )
     retriever = FakeRetriever(
         RetrievalResult(

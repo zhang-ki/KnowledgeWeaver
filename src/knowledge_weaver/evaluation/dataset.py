@@ -163,9 +163,7 @@ def validate_dataset(
         raise DatasetValidationError("source asset IDs must be unique")
     family_ids = {source.source_family_id for source in manifest.sources}
     if any(not source.license.permission_evidence.strip() for source in manifest.sources):
-        raise DatasetValidationError(
-            "every source must have a recorded rights evidence reference"
-        )
+        raise DatasetValidationError("every source must have a recorded rights evidence reference")
 
     split_families: dict[Split, set[str]] = defaultdict(set)
     family_split: dict[str, Split] = {}
@@ -300,7 +298,10 @@ def load_dataset(
         if manifest.relation_expectations_file is not None:
             expectations_file = _resolve_inside(root, manifest.relation_expectations_file)
             expectations_bytes = expectations_file.read_bytes()
-            if hashlib.sha256(expectations_bytes).hexdigest() != manifest.relation_expectations_sha256:
+            if (
+                hashlib.sha256(expectations_bytes).hexdigest()
+                != manifest.relation_expectations_sha256
+            ):
                 raise DatasetValidationError(
                     "relation expectation hash does not match the dataset manifest"
                 )

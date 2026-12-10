@@ -7,7 +7,9 @@ import re
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-_SENSITIVE_KEY = re.compile(r"(?i)(api[_-]?key|authorization|access[_-]?token|refresh[_-]?token|password|secret)")
+_SENSITIVE_KEY = re.compile(
+    r"(?i)(api[_-]?key|authorization|access[_-]?token|refresh[_-]?token|password|secret)"
+)
 _ASSIGNED_SECRET = re.compile(
     r"(?i)(api[_-]?key|authorization|access[_-]?token|refresh[_-]?token|password|secret)"
     r"(\s*[:=]\s*|\s+)([^\s,;]+)"
@@ -31,7 +33,10 @@ def redact_payload(value: Any, *, key: str | None = None) -> Any:
     if isinstance(value, str):
         return redact_text(value)
     if isinstance(value, Mapping):
-        return {str(item_key): redact_payload(item_value, key=str(item_key)) for item_key, item_value in value.items()}
+        return {
+            str(item_key): redact_payload(item_value, key=str(item_key))
+            for item_key, item_value in value.items()
+        }
     if isinstance(value, tuple):
         return [redact_payload(item) for item in value]
     if isinstance(value, Sequence) and not isinstance(value, (bytes, bytearray)):

@@ -71,7 +71,9 @@ def run_immediate_async(monkeypatch):
             coroutine.send(None)
         except StopIteration as result:
             return result.value
-        raise AssertionError("Parser coroutine yielded unexpectedly in the deterministic test runner.")
+        raise AssertionError(
+            "Parser coroutine yielded unexpectedly in the deterministic test runner."
+        )
 
     return run
 

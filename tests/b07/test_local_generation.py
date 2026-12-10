@@ -113,7 +113,8 @@ async def test_local_generation_uses_loopback_without_auth_and_keeps_usage() -> 
     assert response_format["type"] == "json_schema"
     assert response_format["json_schema"]["strict"] is True
     assert response_format["json_schema"]["schema"] == _request().response_schema
-    # Non-answer schemas (e.g., verifier {"rows": [...]}) must not have answer-schema claims instructions appended
+    # Non-answer schemas (e.g., verifier {"rows": [...]}) must not have
+    # answer-schema claims instructions appended.
     assert call["payload"]["messages"][0]["content"] == _request().system_instruction
 
 
@@ -148,7 +149,8 @@ async def test_answer_schema_requires_citation_ids_without_mutating_request() ->
 
     assert result.parsed_json is not None
     assert result.parsed_json["claims"][0]["evidence_ids"] == [evidence_id]
-    assert request.response_schema["$defs"]["UnscoredClaim"]["properties"]["evidence_ids"].get("minItems") is None
+    evidence_prop = request.response_schema["$defs"]["UnscoredClaim"]["properties"]["evidence_ids"]
+    assert evidence_prop.get("minItems") is None
     outgoing_schema = transport.calls[0]["payload"]["response_format"]["json_schema"]["schema"]
     assert outgoing_schema["$defs"]["UnscoredClaim"]["properties"]["evidence_ids"]["minItems"] == 1
     assert (

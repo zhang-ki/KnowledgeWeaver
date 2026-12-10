@@ -91,6 +91,25 @@ class _VisibleHTMLTextParser(HTMLParser):
         self._kind = BlockKind.paragraph
         self._hidden_stack: list[str] = []
 
+    _VOID_TAGS = frozenset(
+        {
+            "area",
+            "base",
+            "br",
+            "col",
+            "embed",
+            "hr",
+            "img",
+            "input",
+            "link",
+            "meta",
+            "param",
+            "source",
+            "track",
+            "wbr",
+        }
+    )
+
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         tag = tag.casefold()
         hidden_attr = any(
@@ -109,12 +128,13 @@ class _VisibleHTMLTextParser(HTMLParser):
             for name, value in attrs
         )
         if self._hidden_stack:
-            if tag in self._HIDDEN_TAGS or hidden_attr:
+            if (tag in self._HIDDEN_TAGS or hidden_attr) and tag not in self._VOID_TAGS:
                 self._hidden_stack.append(tag)
             return
         if tag in self._HIDDEN_TAGS or hidden_attr:
             self._flush()
-            self._hidden_stack.append(tag)
+            if tag not in self._VOID_TAGS:
+                self._hidden_stack.append(tag)
             return
         if tag in self._BLOCK_TAGS:
             self._flush()
@@ -140,9 +160,13 @@ class _VisibleHTMLTextParser(HTMLParser):
         self._append(data, line, line + data.count("\n"))
 
     def handle_entityref(self, name: str) -> None:
+        if self._hidden_stack:
+            return
         self._append(html.unescape(f"&{name};"), self.getpos()[0], self.getpos()[0])
 
     def handle_charref(self, name: str) -> None:
+        if self._hidden_stack:
+            return
         self._append(html.unescape(f"&#{name};"), self.getpos()[0], self.getpos()[0])
 
     def _append(self, value: str, start_line: int, end_line: int) -> None:
@@ -233,7 +257,9 @@ class StructuralParser:
             rejected = RejectedFile(
                 path=".",
                 code="LIMIT_EXCEEDED",
-                message=f"SourceVersion exceeds the configured {request.limits.max_files}-file limit.",
+                message=(
+                    f"SourceVersion exceeds the configured {request.limits.max_files}-file limit."
+                ),
             )
             return ParseExecution(ParsedSource(documents=[], rejected_files=[rejected]), ())
 
@@ -255,7 +281,10 @@ class StructuralParser:
                     RejectedFile(
                         path=entry.relative_path,
                         code="PATH_COLLISION",
-                        message="Path collides with another source path under case-insensitive normalization.",
+                        message=(
+                            "Path collides with another source path under case-insensitive"
+                            " normalization."
+                        ),
                     )
                 )
                 continue
@@ -282,7 +311,10 @@ class StructuralParser:
             try:
                 size = path.stat().st_size
                 max_bytes = request.limits.max_file_bytes
-                if request.source.kind is SourceKind.python_repo:
+                if (
+                    request.source.kind is SourceKind.python_repo
+                    and Path(normalized).suffix.casefold() == ".py"
+                ):
                     max_bytes = min(max_bytes, request.limits.max_python_file_bytes)
                 if size > max_bytes:
                     rejected_files.append(
@@ -361,7 +393,10 @@ class StructuralParser:
                     RejectedFile(
                         path=normalized,
                         code="PARSER_UNAVAILABLE",
-                        message=f"Required parser dependency for {request.source.kind.value} is unavailable.",
+                        message=(
+                            f"Required parser dependency for {request.source.kind.value}"
+                            " is unavailable."
+                        ),
                     )
                 )
                 continue
@@ -379,7 +414,10 @@ class StructuralParser:
                     RejectedFile(
                         path=normalized,
                         code="PARSE_FAILED",
-                        message=f"{request.source.kind.value} parsing failed without returning a partial document.",
+                        message=(
+                            f"{request.source.kind.value} parsing failed without returning"
+                            " a partial document."
+                        ),
                     )
                 )
                 continue
@@ -423,8 +461,18 @@ class StructuralParser:
     ) -> DocumentDto:
         if source_kind is SourceKind.python_repo:
             text = _decode_text(raw)
-            located_specs = _python_specs(text, relative_path)
-            document_text = text
+            suffix = Path(relative_path).suffix.casefold()
+            if suffix == ".py":
+                located_specs = _python_specs(text, relative_path)
+                document_text = text
+            elif suffix == ".txt":
+                located_specs = _plain_text_specs(text, relative_path)
+                document_text = text
+            elif suffix == ".html":
+                document_text, located_specs = _compose_specs(_html_specs(text, relative_path))
+            else:
+                located_specs = _markdown_specs(text, relative_path)
+                document_text = text
             warnings: list[str] = []
         elif source_kind is SourceKind.markdown:
             text = _decode_text(raw)
@@ -446,7 +494,10 @@ class StructuralParser:
             block_specs, warnings = _pdf_specs(path)
             document_text, located_specs = _compose_specs(block_specs)
             if os.environ.get("KW_DOCLING_MODEL_FINGERPRINT") is None:
-                warnings.append("PDF_MODEL_FINGERPRINT_UNPINNED: local Docling model revision is not configured.")
+                warnings.append(
+                    "PDF_MODEL_FINGERPRINT_UNPINNED:"
+                    " local Docling model revision is not configured."
+                )
 
         blocks = [
             _block_for_spec(expected_id, spec, start, document_text)
@@ -539,8 +590,13 @@ def _python_specs(text: str, relative_path: str) -> list[tuple[_BlockSpec, int]]
         children = _child_statements(node)
         if children and _contains_symbol(node):
             cursor = start
-            for index, child in enumerate(sorted(children, key=lambda item: _node_range(item, text, line_starts)[0])):
-                child_start, child_end = _node_range(child, text, line_starts, include_decorators=True)
+            ordered_children = sorted(
+                children, key=lambda item: _node_range(item, text, line_starts)[0]
+            )
+            for index, child in enumerate(ordered_children):
+                child_start, child_end = _node_range(
+                    child, text, line_starts, include_decorators=True
+                )
                 if child_start > cursor:
                     add_range(cursor, child_start, f"{owner_name}::<stmt:{path_key}.h{index}>")
                 walk_statement(child, owner_name, f"{path_key}.{index}")
@@ -736,7 +792,9 @@ def _docx_specs(raw: bytes) -> tuple[list[_BlockSpec], list[str]]:
     try:
         document = load_docx(io.BytesIO(raw))
     except (PackageNotFoundError, XMLSyntaxError, OSError, ValueError, KeyError) as exc:
-        raise _FileParseProblem("PARSE_FAILED", "DOCX document content could not be parsed.") from exc
+        raise _FileParseProblem(
+            "PARSE_FAILED", "DOCX document content could not be parsed."
+        ) from exc
     specs: list[_BlockSpec] = []
     heading_stack: list[str] = []
     block_index = 0
@@ -841,7 +899,9 @@ def _fast_pdf_page_threshold() -> int | None:
     return value if value > 0 else None
 
 
-def _try_fast_pypdfium_specs(path: Path, threshold: int) -> tuple[list[_BlockSpec], list[str]] | None:
+def _try_fast_pypdfium_specs(
+    path: Path, threshold: int
+) -> tuple[list[_BlockSpec], list[str]] | None:
     try:
         import pypdfium2 as pdfium
     except (ImportError, OSError):
@@ -881,7 +941,10 @@ def _try_fast_pypdfium_specs(path: Path, threshold: int) -> tuple[list[_BlockSpe
         if not specs:
             return None
         warnings = [
-            f"PDF_FAST_TEXT_MODE: used pypdfium2 fast extraction for {page_count}-page PDF (threshold={threshold})."
+            (
+                f"PDF_FAST_TEXT_MODE: used pypdfium2 fast extraction for {page_count}-page PDF"
+                f" (threshold={threshold})."
+            )
         ]
         return specs, warnings
     finally:
@@ -901,7 +964,8 @@ def _pdf_specs(path: Path) -> tuple[list[_BlockSpec], list[str]]:
                 result = _run_docling(path, table_structure=True)
             except (OSError, RuntimeError, TypeError, ValueError, ValidationError):
                 warnings.append(
-                    "PDF_TABLE_STRUCTURE_UNAVAILABLE: table model failed offline; retried with table extraction disabled."
+                    "PDF_TABLE_STRUCTURE_UNAVAILABLE: table model failed offline;"
+                    " retried with table extraction disabled."
                 )
                 result = _run_docling(path, table_structure=False)
     except (
@@ -937,42 +1001,68 @@ def _pdf_specs(path: Path) -> tuple[list[_BlockSpec], list[str]]:
     for item, _level in iterator():
         label = _label_text(getattr(item, "label", ""))
         provenance = list(getattr(item, "prov", []) or [])
-        first_prov = provenance[0] if provenance else None
-        page = max(1, int(getattr(first_prov, "page_no", 1)))
-        bbox = _pdf_bbox(document, page, getattr(first_prov, "bbox", None), warnings)
-        locator = PdfLocator(page=page, block=block_number, bbox=bbox)
-
         raw_cells = _pdf_table_cells(item)
         if "table" in label and raw_cells:
+            first_prov = provenance[0] if provenance else None
+            page = max(1, int(getattr(first_prov, "page_no", 1)))
+            bbox = _pdf_bbox(document, page, getattr(first_prov, "bbox", None), warnings)
+            locator = PdfLocator(page=page, block=block_number, bbox=bbox)
             text, _ranges = render_table_cells(raw_cells)
-            kind = BlockKind.table
-            cells = tuple(raw_cells)
-        else:
-            text = _docling_item_text(item, document)
-            kind = _pdf_block_kind(label)
-            cells = ()
-            if "table" in label:
-                warnings.append(
-                    f"PDF_TABLE_CELLS_UNAVAILABLE: table at page {page}, block {block_number} is retained as text."
+            if not text.strip():
+                block_number += 1
+                continue
+            specs.append(
+                _BlockSpec(
+                    kind=BlockKind.table,
+                    text=text,
+                    locator=locator,
+                    heading_path=tuple(heading_stack),
+                    table_cells=tuple(raw_cells),
                 )
-        if not text.strip():
+            )
             block_number += 1
             continue
-        if kind is BlockKind.heading:
-            level = max(1, int(getattr(item, "level", 1) or 1))
-            while len(heading_stack) >= level:
-                heading_stack.pop()
-            heading_stack.append(text.strip())
-        specs.append(
-            _BlockSpec(
-                kind=kind,
-                text=text,
-                locator=locator,
-                heading_path=tuple(heading_stack),
-                table_cells=cells,
+
+        raw_item_text = getattr(item, "text", None)
+        kind = _pdf_block_kind(label)
+        if isinstance(raw_item_text, str) and raw_item_text:
+            page_segments = _split_pdf_text_by_provenance(
+                raw_item_text, provenance, document, warnings
             )
-        )
-        block_number += 1
+        else:
+            first_prov = provenance[0] if provenance else None
+            page = max(1, int(getattr(first_prov, "page_no", 1)))
+            bbox = _pdf_bbox(document, page, getattr(first_prov, "bbox", None), warnings)
+            page_segments = [(page, bbox, _docling_item_text(item, document))]
+
+        emitted_any = False
+        for seg_page, seg_bbox, seg_text in page_segments:
+            if "table" in label and not emitted_any:
+                warnings.append(
+                    f"PDF_TABLE_CELLS_UNAVAILABLE: table at page {seg_page}, block {block_number}"
+                    " is retained as text."
+                )
+            if not seg_text.strip():
+                continue
+            if kind is BlockKind.heading:
+                level = max(1, int(getattr(item, "level", 1) or 1))
+                while len(heading_stack) >= level:
+                    heading_stack.pop()
+                heading_stack.append(seg_text.strip())
+            locator = PdfLocator(page=seg_page, block=block_number, bbox=seg_bbox)
+            specs.append(
+                _BlockSpec(
+                    kind=kind,
+                    text=seg_text,
+                    locator=locator,
+                    heading_path=tuple(heading_stack),
+                    table_cells=(),
+                )
+            )
+            block_number += 1
+            emitted_any = True
+        if not emitted_any:
+            block_number += 1
     return specs, warnings
 
 
@@ -1039,6 +1129,109 @@ def _pdf_table_cells(item: Any) -> list[TableCell]:
             value = str(value)
         cells.append(TableCell(row=row, column=column, text=value))
     return cells
+
+
+def _merge_pdf_bboxes(
+    bboxes: list[tuple[float, float, float, float] | None],
+) -> tuple[float, float, float, float] | None:
+    valid = [bbox for bbox in bboxes if bbox is not None]
+    if not valid:
+        return None
+    return (
+        min(bbox[0] for bbox in valid),
+        min(bbox[1] for bbox in valid),
+        max(bbox[2] for bbox in valid),
+        max(bbox[3] for bbox in valid),
+    )
+
+
+def _split_pdf_text_by_provenance(
+    raw_text: str,
+    provenance: list[Any],
+    document: Any,
+    warnings: list[str],
+) -> list[tuple[int, tuple[float, float, float, float] | None, str]]:
+    """Split a Docling text item across pages when provenance spans multiple page numbers."""
+    if len(provenance) <= 1 or not raw_text:
+        first_prov = provenance[0] if provenance else None
+        page = max(1, int(getattr(first_prov, "page_no", 1)))
+        bbox = _pdf_bbox(document, page, getattr(first_prov, "bbox", None), warnings)
+        return [(page, bbox, raw_text)]
+
+    distinct_pages = {max(1, int(getattr(prov, "page_no", 1))) for prov in provenance}
+    if len(distinct_pages) <= 1:
+        first_prov = provenance[0]
+        page = max(1, int(getattr(first_prov, "page_no", 1)))
+        bbox = _merge_pdf_bboxes(
+            [
+                _pdf_bbox(document, page, getattr(prov, "bbox", None), warnings)
+                for prov in provenance
+            ]
+        )
+        return [(page, bbox, raw_text)]
+
+    text_len = len(raw_text)
+    spans: list[tuple[int, int, int, Any]] = []
+    for idx, prov in enumerate(provenance):
+        charspan = getattr(prov, "charspan", None)
+        if not isinstance(charspan, (tuple, list)) or len(charspan) != 2:
+            spans = []
+            break
+        try:
+            start, end = int(charspan[0]), int(charspan[1])
+        except (TypeError, ValueError):
+            spans = []
+            break
+        if start < 0 or end < start or end > text_len:
+            spans = []
+            break
+        spans.append((start, end, idx, prov))
+
+    if not spans:
+        first_prov = provenance[0]
+        page = max(1, int(getattr(first_prov, "page_no", 1)))
+        bbox = _pdf_bbox(document, page, getattr(first_prov, "bbox", None), warnings)
+        return [(page, bbox, raw_text)]
+
+    spans.sort(key=lambda entry: (entry[0], entry[1], entry[2]))
+    groups: list[tuple[int, int, int, list[Any]]] = []
+    for start, end, _idx, prov in spans:
+        page_no = max(1, int(getattr(prov, "page_no", 1)))
+        if groups and groups[-1][0] == page_no:
+            g_page, g_start, g_end, g_provs = groups[-1]
+            g_provs.append(prov)
+            groups[-1] = (g_page, min(g_start, start), max(g_end, end), g_provs)
+        else:
+            groups.append((page_no, start, end, [prov]))
+
+    segments: list[tuple[int, tuple[float, float, float, float] | None, str]] = []
+    prev_end = 0
+    for g_idx, (g_page, g_start, g_end, g_provs) in enumerate(groups):
+        slice_start = 0 if g_idx == 0 else max(prev_end, g_start)
+        if g_idx + 1 < len(groups):
+            next_start = max(slice_start, groups[g_idx + 1][1])
+            slice_end = (
+                next_start
+                if next_start > g_end and raw_text[g_end:next_start].strip()
+                else max(slice_start, g_end)
+            )
+        else:
+            slice_end = text_len
+        prev_end = max(prev_end, slice_end)
+        segment_text = raw_text[slice_start:slice_end].strip()
+        if not segment_text:
+            continue
+        bbox = _merge_pdf_bboxes(
+            [_pdf_bbox(document, g_page, getattr(prov, "bbox", None), warnings) for prov in g_provs]
+        )
+        segments.append((g_page, bbox, segment_text))
+
+    if not segments:
+        first_prov = provenance[0]
+        page = max(1, int(getattr(first_prov, "page_no", 1)))
+        bbox = _pdf_bbox(document, page, getattr(first_prov, "bbox", None), warnings)
+        return [(page, bbox, raw_text)]
+    return segments
 
 
 def _pdf_bbox(

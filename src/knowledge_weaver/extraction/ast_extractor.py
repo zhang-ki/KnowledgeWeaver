@@ -295,7 +295,11 @@ class _DefinitionBindingCollector(ast.NodeVisitor):
 
     def visit_ClassDef(self, node: ast.ClassDef) -> None:
         self.names.add(node.name)
-        for expression in (*node.decorator_list, *node.bases, *(item.value for item in node.keywords)):
+        for expression in (
+            *node.decorator_list,
+            *node.bases,
+            *(item.value for item in node.keywords),
+        ):
             self.visit(expression)
 
     def visit_For(self, node: ast.For) -> None:
@@ -1549,7 +1553,9 @@ class _ImportVisitor(ast.NodeVisitor):
         source_range = _node_range(node, self.analyzer.text, self.analyzer.line_offsets)
         if source_range is None:
             return
-        evidence = self.analyzer.builder.evidence_at_doc_range(*source_range, self.analyzer.provenance)
+        evidence = self.analyzer.builder.evidence_at_doc_range(
+            *source_range, self.analyzer.provenance
+        )
         if evidence is None:
             self.analyzer.builder.reject(
                 "SOURCE_SPAN_UNAVAILABLE",
@@ -1566,7 +1572,9 @@ class _ImportVisitor(ast.NodeVisitor):
         source_range = _node_range(node, self.analyzer.text, self.analyzer.line_offsets)
         if source_range is None:
             return
-        evidence = self.analyzer.builder.evidence_at_doc_range(*source_range, self.analyzer.provenance)
+        evidence = self.analyzer.builder.evidence_at_doc_range(
+            *source_range, self.analyzer.provenance
+        )
         if evidence is None:
             self.analyzer.builder.reject(
                 "SOURCE_SPAN_UNAVAILABLE",
@@ -1844,22 +1852,29 @@ class _CallAndInheritanceVisitor(ast.NodeVisitor):
     def _inheritance_relations(self, node: ast.ClassDef, subject: Entity) -> None:
         for base in node.bases:
             if not isinstance(base, (ast.Name, ast.Attribute)):
+                base_line = getattr(base, "lineno", node.lineno)
                 self.analyzer.builder.reject(
                     "DYNAMIC_INHERITANCE_TARGET_UNRESOLVED",
-                    f"Dynamic inheritance target omitted at line {getattr(base, 'lineno', node.lineno)}.",
+                    f"Dynamic inheritance target omitted at line {base_line}.",
                 )
                 continue
             target = self.analyzer.expression_target(base, expected=EntityKind.class_)
             evidence = self.analyzer._expression_evidence(base)
             if target is None or evidence is None:
-                reason = "Static inheritance target could not be resolved" if target is None else "No input chunk span covers the inheritance target"
+                reason = (
+                    "Static inheritance target could not be resolved"
+                    if target is None
+                    else "No input chunk span covers the inheritance target"
+                )
                 self.analyzer.builder.reject(
                     "INHERITANCE_TARGET_UNRESOLVED",
                     f"{reason} at line {getattr(base, 'lineno', node.lineno)}.",
                 )
                 continue
             self.analyzer.builder.add_mention(
-                target, evidence, ast.get_source_segment(self.analyzer.text, base) or target.canonical_name
+                target,
+                evidence,
+                ast.get_source_segment(self.analyzer.text, base) or target.canonical_name,
             )
             self.analyzer.builder.add_relation(
                 subject,
@@ -1995,7 +2010,8 @@ class _CallAndInheritanceVisitor(ast.NodeVisitor):
         if expression is None:
             self.analyzer.builder.reject(
                 "RERAISE_TARGET_UNRESOLVED",
-                f"Bare re-raise target is context-dependent at line {node.lineno}; no RAISES edge was emitted.",
+                f"Bare re-raise target is context-dependent at line {node.lineno};"
+                " no RAISES edge was emitted.",
             )
             return
         raised_type = expression.func if isinstance(expression, ast.Call) else expression
@@ -2003,7 +2019,9 @@ class _CallAndInheritanceVisitor(ast.NodeVisitor):
             node,
             predicate=RelationPredicate.RAISES,
             expression=raised_type,
-            object_kind=EntityKind.class_ if isinstance(expression, ast.Call) else EntityKind.concept,
+            object_kind=(
+                EntityKind.class_ if isinstance(expression, ast.Call) else EntityKind.concept
+            ),
             label="raised-exception",
             outcome_kind="EXCEPTION",
             result_role="exception",
@@ -2029,9 +2047,10 @@ class _CallAndInheritanceVisitor(ast.NodeVisitor):
             return
         evidence = self._assignment_evidence(node)
         if evidence is None:
+            node_line = getattr(node, "lineno", 1)
             self.analyzer.builder.reject(
                 "STATE_UPDATE_SOURCE_SPAN_UNAVAILABLE",
-                f"No source-backed span covers a state assignment at line {getattr(node, 'lineno', 1)}.",
+                f"No source-backed span covers a state assignment at line {node_line}.",
             )
             return
         state = self._outcome_entity(
@@ -2133,7 +2152,8 @@ class _CallAndInheritanceVisitor(ast.NodeVisitor):
             detail = "Dynamic" if dynamic else "Static"
             self.analyzer.builder.reject(
                 code,
-                f"{detail} call target could not be resolved at line {line}; no CALLS relation was emitted.",
+                f"{detail} call target could not be resolved at line {line};"
+                " no CALLS relation was emitted.",
             )
         else:
             surface = ast.get_source_segment(self.analyzer.text, node.func) or target.canonical_name
@@ -2175,7 +2195,8 @@ def extract_static_python(
     if corpus_id is None:
         builder.reject(
             "CORPUS_SCOPE_UNAVAILABLE",
-            "A corpus_id mapping is required to create entity identities; no entities were emitted.",
+            "A corpus_id mapping is required to create entity identities;"
+            " no entities were emitted.",
         )
         return builder.result()
 

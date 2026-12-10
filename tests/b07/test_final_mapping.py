@@ -87,7 +87,9 @@ GENERATION_CORPUS_ID = "00000000-0000-4000-8000-000000000001"
 DATA_RELATION_ID = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
 SOURCE_VERSION_ID = "00000000-0000-4000-8000-000000000013"
 SOURCE_URI = "fixture://knowledge-weaver/docs/guide.md"
-FIXTURE_TEXT = "Config.get_loop_factory returns None loop factory; prefix: accepted evidence. suffix"
+FIXTURE_TEXT = (
+    "Config.get_loop_factory returns None loop factory; prefix: accepted evidence. suffix"
+)
 
 
 def _fixture(
@@ -97,7 +99,9 @@ def _fixture(
     include_evidence: bool = True,
     include_path: bool = False,
     claim_groups: tuple[str, ...] = ("claim-1",),
-) -> tuple[PreparedBenchmarkCase, SourceAsset, Document, list[Chunk], list[Evidence], list[Relation]]:
+) -> tuple[
+    PreparedBenchmarkCase, SourceAsset, Document, list[Chunk], list[Evidence], list[Relation]
+]:
     quote = "accepted evidence."
     quote_start = text.index(quote)
     locator = MarkdownLocator(kind="markdown", path="docs/guide.md", line_start=1, line_end=1)
@@ -313,7 +317,11 @@ def _generation_for(
     )
 
 
-def _map(fixture: tuple[PreparedBenchmarkCase, SourceAsset, Document, list[Chunk], list[Evidence], list[Relation]]):
+def _map(
+    fixture: tuple[
+        PreparedBenchmarkCase, SourceAsset, Document, list[Chunk], list[Evidence], list[Relation]
+    ],
+):
     case, source, document, chunks, evidence, relations = fixture
     return map_gold_to_generation(
         [case],
@@ -1020,7 +1028,9 @@ def test_txt_quote_must_be_inside_declared_source_lines_even_in_a_broad_leaf() -
             "source_path": path,
             "locator": MarkdownLocator(path=path, line_start=line, line_end=line),
         })
-        case = prepared.model_copy(update={"case": prepared.case.model_copy(update={"gold": [gold]})})
+        case = prepared.model_copy(
+            update={"case": prepared.case.model_copy(update={"gold": [gold]})}
+        )
         candidates, intervals = _span_candidates(
             case,
             0,
@@ -1068,7 +1078,9 @@ def test_gold_path_resolves_data_relation_via_semantic_expectation_and_rejects_m
         identity_key="uvicorn:none_loop_factory",
     )
     expectation = _semantic_expectation(data_rel_id)
-    semantic_rows = _semantic_kwargs(source, document, evidence, [subj, obj], expectation.evidence_basis)
+    semantic_rows = _semantic_kwargs(
+        source, document, evidence, [subj, obj], expectation.evidence_basis
+    )
     gen = _generation_for(
         document,
         chunks,
@@ -1792,7 +1804,9 @@ def test_gold_path_fallback_rejects_prefix_and_synonym_endpoint_matches(
     )
 
     assert report.path_mappings[0].status is GoldMappingStatus.unmapped
-    assert "no candidate matching exact source-bound endpoints" in (report.path_mappings[0].reason or "")
+    assert "no candidate matching exact source-bound endpoints" in (
+        report.path_mappings[0].reason or ""
+    )
 
 
 def test_gold_path_fallback_requires_unique_registered_endpoint_identity() -> None:
@@ -1851,7 +1865,9 @@ def test_gold_path_fallback_requires_unique_registered_endpoint_identity() -> No
     )
 
     assert report.path_mappings[0].status is GoldMappingStatus.unmapped
-    assert "no candidate matching exact source-bound endpoints" in (report.path_mappings[0].reason or "")
+    assert "no candidate matching exact source-bound endpoints" in (
+        report.path_mappings[0].reason or ""
+    )
 
 
 @pytest.mark.parametrize(

@@ -79,9 +79,7 @@ def retrieval_metrics(
         precision[k] = sum(hits[:k]) / k
         recall[k] = sum(hits[:k]) / len(gold_grades)
         dcg = sum(gain / math.log2(rank + 2) for rank, gain in enumerate(gains[:k]))
-        ideal_dcg = sum(
-            gain / math.log2(rank + 2) for rank, gain in enumerate(ideal_gains[:k])
-        )
+        ideal_dcg = sum(gain / math.log2(rank + 2) for rank, gain in enumerate(ideal_gains[:k]))
         ndcg[k] = dcg / ideal_dcg if ideal_dcg else 0.0
 
     return RetrievalMetrics(

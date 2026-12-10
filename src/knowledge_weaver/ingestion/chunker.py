@@ -90,7 +90,9 @@ class StructuralChunker:
 
     def _split_document(self, document: Document, config: ChunkConfig) -> list[Chunk]:
         if PurePosixPath(document.relative_path).suffix.casefold() == ".txt":
-            config = config.model_copy(update={"fingerprint": sha256_text(f"{config.fingerprint}:txt-windows-v1")})
+            config = config.model_copy(
+                update={"fingerprint": sha256_text(f"{config.fingerprint}:txt-windows-v1")}
+            )
         blocks = sorted(
             document.blocks,
             key=lambda block: (block.start, -(block.end - block.start), block.id),
@@ -137,7 +139,8 @@ class StructuralChunker:
                 leaf_count += 1
                 if leaf_count > self.max_leaf_chunks:
                     raise ChunkLimitExceeded(
-                        f"Chunking produced more than the {self.max_leaf_chunks}-leaf document limit."
+                        f"Chunking produced more than the {self.max_leaf_chunks}-leaf"
+                        " document limit."
                     )
             output.append(chunk)
 
@@ -767,7 +770,9 @@ def _python_statement_ranges(document: Document, block: Block) -> list[tuple[int
             node,
             document.normalized_text,
             line_starts,
-            include_decorators=isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)),
+            include_decorators=isinstance(
+                node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)
+            ),
         )
         if start == block.start and end == block.end:
             matching = node

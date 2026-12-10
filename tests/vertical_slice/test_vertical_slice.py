@@ -49,8 +49,16 @@ def test_pdf_and_python_ingestion_has_exact_page_and_line_evidence():
     assert {item.source_kind for item in corpus.documents} == {"pdf", "python_repo"}
     assert all(item.quote for item in corpus.evidence)
     assert all(item.locator["kind"] in {"pdf", "python"} for item in corpus.evidence)
-    pdf_evidence = next(item for item in corpus.evidence if item.source_kind == "pdf" and "ingestion pipeline stores" in item.quote)
-    code_evidence = next(item for item in corpus.evidence if item.source_kind == "python_repo" and "span: SourceSpan" in item.quote)
+    pdf_evidence = next(
+        item
+        for item in corpus.evidence
+        if item.source_kind == "pdf" and "ingestion pipeline stores" in item.quote
+    )
+    code_evidence = next(
+        item
+        for item in corpus.evidence
+        if item.source_kind == "python_repo" and "span: SourceSpan" in item.quote
+    )
     assert pdf_evidence.locator == {"kind": "pdf", "page": 1, "block": 2}
     assert code_evidence.locator["line_start"] == 15
     assert code_evidence.start == 0 and code_evidence.end == len(code_evidence.quote)
@@ -61,7 +69,9 @@ def test_bm25_and_dense_take_different_routes_and_close_two_hop_path():
     corpus = _corpus()
     agent = make_agent(corpus)
     exact = _run(agent.investigate("What type annotates EvidenceRecord.span?"))
-    cross = _run(agent.investigate("How does the ingestion pipeline connect Evidence to source spans?"))
+    cross = _run(
+        agent.investigate("How does the ingestion pipeline connect Evidence to source spans?")
+    )
     assert exact.route_history == ["bm25"]
     assert exact.status == "answered"
     assert cross.route_history == ["dense", "graph"]
@@ -73,7 +83,9 @@ def test_bm25_and_dense_take_different_routes_and_close_two_hop_path():
     assert {item.locator["kind"] for item in cross.citations} == {"pdf", "python"}
     assert len(cross.claims[0].relation_ids) == 2
     assert cross.budget_used["tool_calls"] == 2
-    assert all(len(action["candidate_scores"][0]["features"]) == 12 for action in exact.action_history)
+    assert all(
+        len(action["candidate_scores"][0]["features"]) == 12 for action in exact.action_history
+    )
 
 
 def test_no_evidence_is_insufficient_without_claims():
@@ -85,7 +97,9 @@ def test_no_evidence_is_insufficient_without_claims():
 
 
 def test_conflict_discloses_both_sources_and_both_citations():
-    result = _run(make_agent(_corpus()).investigate("Does the demo lookup cache survive process restart?"))
+    result = _run(
+        make_agent(_corpus()).investigate("Does the demo lookup cache survive process restart?")
+    )
     assert result.status == "conflicted"
     assert "conflict" in result.answer.casefold()
     assert len(result.claims) == 2
@@ -105,11 +119,14 @@ def test_timeout_returns_insufficient_without_generated_claims():
 def test_claim_with_unknown_evidence_id_is_rejected():
     class HallucinatedProvider:
         async def generate(self, request):
+            _ = request
             return LLMResult(
                 {
                     "status": "answered",
                     "answer": "An unsupported answer.",
-                    "claims": [{"text": "An unsupported answer.", "evidence_ids": ["missing-evidence-id"]}],
+                    "claims": [
+                        {"text": "An unsupported answer.", "evidence_ids": ["missing-evidence-id"]}
+                    ],
                     "unanswered": [],
                 },
                 "test-fake",
@@ -117,7 +134,11 @@ def test_claim_with_unknown_evidence_id_is_rejected():
                 {"count_kind": "unavailable"},
             )
 
-    result = _run(make_agent(_corpus(), HallucinatedProvider()).investigate("What type annotates EvidenceRecord.span?"))
+    result = _run(
+        make_agent(_corpus(), HallucinatedProvider()).investigate(
+            "What type annotates EvidenceRecord.span?"
+        )
+    )
     assert result.status == "insufficient"
     assert result.claims == []
     assert result.citations == []
@@ -128,7 +149,9 @@ def test_budget_stop_does_not_answer_before_required_graph_action():
     result = _run(
         agent.investigate(
             "How does the ingestion pipeline connect Evidence to source spans?",
-            InvestigationBudget(max_steps=1, max_tool_calls=4, max_llm_calls=8, max_total_tokens=12000),
+            InvestigationBudget(
+                max_steps=1, max_tool_calls=4, max_llm_calls=8, max_total_tokens=12000
+            ),
         )
     )
     assert result.status == "budget_exhausted"
@@ -162,7 +185,9 @@ class _MockJsonResponse:
         return json.dumps(self.payload).encode("utf-8")
 
 
-def _configure_local_qwen(monkeypatch: pytest.MonkeyPatch, endpoint: str = "http://127.0.0.1:56334/v1") -> None:
+def _configure_local_qwen(
+    monkeypatch: pytest.MonkeyPatch, endpoint: str = "http://127.0.0.1:56334/v1"
+) -> None:
     monkeypatch.setenv("KW_EMBEDDING_BASE_URL", endpoint)
     monkeypatch.setenv("KW_EMBEDDING_MODEL", "qwen-local-alias")
     for name in (
@@ -192,13 +217,16 @@ def _qwen_response(vectors: list[list[float]]) -> dict[str, Any]:
     }
 
 
-def test_mock_local_qwen_works_without_cloud_credentials_or_remote_approval(monkeypatch: pytest.MonkeyPatch):
+def test_mock_local_qwen_works_without_cloud_credentials_or_remote_approval(
+    monkeypatch: pytest.MonkeyPatch,
+):
     """A mocked loopback response verifies the local request contract, not Qwen inference."""
     _configure_local_qwen(monkeypatch)
     _immediate_thread_call(monkeypatch)
     requests: list[tuple[str, dict[str, Any], dict[str, str]]] = []
 
     def mock_open(request, timeout, *, local_only):
+        _ = timeout
         assert local_only
         payload = json.loads(request.data.decode("utf-8"))
         headers = {name.casefold(): value for name, value in request.header_items()}
@@ -234,11 +262,13 @@ def test_mock_local_qwen_works_without_cloud_credentials_or_remote_approval(monk
         "http://user:password@localhost:56334/v1",
     ],
 )
-def test_qwen_rejects_non_loopback_endpoint_before_network(monkeypatch: pytest.MonkeyPatch, endpoint: str):
+def test_qwen_rejects_non_loopback_endpoint_before_network(
+    monkeypatch: pytest.MonkeyPatch, endpoint: str
+):
     _configure_local_qwen(monkeypatch, endpoint)
     called = False
 
-    def fail_if_called(*args, **kwargs):
+    def fail_if_called(*_args, **_kwargs):
         nonlocal called
         called = True
         raise AssertionError("mock network must not be reached for a rejected endpoint")
@@ -267,6 +297,7 @@ def test_local_qwen_transport_disables_proxy_and_redirects(monkeypatch: pytest.M
 
     class MockOpener:
         def open(self, request, timeout):
+            _ = timeout
             assert request.full_url == "http://127.0.0.1:56334/v1/embeddings"
             return _MockJsonResponse({"ok": True})
 
@@ -278,10 +309,21 @@ def test_local_qwen_transport_disables_proxy_and_redirects(monkeypatch: pytest.M
     request = provider_module.urllib.request.Request("http://127.0.0.1:56334/v1/embeddings")
     with provider_module._open_json_request(request, timeout=1.0, local_only=True) as response:
         assert json.loads(response.read().decode("utf-8")) == {"ok": True}
-    proxy_handler = next(item for item in captured_handlers if isinstance(item, provider_module.urllib.request.ProxyHandler))
-    redirect_handler = next(item for item in captured_handlers if isinstance(item, provider_module._NoRedirectHandler))
+    proxy_handler = next(
+        item
+        for item in captured_handlers
+        if isinstance(item, provider_module.urllib.request.ProxyHandler)
+    )
+    redirect_handler = next(
+        item
+        for item in captured_handlers
+        if isinstance(item, provider_module._NoRedirectHandler)
+    )
     assert proxy_handler.proxies == {}
-    assert redirect_handler.redirect_request(None, None, 302, "", {}, "https://external.example") is None
+    assert (
+        redirect_handler.redirect_request(None, None, 302, "", {}, "https://external.example")
+        is None
+    )
 
 
 @pytest.mark.parametrize(
@@ -307,11 +349,14 @@ def test_local_qwen_transport_disables_proxy_and_redirects(monkeypatch: pytest.M
     ids=["count", "order", "dimension", "empty-vector", "infinite", "nan", "boolean", "string"],
 )
 def test_mock_qwen_invalid_embedding_responses_are_rejected_without_echo(
-    monkeypatch: pytest.MonkeyPatch, response: dict[str, Any], input_count: int, expected_message: str
+    monkeypatch: pytest.MonkeyPatch,
+    response: dict[str, Any],
+    input_count: int,
+    expected_message: str,
 ):
     """Mocked response-shape failures are contract tests, never real-model evidence."""
     _configure_local_qwen(monkeypatch)
-    monkeypatch.setattr(provider_module, "_post_json", lambda *args, **kwargs: response)
+    monkeypatch.setattr(provider_module, "_post_json", lambda *_args, **_kwargs: response)
     with pytest.raises(ProviderUnavailable, match=expected_message) as error:
         QwenEmbeddingProvider()._embed_sync(["input"] * input_count, "query")
     assert "server-response-model-is-not-trusted" not in str(error.value)
@@ -324,6 +369,7 @@ def test_qwen_uses_only_dedicated_optional_local_key(monkeypatch: pytest.MonkeyP
     captured: list[dict[str, str]] = []
 
     def mock_open(request, timeout, *, local_only):
+        _ = timeout
         assert local_only
         captured.append({name.casefold(): value for name, value in request.header_items()})
         return _MockJsonResponse(_qwen_response([[0.1]]))
@@ -347,7 +393,9 @@ def _llm_request() -> LLMRequest:
     return LLMRequest("system instruction", '{"evidence":[]}', {"type": "object"}, 64, 2.0)
 
 
-def test_deepseek_cloud_provider_remains_closed_without_remote_approval(monkeypatch: pytest.MonkeyPatch):
+def test_deepseek_cloud_provider_remains_closed_without_remote_approval(
+    monkeypatch: pytest.MonkeyPatch,
+):
     monkeypatch.setenv("KW_LLM_BASE_URL", "https://api.deepseek.example/v1")
     monkeypatch.setenv("KW_LLM_MODEL", "deepseek-chat")
     monkeypatch.setenv("KW_LLM_API_KEY", "unit-test-cloud-placeholder")
@@ -355,7 +403,7 @@ def test_deepseek_cloud_provider_remains_closed_without_remote_approval(monkeypa
     monkeypatch.delenv("KW_MODEL_OFFLINE", raising=False)
     called = False
 
-    def fail_if_called(*args, **kwargs):
+    def fail_if_called(*_args, **_kwargs):
         nonlocal called
         called = True
         raise AssertionError("closed cloud gate must reject before any request")
@@ -369,7 +417,9 @@ def test_deepseek_cloud_provider_remains_closed_without_remote_approval(monkeypa
     assert "unit-test-cloud-placeholder" not in str(error.value)
 
 
-def test_uncapped_remote_approval_still_requires_every_explicit_gate(monkeypatch: pytest.MonkeyPatch):
+def test_uncapped_remote_approval_still_requires_every_explicit_gate(
+    monkeypatch: pytest.MonkeyPatch,
+):
     monkeypatch.setenv("KW_ALLOW_REMOTE", "true")
     monkeypatch.setenv("KW_MODEL_OFFLINE", "false")
     RemoteUseApproval(
@@ -410,6 +460,7 @@ def test_mock_deepseek_uses_separate_cloud_config_and_parses_json(monkeypatch: p
     captured: list[tuple[str, dict[str, Any], str | None]] = []
 
     def mock_post(url, payload, api_key, timeout):
+        _ = timeout
         captured.append((url, payload, api_key))
         return {
             "id": "mock-response-id",
@@ -455,7 +506,7 @@ def test_mock_deepseek_missing_usage_is_marked_unavailable(monkeypatch: pytest.M
     monkeypatch.setattr(
         provider_module,
         "_post_json",
-        lambda *args, **kwargs: {
+        lambda *_args, **_kwargs: {
             "model": "deepseek-resolved-alias",
             "choices": [{"message": {"content": '{"status":"answered"}'}}],
         },
@@ -479,7 +530,7 @@ def test_mock_deepseek_missing_configuration_is_classified_without_transport(
     monkeypatch.delenv(missing_variable, raising=False)
     called = False
 
-    def fail_if_called(*args, **kwargs):
+    def fail_if_called(*_args, **_kwargs):
         nonlocal called
         called = True
         raise AssertionError("missing DeepSeek configuration must fail before transport")
@@ -490,11 +541,17 @@ def test_mock_deepseek_missing_configuration_is_classified_without_transport(
     assert not called
     assert error.value.category == "configuration_missing"
     assert error.value.retryable is False
-    for private_value in ("mock-private-query", "mock-private-model", "unit-test-cloud-placeholder"):
+    for private_value in (
+        "mock-private-query",
+        "mock-private-model",
+        "unit-test-cloud-placeholder",
+    ):
         assert private_value not in str(error.value)
 
 
-def test_mock_deepseek_whitespace_only_api_key_is_missing_without_transport(monkeypatch: pytest.MonkeyPatch):
+def test_mock_deepseek_whitespace_only_api_key_is_missing_without_transport(
+    monkeypatch: pytest.MonkeyPatch,
+):
     _immediate_thread_call(monkeypatch)
     monkeypatch.setenv("KW_ALLOW_REMOTE", "true")
     monkeypatch.setenv("KW_MODEL_OFFLINE", "false")
@@ -503,7 +560,7 @@ def test_mock_deepseek_whitespace_only_api_key_is_missing_without_transport(monk
     monkeypatch.setenv("KW_LLM_API_KEY", " \t\r\n ")
     called = False
 
-    def fail_if_called(*args, **kwargs):
+    def fail_if_called(*_args, **_kwargs):
         nonlocal called
         called = True
         raise AssertionError("whitespace-only API key must fail before transport")
@@ -538,7 +595,7 @@ def test_mock_deepseek_invalid_json_content_is_classified_and_sanitized(
     monkeypatch.setattr(
         provider_module,
         "_post_json",
-        lambda *args, **kwargs: {"choices": [{"message": {"content": content}}]},
+        lambda *_args, **_kwargs: {"choices": [{"message": {"content": content}}]},
     )
     with pytest.raises(ProviderUnavailable) as error:
         _run(DeepSeekGenerationProvider(_open_remote_approval()).generate(_llm_request()))
@@ -569,7 +626,7 @@ def test_mock_deepseek_invalid_usage_is_classified_and_sanitized(
     monkeypatch.setattr(
         provider_module,
         "_post_json",
-        lambda *args, **kwargs: {
+        lambda *_args, **_kwargs: {
             "choices": [{"message": {"content": '{"status":"answered"}'}}],
             "usage": usage,
         },
@@ -578,7 +635,11 @@ def test_mock_deepseek_invalid_usage_is_classified_and_sanitized(
         _run(DeepSeekGenerationProvider(_open_remote_approval()).generate(_llm_request()))
     assert error.value.category == "usage_invalid"
     assert error.value.retryable is False
-    for private_value in ("mock-private-usage", "unit-test-cloud-placeholder", "mock-private-token-count"):
+    for private_value in (
+        "mock-private-usage",
+        "unit-test-cloud-placeholder",
+        "mock-private-token-count",
+    ):
         assert private_value not in str(error.value)
 
 
@@ -594,7 +655,9 @@ def test_mock_deepseek_parse_and_transport_errors_are_sanitized(monkeypatch: pyt
     monkeypatch.setattr(
         provider_module,
         "_post_json",
-        lambda *args, **kwargs: {"choices": [{"message": {"content": "mock-private-response-not-json"}}]},
+        lambda *_args, **_kwargs: {
+            "choices": [{"message": {"content": "mock-private-response-not-json"}}]
+        },
     )
     with pytest.raises(ProviderUnavailable, match="JSON contract") as parse_error:
         _run(DeepSeekGenerationProvider(_open_remote_approval()).generate(_llm_request()))
@@ -603,6 +666,7 @@ def test_mock_deepseek_parse_and_transport_errors_are_sanitized(monkeypatch: pyt
     monkeypatch.setattr(provider_module, "_post_json", post_json_impl)
 
     def mock_urlopen_failure(request, timeout):
+        _ = (request, timeout)
         raise urllib.error.URLError("mock-private-response unit-test-cloud-placeholder")
 
     monkeypatch.setattr(provider_module.urllib.request, "urlopen", mock_urlopen_failure)
@@ -649,6 +713,7 @@ def test_mock_http_errors_keep_only_safe_classification(
     )
 
     def mock_urlopen(request, timeout):
+        _ = (request, timeout)
         raise failure
 
     monkeypatch.setattr(provider_module.urllib.request, "urlopen", mock_urlopen)
@@ -678,7 +743,12 @@ def test_mock_http_errors_keep_only_safe_classification(
     ("failure", "category"),
     [
         (TimeoutError("mock-private-timeout unit-test-cloud-placeholder"), "timeout"),
-        (urllib.error.URLError(TimeoutError("mock-private-urllib-timeout unit-test-cloud-placeholder")), "timeout"),
+        (
+            urllib.error.URLError(
+                TimeoutError("mock-private-urllib-timeout unit-test-cloud-placeholder")
+            ),
+            "timeout",
+        ),
         (ConnectionError("mock-private-network unit-test-cloud-placeholder"), "network_error"),
     ],
 )
@@ -688,6 +758,7 @@ def test_mock_network_and_timeout_failures_are_retryable_and_sanitized(
     category: str,
 ):
     def mock_urlopen(request, timeout):
+        _ = (request, timeout)
         raise failure
 
     monkeypatch.setattr(provider_module.urllib.request, "urlopen", mock_urlopen)
@@ -711,8 +782,11 @@ def test_mock_network_and_timeout_failures_are_retryable_and_sanitized(
         assert private_value not in str(error.value)
 
 
-def test_invalid_request_configuration_is_sanitized_and_not_retryable(monkeypatch: pytest.MonkeyPatch):
+def test_invalid_request_configuration_is_sanitized_and_not_retryable(
+    monkeypatch: pytest.MonkeyPatch,
+):
     def mock_invalid_request(request, timeout, *, local_only):
+        _ = (timeout, local_only)
         raise ValueError(f"invalid URL {request.full_url} mock-private-query")
 
     monkeypatch.setattr(provider_module, "_open_json_request", mock_invalid_request)
@@ -737,7 +811,9 @@ def test_safe_snapshot_and_isolation_names(tmp_path: Path):
     payload = json.loads(path.read_text(encoding="utf-8"))
     assert digest and payload["generation_id"] == corpus.generation_id
     assert len(payload["evidence"]) == len(corpus.evidence)
-    assert PostgresEvidenceStore.validate_schema("p3_vertical_slice_test") == "p3_vertical_slice_test"
+    assert (
+        PostgresEvidenceStore.validate_schema("p3_vertical_slice_test") == "p3_vertical_slice_test"
+    )
     with pytest.raises(ValueError):
         PostgresEvidenceStore.validate_schema("public")
     with pytest.raises(ProviderUnavailable, match="loopback"):
@@ -753,7 +829,9 @@ class _MemoryQdrant:
         self.points: list[dict[str, Any]] = []
         self.calls: list[tuple[str, str, dict[str, Any] | None]] = []
 
-    def request(self, method: str, path: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+    def request(
+        self, method: str, path: str, payload: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
         self.calls.append((method, path, payload))
         if method == "GET" and not self.collection:
             raise ProviderUnavailable("Qdrant request failed with HTTP 404")
@@ -764,7 +842,14 @@ class _MemoryQdrant:
             self.points.extend(payload["points"])
             return {"result": {"status": "completed"}}
         if method == "POST" and "/points/query" in path:
-            return {"result": {"points": [{"id": item["id"], "score": 0.5, "payload": item["payload"]} for item in self.points]}}
+            return {
+                "result": {
+                    "points": [
+                        {"id": item["id"], "score": 0.5, "payload": item["payload"]}
+                        for item in self.points
+                    ]
+                }
+            }
         return {"result": True}
 
 
@@ -780,11 +865,15 @@ def test_qdrant_adapter_uses_generation_filter_and_p3_ids(monkeypatch: pytest.Mo
         index = QdrantDenseIndex(client, "p3_vertical_slice_test", FakeEmbeddingProvider())
         wrapped = QdrantCandidateIndex(index)
         count = await wrapped.build(corpus.chunks, corpus.generation_id, corpus.corpus_id)
-        hits = await wrapped.search("pipeline evidence", top_k=2, generation_id=corpus.generation_id)
+        hits = await wrapped.search(
+            "pipeline evidence", top_k=2, generation_id=corpus.generation_id
+        )
         query = next(call for call in client.calls if call[0] == "POST")
         assert count == len(corpus.chunks)
         assert hits
         assert query[2]["filter"]["must"][0]["key"] == "generation_id"
-        assert all(item["payload"]["generation_id"] == corpus.generation_id for item in client.points)
+        assert all(
+            item["payload"]["generation_id"] == corpus.generation_id for item in client.points
+        )
 
     _run(scenario())

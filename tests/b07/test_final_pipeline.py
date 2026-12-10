@@ -144,32 +144,29 @@ def _record(
 
 
 def _dev_outcomes() -> list[DevPolicyOutcome]:
-    outcomes: list[DevPolicyOutcome] = []
-    for case_number in range(3):
-        case_id = f"dev{case_number}"
-        for seed in (17, 29, 43):
-            for lambda_cost in (0.1, 0.3, 0.6):
-                for threshold in (0.0, 0.05, 0.1):
-                    outcomes.append(
-                        DevPolicyOutcome(
-                            case_id=case_id,
-                            split="dev",
-                            source_family_ids=[_uuid(200 + case_number)],
-                            seed=seed,
-                            lambda_cost=lambda_cost,
-                            stop_threshold=threshold,
-                            evidence_recall=0.8,
-                            answer_correctness=2,
-                            total_tokens=int(lambda_cost * 1000),
-                            end_to_end_latency_ms=int(threshold * 10_000),
-                            human_reviewer_id="fixture-reviewer",
-                            human_reviewed_at=NOW,
-                            annotation_sha256=hashlib.sha256(
-                                f"dev-{case_id}-{seed}-{lambda_cost}-{threshold}".encode()
-                            ).hexdigest(),
-                        )
-                    )
-    return outcomes
+    return [
+        DevPolicyOutcome(
+            case_id=f"dev{case_number}",
+            split="dev",
+            source_family_ids=[_uuid(200 + case_number)],
+            seed=seed,
+            lambda_cost=lambda_cost,
+            stop_threshold=threshold,
+            evidence_recall=0.8,
+            answer_correctness=2,
+            total_tokens=int(lambda_cost * 1000),
+            end_to_end_latency_ms=int(threshold * 10_000),
+            human_reviewer_id="fixture-reviewer",
+            human_reviewed_at=NOW,
+            annotation_sha256=hashlib.sha256(
+                f"dev-dev{case_number}-{seed}-{lambda_cost}-{threshold}".encode()
+            ).hexdigest(),
+        )
+        for case_number in range(3)
+        for seed in (17, 29, 43)
+        for lambda_cost in (0.1, 0.3, 0.6)
+        for threshold in (0.0, 0.05, 0.1)
+    ]
 
 
 def test_blocked_gold_keeps_all_111_suites_and_minimum_run_count() -> None:
@@ -266,7 +263,7 @@ def _ready_dataset_for_generation_gate(root: Path) -> LoadedDataset:
 class _UnexpectedRealExecutor:
     provider_kind = "real"
 
-    async def execute_query(self, *args, **kwargs):
+    async def execute_query(self, *_args, **_kwargs):
         raise AssertionError("generation mismatch must block before provider execution")
 
 
@@ -286,6 +283,7 @@ class _DisplayOnlyRealExecutor:
         generation: Generation | None = None,
         generation_sha256: str | None = None,
     ) -> AttemptOutcome:
+        _ = (query, suite)
         self.calls += 1
         assert generation is not None and generation_sha256 is not None
         return AttemptOutcome(
@@ -620,7 +618,10 @@ def test_legacy_executor_branch_is_display_only_even_with_real_quality_shaped_ou
         )
 
     # Legacy artifacts from before this guard may contain quality-shaped records.
-    unsafe_rows = [record.model_copy(update={"formal_quality_eligible": True}) for record in report.query_records]
+    unsafe_rows = [
+        record.model_copy(update={"formal_quality_eligible": True})
+        for record in report.query_records
+    ]
     rebuilt = build_report(manifest, unsafe_rows)
     assert rebuilt["execution_mode"] == "LEGACY_DISPLAY_ONLY"
     assert rebuilt["expected_quality_query_runs"] == 0
@@ -698,14 +699,15 @@ def test_generation_identity_is_written_through_matrix_and_query_artifacts(tmp_p
         query_records=(record,),
         blockers=("synthetic fixture; not formal quality evidence",),
     )
+    expected_sha256 = verify_generation_manifest(generation).generation_sha256
     assert schedule.to_dict()["generation_id"] == generation.id
-    assert matrix.to_dict()["generation_sha256"] == verify_generation_manifest(generation).generation_sha256
+    assert matrix.to_dict()["generation_sha256"] == expected_sha256
 
     paths = write_execution_artifacts(matrix, repository_root=tmp_path)
     manifest = json.loads(Path(paths["matrix_manifest"]).read_text(encoding="utf-8"))
     query = json.loads(Path(paths["per_query"]).read_text(encoding="utf-8").splitlines()[0])
     assert manifest["generation_id"] == query["generation_id"] == generation.id
-    assert manifest["generation_sha256"] == query["generation_sha256"] == verify_generation_manifest(generation).generation_sha256
+    assert manifest["generation_sha256"] == query["generation_sha256"] == expected_sha256
 
     rebuilt = build_report(manifest, [QueryRunRecord.model_validate(query)])
     assert rebuilt["generation_id"] == generation.id
@@ -908,6 +910,7 @@ class _SyntheticExecutor:
         generation: Generation | None = None,
         generation_sha256: str | None = None,
     ) -> AttemptOutcome:
+        _ = suite
         self.calls += 1
         self.queries.append(query)
         if attempt <= self.fail_until:

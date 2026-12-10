@@ -159,8 +159,12 @@ async def test_trace_preserves_live_retrieval_order_hits_generation_and_usage() 
     assert [step.sequence for step in result.retrieval_steps] == [1, 2]
     assert [step.step for step in result.retrieval_steps] == [1, 2]
     assert [step.hits[0].channel for step in result.retrieval_steps] == ["bm25", "dense"]
-    assert all(step.context.generation_id == context.generation_id for step in result.retrieval_steps)
-    assert all(step.status == "complete" and step.error_code is None for step in result.retrieval_steps)
+    assert all(
+        step.context.generation_id == context.generation_id for step in result.retrieval_steps
+    )
+    assert all(
+        step.status == "complete" and step.error_code is None for step in result.retrieval_steps
+    )
     assert result.generation_id == profile.generation_id
     assert result.generation_sha256 == profile.generation_sha256
     assert result.aggregate_usage == result.answer.usage
@@ -266,9 +270,7 @@ async def test_weights_and_generation_provider_hashes_fail_before_provider_calls
     with pytest.raises(KnowledgeWeaverError, match="weights SHA"):
         await service.investigate_with_trace(request, wrong_weights)
 
-    wrong_generation_config = profile.model_copy(
-        update={"generation_config_sha256": "0" * 64}
-    )
+    wrong_generation_config = profile.model_copy(update={"generation_config_sha256": "0" * 64})
     with pytest.raises(KnowledgeWeaverError, match="generation config SHA"):
         await service.investigate_with_trace(request, wrong_generation_config)
 

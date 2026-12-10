@@ -278,6 +278,7 @@ class _IdentityExecutor:
         generation: Generation,
         generation_sha256: str,
     ) -> AttemptOutcome:
+        _ = suite
         self.calls += 1
         self.query = query
         self.generation = generation
@@ -360,7 +361,10 @@ def test_executor_receives_resolved_generation_and_content_digest() -> None:
     assert record.generation_sha256 == generation_sha256
 
 
-@pytest.mark.parametrize("failure", ["malformed_id", "missing", "digest_mismatch", "tampered_manifest"])
+@pytest.mark.parametrize(
+    "failure",
+    ["malformed_id", "missing", "digest_mismatch", "tampered_manifest"],
+)
 def test_unresolved_or_mismatched_generation_blocks_before_executor(failure: str) -> None:
     case, *_ = _fixture()
     generation, generation_sha256 = _make_generation()

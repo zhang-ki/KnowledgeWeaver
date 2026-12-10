@@ -106,7 +106,10 @@ class BudgetLedger:
                 raise BudgetExceeded("tool-call budget is exhausted")
             if kind == "llm" and self._llm_calls >= self.budget.max_llm_calls:
                 raise BudgetExceeded("model-call budget is exhausted")
-            if self._input_tokens + self._output_tokens + self._reserved_tokens + tokens > self.budget.max_total_tokens:
+            if (
+                self._input_tokens + self._output_tokens + self._reserved_tokens + tokens
+                > self.budget.max_total_tokens
+            ):
                 raise BudgetExceeded("token budget is exhausted")
             cap = self.budget.max_currency_amount
             if kind == "llm" and cap is not None:
@@ -151,7 +154,11 @@ class BudgetLedger:
             actual_currency = usage.currency_cost if isinstance(usage, Usage) else None
             if reservation.estimated_currency is not None:
                 self._currency_reserved -= reservation.estimated_currency
-                self._currency_spent += actual_currency if actual_currency is not None else reservation.estimated_currency
+                self._currency_spent += (
+                    actual_currency
+                    if actual_currency is not None
+                    else reservation.estimated_currency
+                )
             over_currency = (
                 self.budget.max_currency_amount is not None
                 and self._currency_spent + self._currency_reserved

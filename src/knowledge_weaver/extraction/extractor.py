@@ -4,6 +4,7 @@ import json
 from collections.abc import Mapping
 from pathlib import PurePosixPath
 
+from knowledge_weaver.ingestion.paths import PYTHON_CODE_SUFFIXES, REPO_DOC_SUFFIXES
 from knowledge_weaver.models import ExtractionRequest, ExtractionResult, SourceKind
 from knowledge_weaver.ports import Extractor as ExtractorPort
 from knowledge_weaver.ports import GenerationProvider
@@ -25,15 +26,16 @@ _STRUCTURE_REJECTION_CODES = {"LLM_SCHEMA_INVALID", "AST_PARSE_FAILED"}
 def _is_python_source(
     source_id: str, relative_path: str, source_kinds_by_id: Mapping[str, SourceKind]
 ) -> bool:
+    suffix = PurePosixPath(relative_path.replace("\\", "/")).suffix.casefold()
     source_kind = source_kinds_by_id.get(source_id)
     if source_kind is not None:
-        return source_kind is SourceKind.python_repo
+        if source_kind is not SourceKind.python_repo:
+            return False
+        # Repository sources jointly index Python code and companion documentation files.
+        return suffix not in REPO_DOC_SUFFIXES
     # Direct ExtractionRequest callers predate source-kind routing. Retain their
     # source-format fallback while ingested documents use the authoritative kind.
-    return PurePosixPath(relative_path.replace("\\", "/")).suffix.casefold() in {
-        ".py",
-        ".pyi",
-    }
+    return suffix in PYTHON_CODE_SUFFIXES
 
 
 def _observation(

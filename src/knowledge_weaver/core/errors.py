@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from enum import Enum
+from enum import StrEnum
 from typing import Annotated, Any, Literal, cast
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator
@@ -15,7 +15,7 @@ UUIDText = Annotated[
 ]
 
 
-class ErrorCode(str, Enum):
+class ErrorCode(StrEnum):
     INVALID_INPUT = "INVALID_INPUT"
     PATH_DENIED = "PATH_DENIED"
     UNSUPPORTED_FORMAT = "UNSUPPORTED_FORMAT"

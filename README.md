@@ -1,23 +1,35 @@
 # KnowledgeWeaver
 
-Multi-source Knowledge Intelligence and Agentic Retrieval Platform — 多源异构知识理解与自主检索 Agent。
+Multi-source Knowledge Intelligence, Agentic Retrieval, and Knowledge Evolution Platform — 多源异构知识理解、13 工具自主调查与知识演化分析引擎。
 
-这是从零建立的初始正式规划，plan_version=KW-P0-2026-11-18。当前仅交付文档，无业务代码、无已完成 Batch、无已验证基础设施。本目录不是任何旧项目的恢复或升级。
+## 核心能力
 
-入口：[规划路线](docs/planning/RESTART_PLAN.md) → [产品需求](docs/planning/REQUIREMENTS.md) → [算法](docs/planning/ALGORITHM_DESIGN.md) → [架构](docs/planning/ARCHITECTURE.md) → [数据模型](docs/planning/DATA_MODEL.md) → [接口](docs/planning/INTERFACES.md)。后续执行读取 [Orchestrator 协议](docs/planning/ORCHESTRATOR_PROTOCOL.md) 和 [完整启动提示词](templates/ORCHESTRATOR_START.md)。
+- **多源结构化入库与仓库联合索引**：支持本地目录与 GitHub 仓库（branch / tag / commit）、PDF、DOCX、Markdown/TXT/HTML；`python_repo` 知识源默认联合索引 Python 代码（`.py` AST 与符号/调用图）及同仓库 README、Markdown/TXT/HTML 设计文档，支持跨 Generation 复用未变更块向量。
+- **13 工具原生 Function Calling Agent**：
+  - 6 个多通道检索工具：`bm25`、`dense`、`symbol`、`entity`、`graph`、`hybrid`
+  - 4 个知识发现与精读工具：`list_sources`、`get_document_outline`、`read_context`（`parent`/`surrounding`/`range`，支持代码行号与 PDF 页码）、`grep_text`（字面与正则，支持历史版本）
+  - 3 个知识演化与调用链工具：`list_source_revisions`（支持分支、Commit 前缀、ISO 日期范围 `since`/`until` 与 `offset`/`limit` 分页）、`diff_versions`（文件、文本 Hunk、Python AST 签名/默认值、调用关系、语义摘要五层 Diff 与上游影响分析，支持双版本证据引用）、`trace_call_graph`（跨文件/跨版本调用方与被调方追踪）
+- **版本追踪与证据闭环**：`SourceRevision` 与 `Generation` 严格绑定，支持历史快照只读检索、双版本可校验引用（`allow_historical=true`）与完整 Agent Investigation Trace。
+- **独立产品与 KnowSphere 平台联调**：提供 FastAPI（`/v1/*`）、CLI（`kw`）、Streamlit 工作台及 RabbitMQ `kw-external-v1` 双队列隔离桥接（`kw.commands` 问答任务通道与 `kw.commands.mutations` 资源变更通道独立消费，防止变更占满预取阻塞问答）。
 
-Phase 0 资料检查通过后只标 READY_FOR_REVIEW；架构审查通过、记录批准后才可启动 Phase 1。Phase 1 的独立任务入口：[P1 环境准备](docs/phases/P1_ENVIRONMENT.md)。不得立即执行 B00。
+## 入口与文档
 
-运行约束：Windows 11 原生 Python 3.11/uv/Git/PowerShell；Docker Desktop 只承载 PostgreSQL/Qdrant；每 Batch 独立 Work 会话和 Worktree；Orchestrator 本地自动集成，无日常 GitHub PR 门槛。最多 3 个开发会话。
+- **Agent 工具与知识演化指南**：[docs/user/AGENT_TOOLS_AND_EVOLUTION.md](docs/user/AGENT_TOOLS_AND_EVOLUTION.md)
+- **本地部署与日常使用**：[docs/user/LOCAL_USAGE.md](docs/user/LOCAL_USAGE.md)
+- **阶段交付与独立验收记录**：
+  - [docs/deliveries/AGENT-TOOLS-EVOLUTION-DELIVERY-20261208.md](docs/deliveries/AGENT-TOOLS-EVOLUTION-DELIVERY-20261208.md)
+  - [docs/deliveries/AGENT-TOOLS-EVOLUTION-ACCEPTANCE-20261208.md](docs/deliveries/AGENT-TOOLS-EVOLUTION-ACCEPTANCE-20261208.md)
+- **历史冻结规划基线（KW-P0-2026-11-18）**：[docs/planning/RESTART_PLAN.md](docs/planning/RESTART_PLAN.md)、[docs/planning/ARCHITECTURE.md](docs/planning/ARCHITECTURE.md)、[docs/planning/INTERFACES.md](docs/planning/INTERFACES.md)、[PLAN_MANIFEST.json](PLAN_MANIFEST.json)
 
-完整文档与文件 hash 见 PLAN_MANIFEST.json；核查事实见 docs/planning/CAPABILITY_AUDIT.md；待确认事项见 docs/planning/RISKS_AND_DECISIONS.md。Phase 0 完成情况与项目整体完成情况必须分开。
+## 快速启动与 CLI
 
-## 本地独立产品与 KnowSphere 联调入口 (B08)
+- **联合启停（KnowSphere + KnowledgeWeaver + 本地模型 + MQ Bridge）**：`D:\agent\KnowSphere\scripts\start-all.ps1` / `stop-all.ps1`
+- **KW 独立启停**：[scripts/start-kw.ps1](scripts/start-kw.ps1) / [scripts/stop-kw.ps1](scripts/stop-kw.ps1)（前台轻量入口：[infra/start-local.ps1](infra/start-local.ps1)）
+- **CLI 命令**：
+  - 基础运维与检索：`kw doctor` / `kw serve` / `kw ui` / `kw mq-bridge` / `kw sources` / `kw ingest` / `kw search` / `kw investigate` / `kw evaluate`
+  - 演化与深度探索：`kw github-add` / `kw source-refresh` / `kw revisions` / `kw diff` / `kw outline` / `kw read-context` / `kw grep` / `kw call-graph`
 
-- 本地部署与使用指南：[docs/user/LOCAL_USAGE.md](docs/user/LOCAL_USAGE.md)
-- 一键启动脚本：
-  - 联合启停（KnowSphere + KnowledgeWeaver + 本地模型 + MQ Bridge）：`D:\agent\KnowSphere\scripts\start-all.ps1` / `stop-all.ps1`（完整清单见 `D:\agent\KnowSphere\scripts\README.md`）
-  - KW 独立全套启停：[scripts/start-kw.ps1](scripts/start-kw.ps1) / [scripts/stop-kw.ps1](scripts/stop-kw.ps1)（运行主目录入口位于 `D:\agent\KnowledgeWeaver\scripts\`）
-  - 轻量前台脚本（不含容器与模型）：[infra/start-local.ps1](infra/start-local.ps1)
-- CLI 入口：`kw doctor` / `kw serve` / `kw ui` / `kw mq-bridge` / `kw ingest` / `kw search` / `kw investigate` / `kw investigation-status` / `kw evaluate`
-- 联调与验收状态（2026-12-01）：支持 `KW_MULTI_CORPUS=true` 多空间隔离、`kw-external-v1` 受控文件自动同步、fail-closed 知识库范围过滤与引用回填；4/4 独立验收全绿（Ruff `0`、B08/E2E `20 passed`、非 Live 全量 `469 passed / 8 skipped / 0 failed`、KS→KW 实机 E2E `11/11` `run_tag = 28ef0dde`）。正式 Gold G3 与研究 Benchmark 评测仍诚实标记为 `DEFERRED` / `BLOCKED`（`PRODUCT_READY_WITH_G3_DEFERRED`）。
+## 边界说明
+
+- **受保护契约文件**：`src/knowledge_weaver/models/contracts.py`、`src/knowledge_weaver/ports/__init__.py`、`pyproject.toml`、`uv.lock`、`tests/fixtures/**` 与 `PLAN_MANIFEST.json` 保持冻结；严格扩展 Ruff 扫描中剩余诊断仅存在于上述受保护文件及顶层 `models` 导出模块中。
+- **诚实范围边界**：正式 Gold G3 与研究 Benchmark 评测保持 `DEFERRED`；在线 `github.com` 私有仓库实机闭环需用户提供授权私有测试仓库及服务端 `KW_GITHUB_TOKEN`。

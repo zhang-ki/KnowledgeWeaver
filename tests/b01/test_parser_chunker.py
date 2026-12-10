@@ -48,7 +48,9 @@ def test_python_ast_unicode_columns_nested_symbols_and_reuse(
 ) -> None:
     fixture_copier("python_unicode.py", tmp_path)
     fixture_copier("python_nested.py", tmp_path)
-    request = request_factory(tmp_path, SourceKind.python_repo, source_factory(SourceKind.python_repo))
+    request = request_factory(
+        tmp_path, SourceKind.python_repo, source_factory(SourceKind.python_repo)
+    )
     parser = StructuralParser()
 
     first = run_immediate_async(parser.parse_detailed(request))
@@ -60,7 +62,9 @@ def test_python_ast_unicode_columns_nested_symbols_and_reuse(
     )
 
     unicode_document = next(
-        document for document in first.parsed_source.documents if document.relative_path.endswith("python_unicode.py")
+        document
+        for document in first.parsed_source.documents
+        if document.relative_path.endswith("python_unicode.py")
     )
     function = next(
         block
@@ -78,7 +82,9 @@ def test_python_ast_unicode_columns_nested_symbols_and_reuse(
     assert "naïve" in return_statement.text
 
     nested_document = next(
-        document for document in first.parsed_source.documents if document.relative_path.endswith("python_nested.py")
+        document
+        for document in first.parsed_source.documents
+        if document.relative_path.endswith("python_nested.py")
     )
     chunks = StructuralChunker().split(nested_document, _chunk_config())
     outer = next(chunk for chunk in chunks if chunk.qualname == "outer")
@@ -95,7 +101,9 @@ def test_python_syntax_error_is_reported_without_importing_source(
     tmp_path, request_factory, source_factory, run_immediate_async
 ) -> None:
     (tmp_path / "broken.py").write_text("def broken(:\n    pass\n", encoding="utf-8")
-    request = request_factory(tmp_path, SourceKind.python_repo, source_factory(SourceKind.python_repo))
+    request = request_factory(
+        tmp_path, SourceKind.python_repo, source_factory(SourceKind.python_repo)
+    )
     result = run_immediate_async(StructuralParser().parse(request))
     assert result.documents == []
     assert result.rejected_files[0].code == "PARSE_FAILED"
@@ -296,15 +304,24 @@ def test_markdown_headings_fences_and_line_locators(
     assert not result.rejected_files
     assert len(result.documents) == 2
 
-    sections = next(item for item in result.documents if item.relative_path.endswith("markdown_sections.md"))
+    sections = next(
+        item for item in result.documents if item.relative_path.endswith("markdown_sections.md")
+    )
     headings = [block for block in sections.blocks if block.kind.value == "heading"]
-    assert [block.heading_path for block in headings] == [["Root heading"], ["Root heading", "Nested heading"]]
-    nested_paragraph = next(block for block in sections.blocks if "nested paragraph" in block.text.casefold())
+    assert [block.heading_path for block in headings] == [
+        ["Root heading"],
+        ["Root heading", "Nested heading"],
+    ]
+    nested_paragraph = next(
+        block for block in sections.blocks if "nested paragraph" in block.text.casefold()
+    )
     assert nested_paragraph.locator.line_start == 7
     assert nested_paragraph.locator.line_end == 7
     _assert_source_spans(sections, StructuralChunker().split(sections, _chunk_config()))
 
-    fenced = next(item for item in result.documents if item.relative_path.endswith("markdown_fence.md"))
+    fenced = next(
+        item for item in result.documents if item.relative_path.endswith("markdown_fence.md")
+    )
     code = next(block for block in fenced.blocks if block.kind.value == "code")
     assert code.locator.line_start == 3
     assert code.text.startswith("```python")
@@ -376,7 +393,9 @@ def test_docx_body_order_table_cells_and_synthetic_separators(
     for chunk in table_leaves:
         for position, character in enumerate(chunk.text):
             if character == "\t":
-                assert not any(span.chunk_start <= position < span.chunk_end for span in chunk.spans)
+                assert not any(
+                    span.chunk_start <= position < span.chunk_end for span in chunk.spans
+                )
 
 
 def test_pdf_pages_headings_tables_and_bbox_are_preserved(
@@ -419,10 +438,18 @@ def test_pdf_pages_headings_tables_and_bbox_are_preserved(
                 text="",
                 data=SimpleNamespace(
                     table_cells=[
-                        SimpleNamespace(start_row_offset_idx=0, start_col_offset_idx=0, text="Year"),
-                        SimpleNamespace(start_row_offset_idx=0, start_col_offset_idx=1, text="Value"),
-                        SimpleNamespace(start_row_offset_idx=1, start_col_offset_idx=0, text="2026"),
-                        SimpleNamespace(start_row_offset_idx=1, start_col_offset_idx=1, text="8"),
+                        SimpleNamespace(
+                            start_row_offset_idx=0, start_col_offset_idx=0, text="Year"
+                        ),
+                        SimpleNamespace(
+                            start_row_offset_idx=0, start_col_offset_idx=1, text="Value"
+                        ),
+                        SimpleNamespace(
+                            start_row_offset_idx=1, start_col_offset_idx=0, text="2026"
+                        ),
+                        SimpleNamespace(
+                            start_row_offset_idx=1, start_col_offset_idx=1, text="8"
+                        ),
                     ]
                 ),
                 prov=[SimpleNamespace(page_no=2, bbox=FakeBBox(5, 60, 90, 90))],
@@ -496,7 +523,9 @@ def test_pdf_table_model_failure_falls_back_with_warning(
     result = run_immediate_async(StructuralParser().parse(request))
     assert not result.rejected_files
     assert calls == [True, False]
-    assert any("PDF_TABLE_STRUCTURE_UNAVAILABLE" in warning for warning in result.documents[0].warnings)
+    assert any(
+        "PDF_TABLE_STRUCTURE_UNAVAILABLE" in warning for warning in result.documents[0].warnings
+    )
 
 
 def test_parser_rejects_manifest_path_escape_and_changed_content(
@@ -602,4 +631,94 @@ def test_chunker_reports_leaf_limit_without_truncating(
     except ChunkLimitExceeded:
         pass
     else:
-        raise AssertionError("The configured leaf limit must fail explicitly instead of truncating.")
+        raise AssertionError(
+            "The configured leaf limit must fail explicitly instead of truncating."
+        )
+
+
+def test_python_repo_jointly_parses_python_code_and_markdown_docs(
+    tmp_path, request_factory, source_factory, run_immediate_async
+) -> None:
+    repo = tmp_path / "repo"
+    (repo / "docs").mkdir(parents=True)
+    (repo / "app.py").write_text(
+        "def run_job(limit: int = 10) -> int:\n    return limit\n",
+        encoding="utf-8",
+    )
+    (repo / "README.md").write_text("# Overview\n\nDefault limit is 5.\n", encoding="utf-8")
+    (repo / "docs" / "design.md").write_text("## Design\n\nUse run_job().\n", encoding="utf-8")
+    (repo / "docs" / "notes.txt").write_text("plain release note\n", encoding="utf-8")
+
+    request = request_factory(repo, SourceKind.python_repo, source_factory(SourceKind.python_repo))
+    parsed = run_immediate_async(StructuralParser().parse(request))
+    assert not parsed.rejected_files
+    by_path = {doc.relative_path: doc for doc in parsed.documents}
+    assert set(by_path) == {"app.py", "README.md", "docs/design.md", "docs/notes.txt"}
+    assert any(b.locator.kind == "python" for b in by_path["app.py"].blocks)
+    assert any(b.locator.kind == "markdown" for b in by_path["README.md"].blocks)
+    assert any(b.locator.kind == "markdown" for b in by_path["docs/design.md"].blocks)
+    assert any(b.locator.kind == "markdown" for b in by_path["docs/notes.txt"].blocks)
+    for doc in parsed.documents:
+        chunks = StructuralChunker().split(doc, _chunk_config())
+        assert chunks
+        _assert_source_spans(doc, chunks)
+
+
+def test_pdf_parser_splits_multipage_docling_provenance_by_page(
+    tmp_path, monkeypatch, request_factory, source_factory, run_immediate_async
+) -> None:
+    from types import SimpleNamespace
+
+    from knowledge_weaver.ingestion import parser as parser_mod
+
+    p1 = "Page one overview without trailing period"
+    p2 = "Page two secret token is CEDAR-PAGE2-9911"
+    p3 = "Page three appendix summary"
+    merged = f"{p1} {p2} {p3}"
+    s1 = (0, len(p1))
+    s2 = (len(p1) + 1, len(p1) + 1 + len(p2))
+    s3 = (s2[1] + 1, len(merged))
+
+    class _FakeBBox:
+        def __init__(self, left: float, top: float, right: float, bottom: float) -> None:
+            self.l = left
+            self.t = top
+            self.r = right
+            self.b = bottom
+
+    fake_item = SimpleNamespace(
+        label="text",
+        text=merged,
+        prov=[
+            SimpleNamespace(page_no=1, charspan=s1, bbox=_FakeBBox(10.0, 20.0, 200.0, 40.0)),
+            SimpleNamespace(page_no=2, charspan=s2, bbox=_FakeBBox(10.0, 20.0, 220.0, 40.0)),
+            SimpleNamespace(page_no=3, charspan=s3, bbox=_FakeBBox(10.0, 20.0, 180.0, 40.0)),
+        ],
+    )
+    fake_doc = SimpleNamespace(pages={}, iterate_items=lambda: [(fake_item, 0)])
+    fake_result = SimpleNamespace(document=fake_doc, status="SUCCESS", errors=[])
+
+    def _fake_docling(_path: object, *, table_structure: bool) -> object:
+        del table_structure
+        return fake_result
+
+    monkeypatch.setattr(parser_mod, "_fast_pdf_page_threshold", lambda: None)
+    monkeypatch.setattr(parser_mod, "_run_docling", _fake_docling)
+
+    pdf_file = tmp_path / "three_page.pdf"
+    pdf_file.write_bytes(b"%PDF-1.4\n%%EOF\n")
+    request = request_factory(tmp_path, SourceKind.pdf, source_factory(SourceKind.pdf))
+    parsed = run_immediate_async(StructuralParser().parse(request))
+    assert not parsed.rejected_files
+    doc = parsed.documents[0]
+    pages_by_text = {block.locator.page: block.text for block in doc.blocks}
+    assert set(pages_by_text) == {1, 2, 3}
+    assert "CEDAR-PAGE2-9911" in pages_by_text[2]
+    assert "CEDAR-PAGE2-9911" not in pages_by_text[1]
+    assert "CEDAR-PAGE2-9911" not in pages_by_text[3]
+
+    chunks = StructuralChunker().split(doc, _chunk_config())
+    _assert_source_spans(doc, chunks)
+    page2_chunks = [c for c in chunks if c.is_leaf and c.spans[0].locator.page == 2]
+    assert len(page2_chunks) == 1
+    assert "CEDAR-PAGE2-9911" in page2_chunks[0].text

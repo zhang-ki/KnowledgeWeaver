@@ -93,9 +93,8 @@ class QueryMeasurements(RunModel):
 
     @model_validator(mode="after")
     def human_metrics_have_review_evidence(self) -> QueryMeasurements:
-        if (
-            (self.citation_precision is not None or self.answer_correctness is not None)
-            and (not self.human_reviewer_id or self.human_reviewed_at is None)
+        if (self.citation_precision is not None or self.answer_correctness is not None) and (
+            not self.human_reviewer_id or self.human_reviewed_at is None
         ):
             raise ValueError("human citation and answer metrics require reviewer and timestamp")
         for values in (
@@ -176,7 +175,9 @@ class AttemptOutcome(RunModel):
     @model_validator(mode="after")
     def outcome_shape_matches(self) -> AttemptOutcome:
         if (self.executed_generation_id is None) != (self.executed_generation_sha256 is None):
-            raise ValueError("executor-confirmed Generation ID and digest must be recorded together")
+            raise ValueError(
+                "executor-confirmed Generation ID and digest must be recorded together"
+            )
         if self.executed_generation_id is not None and not valid_generation_binding(
             self.executed_generation_id, self.executed_generation_sha256
         ):
@@ -264,7 +265,9 @@ class QueryRunRecord(RunModel):
         if self.steps != sum(item.steps for item in self.attempts):
             raise ValueError("steps must retain usage from every attempt")
         if self.status != self.attempts[-1].status and not self.budget_violations:
-            raise ValueError("query status must match the final attempt unless a budget was exceeded")
+            raise ValueError(
+                "query status must match the final attempt unless a budget was exceeded"
+            )
         if self.synthetic_fixture != (self.provider_kind != "real" or self.split != "test"):
             raise ValueError("non-real providers and non-test fixtures must be marked synthetic")
         if self.formal_quality_eligible and (
@@ -294,7 +297,8 @@ class QueryRunRecord(RunModel):
             )
         ):
             raise ValueError(
-                "formal quality eligibility requires a complete real-provider result and required human review"
+                "formal quality eligibility requires a complete real-provider result and "
+                "required human review"
             )
         return self
 
@@ -426,7 +430,9 @@ async def run_query_with_retries(
             if outcome.provider_kind != executor.provider_kind:
                 raise ValueError("executor outcome provider kind does not match its capability")
             if outcome.cache_state != cache_state:
-                raise ValueError("executor outcome cache state does not match the requested profile")
+                raise ValueError(
+                    "executor outcome cache state does not match the requested profile"
+                )
             if generation_binding is not None and (
                 outcome.executed_generation_id != generation_binding.id
                 or outcome.executed_generation_sha256 != generation_binding.generation_sha256
@@ -509,7 +515,9 @@ async def run_query_with_retries(
     usd_cost = _sum_known_decimals([item.currency_cost_usd for item in attempts])
     cny_cost = _sum_known_decimals([item.currency_cost_cny for item in attempts])
     kinds = {item.count_kind for item in attempts}
-    count_kind: CountKind = "exact" if kinds == {"exact"} else "estimated" if "estimated" in kinds else "unavailable"
+    count_kind: CountKind = (
+        "exact" if kinds == {"exact"} else "estimated" if "estimated" in kinds else "unavailable"
+    )
     elapsed = max(
         int((time.perf_counter() - started) * 1000),
         sum(item.elapsed_ms for item in attempts),

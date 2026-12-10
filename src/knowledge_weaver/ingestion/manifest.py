@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import json
 import os
-import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -118,7 +117,10 @@ class ManifestBuilder:
                     RejectedFile(
                         path=normalized,
                         code="PATH_COLLISION",
-                        message="Path collides with another source path under case-insensitive normalization.",
+                        message=(
+                            "Path collides with another source path under case-insensitive"
+                            " normalization."
+                        ),
                     )
                 )
                 continue
@@ -126,10 +128,11 @@ class ManifestBuilder:
 
             try:
                 size = resolved.stat().st_size
+                is_python_file = Path(normalized).suffix.casefold() == ".py"
                 file_limit = min(
                     limits.max_file_bytes,
                     limits.max_python_file_bytes
-                    if source.kind.value == "python_repo"
+                    if source.kind.value == "python_repo" and is_python_file
                     else limits.max_file_bytes,
                 )
                 if size > file_limit:
@@ -260,7 +263,8 @@ class ManifestBuilder:
                     path=".",
                     code="UNSUPPORTED_FORMAT",
                     message=(
-                        f"Ignored {unsupported_count} files outside the source format set ({expected})."
+                        f"Ignored {unsupported_count} files outside the source format set"
+                        f" ({expected})."
                     ),
                 )
             )
@@ -273,11 +277,19 @@ def _changes(previous: SourceVersion | None, current: SourceVersion) -> SourceCh
     previous_by_path = {item.relative_path.casefold(): item for item in previous.files}
     current_by_path = {item.relative_path.casefold(): item for item in current.files}
     added = sorted(
-        (item.relative_path for key, item in current_by_path.items() if key not in previous_by_path),
+        (
+            item.relative_path
+            for key, item in current_by_path.items()
+            if key not in previous_by_path
+        ),
         key=str.casefold,
     )
     deleted = sorted(
-        (item.relative_path for key, item in previous_by_path.items() if key not in current_by_path),
+        (
+            item.relative_path
+            for key, item in previous_by_path.items()
+            if key not in current_by_path
+        ),
         key=str.casefold,
     )
     changed: list[str] = []
@@ -301,37 +313,53 @@ def _changes(previous: SourceVersion | None, current: SourceVersion) -> SourceCh
     )
 
 
-def _git_state(root: Path) -> tuple[str | None, bool, str | None]:
-    command = [
-        "git",
-        "-c",
-        "core.fsmonitor=false",
-        "-C",
-        str(root),
-    ]
-    env = os.environ.copy()
-    env["GIT_OPTIONAL_LOCKS"] = "0"
+def _read_git_head_without_subprocess(root: Path) -> str | None:
+    """Resolve a repository root's HEAD commit SHA in pure Python without executing git."""
+    git_dir = root / ".git"
     try:
-        revision_result = subprocess.run(
-            [*command, "rev-parse", "--verify", "HEAD"],
-            capture_output=True,
-            check=False,
-            text=True,
-            timeout=5,
-            env=env,
-        )
-        if revision_result.returncode != 0:
-            return None, True, "Git revision metadata was unavailable; the source is marked dirty."
-        status_result = subprocess.run(
-            [*command, "status", "--porcelain=v1", "--untracked-files=all", "--ignore-submodules=all"],
-            capture_output=True,
-            check=False,
-            text=True,
-            timeout=10,
-            env=env,
-        )
-        if status_result.returncode != 0:
-            return revision_result.stdout.strip(), True, "Git dirty status was unavailable; the source is marked dirty."
-        return revision_result.stdout.strip(), bool(status_result.stdout.strip()), None
-    except (OSError, subprocess.TimeoutExpired):
-        return None, True, "Git metadata could not be read; the source is marked dirty."
+        if not git_dir.is_dir() or git_dir.is_symlink():
+            return None
+        resolved_git_dir = git_dir.resolve()
+        head_file = git_dir / "HEAD"
+        if not head_file.is_file() or head_file.is_symlink():
+            return None
+        head_text = head_file.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return None
+    if not head_text:
+        return None
+    if len(head_text) == 40 and all(ch in "0123456789abcdefABCDEF" for ch in head_text):
+        return head_text.lower()
+    if not head_text.startswith("ref:"):
+        return None
+    ref_name = head_text[4:].strip().replace("\\", "/")
+    if not ref_name or ref_name.startswith("/") or ".." in ref_name.split("/"):
+        return None
+    try:
+        loose_ref = (resolved_git_dir / ref_name).resolve()
+        if resolved_git_dir in loose_ref.parents and loose_ref.is_file() and not loose_ref.is_symlink():
+            sha = loose_ref.read_text(encoding="utf-8", errors="replace").strip()
+            if len(sha) == 40 and all(ch in "0123456789abcdefABCDEF" for ch in sha):
+                return sha.lower()
+        packed_refs = resolved_git_dir / "packed-refs"
+        if packed_refs.is_file() and not packed_refs.is_symlink():
+            for raw_line in packed_refs.read_text(encoding="utf-8", errors="replace").splitlines():
+                line = raw_line.strip()
+                if not line or line.startswith(("#", "^")):
+                    continue
+                parts = line.split(" ", 1)
+                if len(parts) == 2 and parts[1].strip() == ref_name:
+                    sha = parts[0].strip()
+                    if len(sha) == 40 and all(ch in "0123456789abcdefABCDEF" for ch in sha):
+                        return sha.lower()
+    except OSError:
+        return None
+    return None
+
+
+def _git_state(root: Path) -> tuple[str | None, bool, str | None]:
+    """Read local Git revision metadata safely without invoking git on untrusted repos."""
+    revision = _read_git_head_without_subprocess(root)
+    if revision is None:
+        return None, True, None
+    return revision, True, None

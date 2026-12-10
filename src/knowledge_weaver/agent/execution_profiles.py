@@ -11,9 +11,7 @@ from typing import Any, Literal
 from knowledge_weaver.models import PolicyKind
 
 AgentSystemId = Literal["fixed_agent", "rule", "llm_router", "segr"]
-AgentAblationId = Literal[
-    "A01", "A02", "A03", "A04", "A05", "A06", "A07", "A08", "A09", "A10"
-]
+AgentAblationId = Literal["A01", "A02", "A03", "A04", "A05", "A06", "A07", "A08", "A09", "A10"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -169,7 +167,9 @@ SUPPORTED_AGENT_ROUTE_IDS = tuple(
 )
 
 
-def agent_behavior_profile(route_id: str, *, require_supported: bool = True) -> AgentBehaviorProfile:
+def agent_behavior_profile(
+    route_id: str, *, require_supported: bool = True
+) -> AgentBehaviorProfile:
     try:
         profile = AGENT_BEHAVIOR_PROFILES[route_id]
     except KeyError as exc:

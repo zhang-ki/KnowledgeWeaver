@@ -275,7 +275,9 @@ class DevOnlyTextReranker:
         chunks = await self.knowledge_store.get_chunks(chunk_ids, context)
         by_id = {chunk.id: chunk for chunk in chunks}
         if set(by_id) != set(chunk_ids):
-            raise ValueError("B03 did not hydrate every reranker chunk from the requested Generation")
+            raise ValueError(
+                "B03 did not hydrate every reranker chunk from the requested Generation"
+            )
         query_terms = set(tokenize(query))
         denominator = max(1, len(query_terms))
         ranked = []
@@ -339,12 +341,15 @@ def preflight_fixed_agent_dev(
         is None
     )
     if not channels_ok and channel_error is None:
-        channel_error = "channel instances do not match the local B04 ports or endpoint/budget configuration"
+        channel_error = (
+            "channel instances do not match the local B04 ports or endpoint/budget configuration"
+        )
     checks.append(
         FixedAgentDevCheck(
             "B04 four-channel Hybrid",
             channels_ok,
-            "per-investigation factory builds real BM25/Dense/Symbol/Entity adapters with local embedding and Qdrant"
+            "per-investigation factory builds real BM25/Dense/Symbol/Entity adapters with "
+            "local embedding and Qdrant"
             if channels_ok
             else channel_error or "local channel factory is missing",
         )
@@ -359,14 +364,18 @@ def preflight_fixed_agent_dev(
         FixedAgentDevCheck(
             "B05 GraphRetriever",
             graph_ok,
-            "PostgresGraphStore and EntityIndex share the same loopback PostgreSQL and KnowledgeStore"
+            "PostgresGraphStore and EntityIndex share the same loopback PostgreSQL and "
+            "KnowledgeStore"
             if graph_ok
-            else "requires a GraphRetriever backed by the supplied local PostgresKnowledgeStore and local EntityIndex",
+            else "requires a GraphRetriever backed by the supplied local "
+            "PostgresKnowledgeStore and local EntityIndex",
         )
     )
 
     reranker, reranker_reason = _probe_reranker(reranker_factory, knowledge_store)
-    checks.append(FixedAgentDevCheck("separate local reranker", reranker is not None, reranker_reason))
+    checks.append(
+        FixedAgentDevCheck("separate local reranker", reranker is not None, reranker_reason)
+    )
 
     generation_ok = isinstance(generation_profile, DevLocalOpenAIChatProfile)
     checks.append(
@@ -475,7 +484,14 @@ def build_fixed_agent_dev_assembly(
     if probe_channels is None:
         raise FixedAgentDevPreflightError(
             FixedAgentDevPreflight(
-                (*report.checks, FixedAgentDevCheck("B04 four-channel Hybrid", False, channel_error or "local channel factory failed")),
+                (
+                    *report.checks,
+                    FixedAgentDevCheck(
+                        "B04 four-channel Hybrid",
+                        False,
+                        channel_error or "local channel factory failed",
+                    ),
+                ),
                 None,
             )
         )
@@ -485,7 +501,10 @@ def build_fixed_agent_dev_assembly(
     if channel_issue:
         raise FixedAgentDevPreflightError(
             FixedAgentDevPreflight(
-                (*report.checks, FixedAgentDevCheck("B04 four-channel Hybrid", False, channel_issue)),
+                (
+                    *report.checks,
+                    FixedAgentDevCheck("B04 four-channel Hybrid", False, channel_issue),
+                ),
                 None,
             )
         )
@@ -617,7 +636,9 @@ async def run_fixed_agent_dev_query(
 ) -> AgentExecutionResult:
     """Run one non-formal blinded query through the existing public B06 trace port."""
     if not assembly.dev_only or assembly.route_adapter is not None:
-        raise ValueError("single-query Dev runner requires the formal-ineligible text reranker route")
+        raise ValueError(
+            "single-query Dev runner requires the formal-ineligible text reranker route"
+        )
     if type(query) is not BlindBenchmarkInput:
         raise TypeError("B07 Dev query runner accepts only BlindBenchmarkInput")
     if type(generation) is not VerifiedGeneration:
@@ -697,7 +718,10 @@ def _probe_local_reranker(
     if factory is None:
         return (
             None,
-            "no local implementation or model artifact is registered; the repository provides only CloudReranker",
+            (
+                "no local implementation or model artifact is registered; the repository "
+                "provides only CloudReranker"
+            ),
         )
     try:
         artifact_sha256 = _artifact_sha256(factory.artifact_path)
@@ -706,9 +730,7 @@ def _probe_local_reranker(
     if artifact_sha256 != factory.artifact_sha256:
         return None, "local reranker model artifact SHA differs from its declared SHA"
     try:
-        probe_budget = BudgetLedger(
-            Budget(deadline_utc=datetime.now(UTC) + timedelta(seconds=30))
-        )
+        probe_budget = BudgetLedger(Budget(deadline_utc=datetime.now(UTC) + timedelta(seconds=30)))
         instance = factory.build(probe_budget)
         _validate_reranker_instance(instance, factory)
     except Exception as exc:  # noqa: BLE001 - preflight reports the failure class only.
@@ -947,8 +969,12 @@ def _probe_endpoint(component: str, host: str, port: int) -> FixedAgentDevCheck:
         with socket.create_connection((host, port), timeout=0.25):
             pass
     except OSError:
-        return FixedAgentDevCheck(component, False, f"loopback service is not listening at {host}:{port}")
-    return FixedAgentDevCheck(component, True, f"loopback TCP service is listening at {host}:{port}")
+        return FixedAgentDevCheck(
+            component, False, f"loopback service is not listening at {host}:{port}"
+        )
+    return FixedAgentDevCheck(
+        component, True, f"loopback TCP service is listening at {host}:{port}"
+    )
 
 
 def _component_manifest(
@@ -997,8 +1023,7 @@ def _component_manifest(
             "factory": _implementation_descriptor(channel_factory.build),
             "factory_config": _safe_config(channel_factory.config),
             "channels": {
-                name: _implementation_descriptor(channels[name])
-                for name in sorted(channels)
+                name: _implementation_descriptor(channels[name]) for name in sorted(channels)
             },
         },
         "graph": _implementation_descriptor(graph_retriever),
@@ -1036,7 +1061,9 @@ def _implementation_descriptor(value: object) -> dict[str, str]:
     except (OSError, TypeError):
         try:
             source_file = inspect.getsourcefile(component_type)
-            source = Path(source_file).read_text(encoding="utf-8") if source_file else implementation
+            source = (
+                Path(source_file).read_text(encoding="utf-8") if source_file else implementation
+            )
         except (OSError, TypeError):
             source = implementation
     return {

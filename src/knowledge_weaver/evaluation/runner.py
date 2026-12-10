@@ -107,11 +107,14 @@ class MatrixExecutionReport:
 
     @property
     def missing_runs(self) -> tuple[str, ...]:
-        return tuple(
-            suite.suite_id
-            for suite in self.suite_statuses
-            if suite.status is not SuiteStatus.complete
-        ) or self.schedule.missing_runs
+        return (
+            tuple(
+                suite.suite_id
+                for suite in self.suite_statuses
+                if suite.status is not SuiteStatus.complete
+            )
+            or self.schedule.missing_runs
+        )
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -310,9 +313,7 @@ async def run_dense_dev_slice(
             generation_binding=verified,
             retry_delay_seconds=retry_delay_seconds,
         )
-        record = _score_query_record_with_gold(
-            record, case, mapping_report, formal_test=False
-        )
+        record = _score_query_record_with_gold(record, case, mapping_report, formal_test=False)
         violations = _budget_violations(record, budget)
         if violations:
             record = record.model_copy(
@@ -350,8 +351,7 @@ async def run_dense_dev_slice(
 def _block_schedule(schedule: MatrixSchedule, reason: str) -> MatrixSchedule:
     blockers = tuple(dict.fromkeys((*schedule.blockers, reason)))
     suites = tuple(
-        replace(suite, status=SuiteStatus.blocked, blockers=blockers)
-        for suite in schedule.suites
+        replace(suite, status=SuiteStatus.blocked, blockers=blockers) for suite in schedule.suites
     )
     return replace(schedule, status=SuiteStatus.blocked, suites=suites, blockers=blockers)
 
@@ -382,7 +382,11 @@ def _registered_suite_blocker(
         ):
             return "BLOCKED_EXECUTION_REGISTRY: scheduled suite identity differs from the registry"
         if not plan.executable:
-            return plan.blockers[0] if plan.blockers else "BLOCKED_EXECUTION_REGISTRY: suite is disabled"
+            return (
+                plan.blockers[0]
+                if plan.blockers
+                else "BLOCKED_EXECUTION_REGISTRY: suite is disabled"
+            )
     return None
 
 
@@ -474,9 +478,7 @@ async def run_legacy_matrix_compatibility(
     )
 
 
-def _semantic_schedule_blocker(
-    schedule: MatrixSchedule, dataset: LoadedDataset
-) -> str | None:
+def _semantic_schedule_blocker(schedule: MatrixSchedule, dataset: LoadedDataset) -> str | None:
     if schedule.gold_mapping_mode != "STRICT_SEMANTIC":
         return "BLOCKED_GOLD_MAPPING: formal G3 schedule is not bound to strict semantic mapping"
     if (
@@ -510,10 +512,12 @@ def _semantic_schedule_blocker(
     if (
         not required_ids
         or expectation_ids != required_ids
-        or expectation_ids
-        != {item.relation_id for item in dataset.relation_expectations.values()}
+        or expectation_ids != {item.relation_id for item in dataset.relation_expectations.values()}
     ):
-        return "BLOCKED_GOLD_MAPPING: semantic sidecar does not exactly cover frozen required relation IDs"
+        return (
+            "BLOCKED_GOLD_MAPPING: semantic sidecar does not exactly cover frozen "
+            "required relation IDs"
+        )
     return None
 
 
@@ -556,7 +560,9 @@ async def _run_matrix(
     generation_sha256 = schedule.generation_sha256
     assert generation_id is not None and generation_sha256 is not None
     if not dataset.ready or dataset.manifest.cases_sha256 != schedule.dataset_sha256:
-        return _blocked_report(schedule, "BLOCKED_INPUTS: dataset readiness/hash differs from schedule")
+        return _blocked_report(
+            schedule, "BLOCKED_INPUTS: dataset readiness/hash differs from schedule"
+        )
     if generation_resolver is None:
         return _blocked_report(
             schedule,
@@ -569,7 +575,8 @@ async def _run_matrix(
     except GenerationBindingError:
         return _blocked_report(
             schedule,
-            "BLOCKED_GENERATION: persisted Generation is missing or its identity/content digest is invalid",
+            "BLOCKED_GENERATION: persisted Generation is missing or its identity/content "
+            "digest is invalid",
         )
     generation_id = verified_generation.id
     generation_sha256 = verified_generation.generation_sha256
@@ -593,7 +600,8 @@ async def _run_matrix(
         except Exception:  # noqa: BLE001 - semantic projection failures must fail closed.
             return _blocked_report(
                 schedule,
-                "BLOCKED_GOLD_MAPPING: persisted semantic projection is missing, inconsistent, or unmappable",
+                "BLOCKED_GOLD_MAPPING: persisted semantic projection is missing, inconsistent, "
+                "or unmappable",
             )
     if gold_mapping is None or not gold_mapping.ready:
         details = "Gold span/path mapping is unavailable"
@@ -601,19 +609,25 @@ async def _run_matrix(
             details = "; ".join(gold_mapping.blockers[:10])
         return _blocked_report(schedule, f"BLOCKED_GOLD_MAPPING: {details}")
     if gold_mapping.dataset_sha256 != schedule.dataset_sha256:
-        return _blocked_report(schedule, "BLOCKED_GOLD_MAPPING: mapping dataset hash differs from schedule")
+        return _blocked_report(
+            schedule, "BLOCKED_GOLD_MAPPING: mapping dataset hash differs from schedule"
+        )
     if gold_mapping.generation_id != generation_id:
         return _blocked_report(
             schedule,
-            "BLOCKED_GENERATION: Gold mapping generation ID differs from the scheduled actual generation",
+            "BLOCKED_GENERATION: Gold mapping generation ID differs from the scheduled "
+            "actual generation",
         )
     if gold_mapping.generation_sha256 != generation_sha256:
         return _blocked_report(
             schedule,
-            "BLOCKED_GENERATION: Gold mapping generation SHA-256 differs from the scheduled actual generation",
+            "BLOCKED_GENERATION: Gold mapping generation SHA-256 differs from the scheduled "
+            "actual generation",
         )
     if executor.provider_kind != "real":
-        return _blocked_report(schedule, "BLOCKED_PROVIDER: mock/synthetic executors cannot run formal suites")
+        return _blocked_report(
+            schedule, "BLOCKED_PROVIDER: mock/synthetic executors cannot run formal suites"
+        )
     if not schedule.policy_artifact_ready or not schedule.policy_artifact_sha256:
         return _blocked_report(schedule, "BLOCKED_POLICY: train/dev policy artifact is not frozen")
     if not schedule.budget_approved:
@@ -639,7 +653,9 @@ async def _run_matrix(
         suite.expected_query_runs != len(test_cases) * len(suite.cache_states)
         for suite in schedule.suites
     ):
-        return _blocked_report(schedule, "BLOCKED_INPUTS: scheduled case count differs from frozen test split")
+        return _blocked_report(
+            schedule, "BLOCKED_INPUTS: scheduled case count differs from frozen test split"
+        )
 
     budget_by_id: dict[str, BudgetSpec] = {item.id: item for item in protocol.budgets}
     expected_query_keys = tuple(
@@ -655,7 +671,7 @@ async def _run_matrix(
         ordered_cases = _seeded_case_order(test_cases, suite.seed)
         for cache_state in suite.cache_states:
             for case in ordered_cases:
-                # The reviewed case stays runner-owned; retries dispatch only its immutable blind input.
+                # The reviewed case stays runner-owned; retries dispatch only its blind input.
                 record = await run_query_with_retries(
                     executor,
                     case,
@@ -773,19 +789,21 @@ def write_execution_artifacts(
     manifest_path = target / "matrix_manifest.json"
     per_query_path = target / "per_query.jsonl"
     query_text = "".join(
-        canonical_json_line(item.model_dump(mode="json")) + "\n"
-        for item in report.query_records
+        canonical_json_line(item.model_dump(mode="json")) + "\n" for item in report.query_records
     )
     manifest_payload = report.to_dict()
     manifest_payload["per_query_jsonl_sha256"] = hashlib.sha256(
         query_text.encode("utf-8")
     ).hexdigest()
-    manifest_text = json.dumps(
-        json.loads(canonical_json_line(manifest_payload)),
-        ensure_ascii=False,
-        sort_keys=True,
-        indent=2,
-    ) + "\n"
+    manifest_text = (
+        json.dumps(
+            json.loads(canonical_json_line(manifest_payload)),
+            ensure_ascii=False,
+            sort_keys=True,
+            indent=2,
+        )
+        + "\n"
+    )
     manifest_path.write_text(manifest_text, encoding="utf-8", newline="\n")
     per_query_path.write_text(query_text, encoding="utf-8", newline="\n")
     return {

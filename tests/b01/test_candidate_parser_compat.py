@@ -62,7 +62,13 @@ _TEXT_HTML_CASES = (
 
 @pytest.mark.parametrize("relative_path,content,visible_quote", _TEXT_HTML_CASES)
 def test_txt_html_file_formats_parse_with_source_line_locators(
-    tmp_path, relative_path, content, visible_quote, request_factory, source_factory, run_immediate_async
+    tmp_path,
+    relative_path,
+    content,
+    visible_quote,
+    request_factory,
+    source_factory,
+    run_immediate_async,
 ) -> None:
     target = tmp_path / relative_path
     target.parent.mkdir(parents=True, exist_ok=True)

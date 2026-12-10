@@ -41,7 +41,9 @@ def propose_text_alignment(
     if left.kind != right.kind:
         return _decision(left_id, right_id, False, None, None, "entity kinds differ")
     if left.id == right.id:
-        return _decision(left_id, right_id, True, "same_identity", None, "entities already share identity")
+        return _decision(
+            left_id, right_id, True, "same_identity", None, "entities already share identity"
+        )
     if left.namespace == right.namespace:
         return _decision(
             left_id,
@@ -65,7 +67,9 @@ def propose_text_alignment(
         normalized_quote = normalize_surface(evidence.quote)
         left_surfaces = [left.canonical_name, *left.aliases]
         right_surfaces = [right.canonical_name, *right.aliases]
-        names_present = any(normalize_surface(value) in normalized_quote for value in left_surfaces) and any(
+        names_present = any(
+            normalize_surface(value) in normalized_quote for value in left_surfaces
+        ) and any(
             normalize_surface(value) in normalized_quote for value in right_surfaces
         )
         if names_present and _ALIAS_MARKERS.search(evidence.quote):
@@ -84,7 +88,8 @@ def propose_text_alignment(
         False,
         None,
         evidence.id if evidence is not None else None,
-        "cross-source name similarity is insufficient without explicit alias evidence or a human map",
+        "cross-source name similarity is insufficient without explicit alias evidence"
+        " or a human map",
     )
 
 

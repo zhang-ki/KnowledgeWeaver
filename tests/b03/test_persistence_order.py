@@ -57,6 +57,7 @@ class RecordingSession:
         self.events: list[tuple[str, type[object] | None]] = []
 
     async def get(self, model: type[object], key: str) -> None:
+        _ = key
         self.events.append(("get", model))
 
     def add(self, row: object) -> None:
@@ -218,7 +219,9 @@ async def test_child_first_multi_level_chunks_are_flushed_parent_first() -> None
     leaf = _chunk("00000000-0000-0000-0000-000000000004", parent_id=middle.id)
     session = RecordingChunkSession()
 
-    await PipelineService._persist_chunks(object.__new__(PipelineService), session, [leaf, middle, root])
+    await PipelineService._persist_chunks(
+        object.__new__(PipelineService), session, [leaf, middle, root]
+    )
 
     assert session.added_ids == [root.id, middle.id, leaf.id]
     assert session.flushed_ids == [[root.id], [middle.id], [leaf.id]]
@@ -267,7 +270,9 @@ async def test_cyclic_chunk_parents_are_rejected_before_persistence() -> None:
     session = RecordingChunkSession()
 
     with pytest.raises(KnowledgeWeaverError) as error:
-        await PipelineService._persist_chunks(object.__new__(PipelineService), session, [first, second])
+        await PipelineService._persist_chunks(
+            object.__new__(PipelineService), session, [first, second]
+        )
 
     assert error.value.code is ErrorCode.MISSING_REFERENCE
     assert session.added_ids == []

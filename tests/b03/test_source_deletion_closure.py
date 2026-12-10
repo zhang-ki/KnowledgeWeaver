@@ -93,7 +93,15 @@ class RemovalSession:
             is_leaf=True,
             text=text,
             text_hash=hashlib.sha256(text.encode()).hexdigest(),
-            spans=[ChunkSpan(chunk_start=0, chunk_end=len(text), document_start=0, document_end=len(text), locator=locator)],
+            spans=[
+                ChunkSpan(
+                    chunk_start=0,
+                    chunk_end=len(text),
+                    document_start=0,
+                    document_end=len(text),
+                    locator=locator,
+                )
+            ],
             structure_type=StructureType.paragraph,
             chunker_fingerprint="test-chunker-v1",
         )
@@ -106,7 +114,9 @@ class RemovalSession:
             locator=locator,
             provenance_id=PROVENANCE_B,
         )
-        self.chunk_row = SimpleNamespace(id=CHUNK_B, document_id=DOCUMENT_B, payload=chunk.model_dump(mode="json"))
+        self.chunk_row = SimpleNamespace(
+            id=CHUNK_B, document_id=DOCUMENT_B, payload=chunk.model_dump(mode="json")
+        )
         self.evidence_row = SimpleNamespace(
             id=EVIDENCE_B,
             chunk_id=CHUNK_B,
@@ -140,7 +150,11 @@ class RemovalSession:
             if self.mention_entity_calls == 1:
                 rows = [self.mention_a.entity_id]
             else:
-                rows = [self.mention_b.entity_id] if self.mention_b.entity_id == self.mention_a.entity_id else []
+                rows = (
+                    [self.mention_b.entity_id]
+                    if self.mention_b.entity_id == self.mention_a.entity_id
+                    else []
+                )
         elif model is MentionRow:
             rows = [self.mention_b]
         elif model is RelationEvidenceRow:
@@ -178,7 +192,9 @@ async def test_remove_source_keeps_shared_entity_and_validates_remaining_generat
         "relation": {RELATION_A},
     }
 
-    members = await PipelineService._replace_source_members(pipeline, session, old_members, SOURCE_A, GENERATION)
+    members = await PipelineService._replace_source_members(
+        pipeline, session, old_members, SOURCE_A, GENERATION
+    )
     await PipelineService._validate_generation(pipeline, session, members)
 
     assert members["source_version"] == {VERSION_B}
@@ -193,7 +209,9 @@ async def test_remove_source_keeps_shared_entity_and_validates_remaining_generat
 
 @pytest.mark.asyncio
 async def test_remove_source_prunes_relation_with_deleted_only_entity_endpoint() -> None:
-    mention_a = SimpleNamespace(id=MENTION_A, entity_id=SOURCE_A_ONLY_ENTITY, evidence_id=EVIDENCE_A)
+    mention_a = SimpleNamespace(
+        id=MENTION_A, entity_id=SOURCE_A_ONLY_ENTITY, evidence_id=EVIDENCE_A
+    )
     mention_b = SimpleNamespace(id=MENTION_B, entity_id=SHARED_ENTITY, evidence_id=EVIDENCE_B)
     relation_b = SimpleNamespace(
         id=RELATION_B,
@@ -220,7 +238,9 @@ async def test_remove_source_prunes_relation_with_deleted_only_entity_endpoint()
         "relation": {RELATION_B},
     }
 
-    members = await PipelineService._replace_source_members(pipeline, session, old_members, SOURCE_A, GENERATION)
+    members = await PipelineService._replace_source_members(
+        pipeline, session, old_members, SOURCE_A, GENERATION
+    )
     await PipelineService._validate_generation(pipeline, session, members)
 
     assert session.deleted_evidence_relation_ids == []
@@ -233,7 +253,13 @@ async def test_remove_source_prunes_relation_with_deleted_only_entity_endpoint()
 
 
 class DeleteSession:
-    def __init__(self, corpus: CorpusRow, source: SourceRow, active: GenerationRow, version: SourceVersionRow) -> None:
+    def __init__(
+        self,
+        corpus: CorpusRow,
+        source: SourceRow,
+        active: GenerationRow,
+        version: SourceVersionRow,
+    ) -> None:
         self.corpus = corpus
         self.source = source
         self.active = active
@@ -243,6 +269,7 @@ class DeleteSession:
         self.committed = False
 
     async def get(self, model, key):
+        _ = key
         if model is JobRow:
             return None
         if model is CorpusRow:
@@ -256,6 +283,7 @@ class DeleteSession:
         raise AssertionError(f"Unexpected get: {model.__name__}")
 
     async def scalars(self, statement) -> ScalarResult:
+        _ = statement
         raise AssertionError("Member queries should be supplied by the test double.")
 
     def add(self, row: object) -> None:
@@ -284,7 +312,14 @@ class DeleteDatabase:
 @pytest.mark.asyncio
 async def test_delete_closure_failure_never_reaches_cas_or_retires_active_generation() -> None:
     corpus = CorpusRow(id=CORPUS, active_generation_id=GENERATION, created_at=datetime.now(UTC))
-    source = SourceRow(id=SOURCE_A, corpus_id=CORPUS, kind="markdown", logical_uri="a", display_name="a", created_at=corpus.created_at)
+    source = SourceRow(
+        id=SOURCE_A,
+        corpus_id=CORPUS,
+        kind="markdown",
+        logical_uri="a",
+        display_name="a",
+        created_at=corpus.created_at,
+    )
     active = GenerationRow(
         id=GENERATION,
         corpus_id=CORPUS,
@@ -295,13 +330,24 @@ async def test_delete_closure_failure_never_reaches_cas_or_retires_active_genera
         generation_hash="0" * 64,
         created_at=corpus.created_at,
     )
-    version = SourceVersionRow(id=VERSION_A, source_id=SOURCE_A, manifest_hash="0" * 64, dirty=False, files=[])
+    version = SourceVersionRow(
+        id=VERSION_A, source_id=SOURCE_A, manifest_hash="0" * 64, dirty=False, files=[]
+    )
     session = DeleteSession(corpus, source, active, version)
     pipeline = object.__new__(PipelineService)
     pipeline.database = DeleteDatabase(session)
 
     async def member_rows(_session, _generation_id):
-        return {"source_version": {VERSION_A}, "document": set(), "chunk": set(), "evidence": set(), "provenance": set(), "entity": set(), "mention": set(), "relation": set()}
+        return {
+            "source_version": {VERSION_A},
+            "document": set(),
+            "chunk": set(),
+            "evidence": set(),
+            "provenance": set(),
+            "entity": set(),
+            "mention": set(),
+            "relation": set(),
+        }
 
     async def replace_members(_session, old, _source_id, _generation_id):
         return old
@@ -312,10 +358,14 @@ async def test_delete_closure_failure_never_reaches_cas_or_retires_active_genera
     pipeline._member_rows = member_rows
     pipeline._replace_source_members = replace_members
     pipeline._validate_generation = fail_validation
-    request = DeleteSourceRequest(corpus_id=CORPUS, source_id=SOURCE_A, idempotency_key="delete-closure-failure")
+    request = DeleteSourceRequest(
+        corpus_id=CORPUS, source_id=SOURCE_A, idempotency_key="delete-closure-failure"
+    )
 
     with pytest.raises(KnowledgeWeaverError, match="synthetic unclosed generation"):
-        await PipelineService._delete_source_transaction(pipeline, request, "00000000-0000-0000-0000-000000000019")
+        await PipelineService._delete_source_transaction(
+            pipeline, request, "00000000-0000-0000-0000-000000000019"
+        )
 
     assert not session.executed
     assert not session.committed

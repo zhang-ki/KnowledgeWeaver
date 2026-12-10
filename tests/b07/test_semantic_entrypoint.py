@@ -51,7 +51,7 @@ class _ProjectionLookup:
 class _NoCallExecutor:
     provider_kind = "synthetic"
 
-    async def execute_query(self, *args: Any, **kwargs: Any) -> None:
+    async def execute_query(self, *_args: Any, **_kwargs: Any) -> None:
         raise AssertionError("formal executor must remain behind the provider gate")
 
 
@@ -395,12 +395,16 @@ def test_formal_entry_loads_hash_bound_semantics_from_persisted_projection() -> 
     assert report.status is SuiteStatus.blocked
     assert any(item.startswith("BLOCKED_PROVIDER:") for item in report.blockers)
     assert not report.query_records
-    assert report.to_dict()["relation_expectations_sha256"] == dataset.manifest.relation_expectations_sha256
-    assert report.to_dict()["dataset_manifest_sha256"] == dataset.manifest_sha256
-    assert report.to_dict()["dataset_content_sha256"] == dataset.loaded_content_sha256
-    assert report.to_dict()["required_relation_ids"] == [DATA_RELATION_ID]
-    assert report.to_dict()["required_relation_ids_sha256"] == dataset.required_relation_ids_sha256
-    assert report.to_dict()["required_relation_queue_sha256"] == dataset.required_relation_queue_sha256
+    report_dict = report.to_dict()
+    assert (
+        report_dict["relation_expectations_sha256"]
+        == dataset.manifest.relation_expectations_sha256
+    )
+    assert report_dict["dataset_manifest_sha256"] == dataset.manifest_sha256
+    assert report_dict["dataset_content_sha256"] == dataset.loaded_content_sha256
+    assert report_dict["required_relation_ids"] == [DATA_RELATION_ID]
+    assert report_dict["required_relation_ids_sha256"] == dataset.required_relation_ids_sha256
+    assert report_dict["required_relation_queue_sha256"] == dataset.required_relation_queue_sha256
 
 
 def test_postgres_projection_requires_exact_persisted_member_rows() -> None:

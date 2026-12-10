@@ -162,7 +162,8 @@ class GraphRetriever:
         )
         if partial:
             warnings.append(
-                f"graph edge budget exhausted after {examined_edges} edge examinations; result is partial"
+                f"graph edge budget exhausted after {examined_edges} edge examinations;"
+                " result is partial"
             )
 
         conflict_count = self._reachable_conflict_count(
@@ -295,7 +296,10 @@ class GraphRetriever:
                 or relation.object_id not in entity_by_id
                 or relation_provenance is None
                 or not relation.evidence_ids
-                or any(evidence_id not in visible_evidence_ids for evidence_id in relation.evidence_ids)
+                or any(
+                    evidence_id not in visible_evidence_ids
+                    for evidence_id in relation.evidence_ids
+                )
                 or relation.subject_id not in entity_sources
                 or relation.object_id not in entity_sources
             ):
@@ -359,7 +363,8 @@ class GraphRetriever:
 
         if rejected_relations:
             warnings.append(
-                f"rejected {rejected_relations} graph relation(s) with incomplete references or unsupported cross-source evidence"
+                f"rejected {rejected_relations} graph relation(s) with incomplete references"
+                " or unsupported cross-source evidence"
             )
         return _GraphView(
             graph=graph,

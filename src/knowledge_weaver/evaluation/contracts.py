@@ -6,7 +6,7 @@ import hashlib
 import json
 import math
 from datetime import datetime
-from enum import Enum
+from enum import StrEnum
 from pathlib import PurePosixPath
 from typing import Annotated, Literal, Self
 
@@ -32,9 +32,7 @@ from knowledge_weaver.models.contracts import (
 NonEmptyText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 UUIDText = Annotated[
     str,
-    StringConstraints(
-        pattern=r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
-    ),
+    StringConstraints(pattern=r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"),
 ]
 
 
@@ -42,28 +40,28 @@ class EvaluationModel(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
 
-class PermissionScope(str, Enum):
+class PermissionScope(StrEnum):
     redistributable = "redistributable"
     local_evaluation_only = "local_evaluation_only"
 
 
-class DatasetStatus(str, Enum):
+class DatasetStatus(StrEnum):
     blocked_inputs = "BLOCKED_INPUTS"
     frozen = "FROZEN"
 
 
-class GoldQualifierReviewState(str, Enum):
+class GoldQualifierReviewState(StrEnum):
     unreviewed = "UNREVIEWED"
     reviewed_empty = "REVIEWED_EMPTY"
     reviewed_values = "REVIEWED_VALUES"
 
 
-class GoldEvidenceBasis(str, Enum):
+class GoldEvidenceBasis(StrEnum):
     source_code = "SOURCE_CODE"
     normative_specification = "NORMATIVE_SPECIFICATION"
 
 
-class GoldOutcomeKind(str, Enum):
+class GoldOutcomeKind(StrEnum):
     fact = "FACT"
     return_value = "RETURN_VALUE"
     exception = "EXCEPTION"
@@ -126,8 +124,7 @@ class GoldRelationExpectation(EvaluationModel):
         ):
             raise ValueError("RETURNS expectations must describe a return_value outcome")
         if self.predicate is RelationPredicate.RAISES and (
-            self.outcome_kind is not GoldOutcomeKind.exception
-            or self.result_role != "exception"
+            self.outcome_kind is not GoldOutcomeKind.exception or self.result_role != "exception"
         ):
             raise ValueError("RAISES expectations must describe an exception outcome")
         if self.outcome_kind is GoldOutcomeKind.normative_obligation:
@@ -319,9 +316,7 @@ class DatasetManifest(EvaluationModel):
             if self.sources:
                 raise ValueError("BLOCKED_INPUTS manifests cannot claim reviewed source assets")
             if self.relation_expectations_file is not None:
-                raise ValueError(
-                    "BLOCKED_INPUTS manifests cannot carry Gold relation expectations"
-                )
+                raise ValueError("BLOCKED_INPUTS manifests cannot carry Gold relation expectations")
             if not self.blockers:
                 raise ValueError("BLOCKED_INPUTS requires explicit blocker records")
         else:
@@ -333,12 +328,8 @@ class DatasetManifest(EvaluationModel):
                 raise ValueError("FROZEN datasets cannot retain unresolved blockers")
             if not self.sources:
                 raise ValueError("FROZEN datasets require licensed source records")
-        if (self.relation_expectations_file is None) != (
-            self.relation_expectations_sha256 is None
-        ):
-            raise ValueError(
-                "relation expectation sidecar path and hash must be supplied together"
-            )
+        if (self.relation_expectations_file is None) != (self.relation_expectations_sha256 is None):
+            raise ValueError("relation expectation sidecar path and hash must be supplied together")
         if self.relation_expectations_file is not None:
             if "\\" in self.relation_expectations_file or ":" in self.relation_expectations_file:
                 raise ValueError("relation_expectations_file must use relative POSIX syntax")
@@ -348,9 +339,7 @@ class DatasetManifest(EvaluationModel):
                 or expectation_path.as_posix() != self.relation_expectations_file
                 or any(part in {"", ".", ".."} for part in expectation_path.parts)
             ):
-                raise ValueError(
-                    "relation_expectations_file must remain inside the dataset root"
-                )
+                raise ValueError("relation_expectations_file must remain inside the dataset root")
         if self.cases_file is not None:
             if "\\" in self.cases_file or ":" in self.cases_file:
                 raise ValueError("cases_file must use relative POSIX syntax")
@@ -436,8 +425,7 @@ class RidgePolicyWeights(EvaluationModel):
         if not self.action_sample_counts:
             raise ValueError("a policy artifact must record at least one action family")
         if any(
-            self.action_sample_counts.get(family, 0) < 24
-            for family in self.action_coefficients
+            self.action_sample_counts.get(family, 0) < 24 for family in self.action_coefficients
         ):
             raise ValueError("fitted action families require at least 24 train samples")
         if set(self.action_coefficients) & set(self.prior_action_families):

@@ -123,26 +123,42 @@ class EvaluationProtocol(ProtocolModel):
             raise ValueError("protocol decisions must be recorded with the frozen config")
         if self.metric_plan.retrieval_k != [5, 10, 20]:
             raise ValueError("retrieval K must remain 5, 10, and 20")
-        if set(self.metric_plan.answerability_metrics) != {
-            "unanswerable_refusal_accuracy",
-            "unanswerable_false_citation_rate",
-        } or len(self.metric_plan.answerability_metrics) != 2:
+        if (
+            set(self.metric_plan.answerability_metrics)
+            != {
+                "unanswerable_refusal_accuracy",
+                "unanswerable_false_citation_rate",
+            }
+            or len(self.metric_plan.answerability_metrics) != 2
+        ):
             raise ValueError("protocol must report both no-answer metrics")
-        if set(self.metric_plan.citation_metrics) != {
-            "human_support_precision",
-            "resolvable_citation_validity",
-        } or len(self.metric_plan.citation_metrics) != 2:
+        if (
+            set(self.metric_plan.citation_metrics)
+            != {
+                "human_support_precision",
+                "resolvable_citation_validity",
+            }
+            or len(self.metric_plan.citation_metrics) != 2
+        ):
             raise ValueError("citation support and validity must remain separate")
-        if set(self.metric_plan.multihop_metrics) != {
-            "complete_directional_path_accuracy",
-            "gold_path_coverage",
-        } or len(self.metric_plan.multihop_metrics) != 2:
+        if (
+            set(self.metric_plan.multihop_metrics)
+            != {
+                "complete_directional_path_accuracy",
+                "gold_path_coverage",
+            }
+            or len(self.metric_plan.multihop_metrics) != 2
+        ):
             raise ValueError("protocol must report complete path accuracy and path coverage")
-        if set(self.metric_plan.answer_correctness_scale) != {
-            "incorrect",
-            "partial",
-            "sufficient_and_conflicts_handled",
-        } or len(self.metric_plan.answer_correctness_scale) != 3:
+        if (
+            set(self.metric_plan.answer_correctness_scale)
+            != {
+                "incorrect",
+                "partial",
+                "sufficient_and_conflicts_handled",
+            }
+            or len(self.metric_plan.answer_correctness_scale) != 3
+        ):
             raise ValueError("answer correctness must retain the frozen three-level human scale")
         expected_efficiency_metrics = {
             "total_tokens",
@@ -156,9 +172,10 @@ class EvaluationProtocol(ProtocolModel):
             self.metric_plan.efficiency_metrics
         ) != len(expected_efficiency_metrics):
             raise ValueError("protocol must preserve all frozen cost and latency metrics")
-        if set(self.metric_plan.latency_cache_states) != {"cold", "warm"} or len(
-            self.metric_plan.latency_cache_states
-        ) != 2:
+        if (
+            set(self.metric_plan.latency_cache_states) != {"cold", "warm"}
+            or len(self.metric_plan.latency_cache_states) != 2
+        ):
             raise ValueError("latency must be reported for cold and warm cache states")
         if self.metric_plan.bootstrap_unit != "source_family":
             raise ValueError("confidence intervals must resample by source family")

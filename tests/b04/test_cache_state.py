@@ -99,7 +99,8 @@ async def test_cold_reset_is_repeatable_and_warmup_uses_frozen_sorted_sequence()
 
 
 @pytest.mark.asyncio
-async def test_graph_snapshot_cache_can_be_cleared_and_preheated_but_external_scope_stays_partial() -> None:
+async def test_graph_snapshot_cache_can_be_cleared_and_preheated_but_external_scope_stays_partial(
+) -> None:
     context = _context()
     graph_store = _MemoryGraphStore()
     retriever = GraphRetriever(graph_store, object(), object())

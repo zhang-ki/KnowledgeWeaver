@@ -20,6 +20,8 @@ REQUIRED_DEPENDENCIES: dict[str, str] = {
     "B06": "8a4ede85c363f4cf18e772dd57be9984f265153f",
 }
 MINIMUM_TEST_CASES = 40
+
+
 class SuiteStatus(StrEnum):
     planned = "PLANNED"
     blocked = "BLOCKED"
@@ -140,9 +142,7 @@ def build_formal_matrix(
     """Emit every frozen suite, retaining blocked groups instead of shrinking the matrix."""
     blockers: list[str] = []
     if not dataset.ready:
-        blockers.extend(
-            f"BLOCKED_INPUTS: {item}" for item in dataset.manifest.blockers
-        )
+        blockers.extend(f"BLOCKED_INPUTS: {item}" for item in dataset.manifest.blockers)
         if not dataset.manifest.blockers:
             blockers.append("BLOCKED_INPUTS: the prepared Gold dataset is not FROZEN")
     if (
@@ -159,7 +159,8 @@ def build_formal_matrix(
         dataset.required_relation_ids
     ):
         blockers.append(
-            "BLOCKED_GOLD_MAPPING: semantic expectations do not exactly cover the frozen relation queue"
+            "BLOCKED_GOLD_MAPPING: semantic expectations do not exactly cover the frozen "
+            "relation queue"
         )
 
     if not generation_id or not generation_sha256:
@@ -171,16 +172,21 @@ def build_formal_matrix(
         actual_sha = dependency_commits.get(name)
         if not dependencies_integrated or actual_sha != expected_sha:
             blockers.append(
-                f"BLOCKED_DEPENDENCY: {name} expected {expected_sha}, observed {actual_sha or 'missing'}"
+                f"BLOCKED_DEPENDENCY: {name} expected {expected_sha}, "
+                f"observed {actual_sha or 'missing'}"
             )
     if not provider_ready:
-        blockers.append("BLOCKED_PROVIDER: one or more frozen provider capabilities are unavailable")
+        blockers.append(
+            "BLOCKED_PROVIDER: one or more frozen provider capabilities are unavailable"
+        )
     if not provider_profiles:
         blockers.append("BLOCKED_PROVIDER: no provider profile revisions were recorded")
     if not budget_approved:
         blockers.append("BLOCKED_BUDGET: approved experiment budget is not recorded")
     if not policy_artifact_ready or not policy_artifact_sha256:
-        blockers.append("BLOCKED_POLICY: a frozen train/dev-selected policy artifact is unavailable")
+        blockers.append(
+            "BLOCKED_POLICY: a frozen train/dev-selected policy artifact is unavailable"
+        )
 
     ready = not blockers
     suite_status = SuiteStatus.planned if ready else SuiteStatus.blocked
@@ -263,9 +269,7 @@ def build_formal_matrix(
         required_relation_ids=tuple(sorted(dataset.required_relation_ids)),
         required_relation_ids_sha256=dataset.required_relation_ids_sha256,
         required_relation_queue_sha256=dataset.required_relation_queue_sha256,
-        gold_mapping_mode=(
-            "STRICT_SEMANTIC" if has_semantic_sidecar else "LEGACY_COMPATIBILITY"
-        ),
+        gold_mapping_mode=("STRICT_SEMANTIC" if has_semantic_sidecar else "LEGACY_COMPATIBILITY"),
         dataset_status=dataset.manifest.status.value,
         generation_id=generation_id,
         generation_sha256=generation_sha256,

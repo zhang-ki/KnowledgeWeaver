@@ -9,7 +9,7 @@ KnowledgeWeaver 本地产品由以下组件组成（均仅绑定 `127.0.0.1` 回
   - 向量模型 Qwen3-Embedding-0.6B：`http://127.0.0.1:56338/v1`（alias `kw-acceptance-embedding`）
 - **FastAPI 本地服务 (`kw serve`)**：默认监听 `http://127.0.0.1:8000`（支持 `--port` / `-ApiPort` 指定，如联调验收端口 `18082`），提供 `/healthz`、`/readyz` 及 `/v1/*` 能力。联合运行默认启用 `KW_MULTI_CORPUS=true` 多空间严格隔离（不存在的 `corpus_id` 返回 `404 MISSING_REFERENCE`，绝不回退默认库）。
 - **Streamlit 本地 UI (`kw ui`)** 与 **CLI (`kw`)**：均通过 `KW_API_URL` 调用 FastAPI `/v1/*` 接口（UI 来源导入按钮为 `Ingest` / `Check Job`）。
-- **RabbitMQ 联调桥接 (`kw mq-bridge`)**：与 KnowSphere 通过 `kw-external-v1` 契约联动，处理受控文件同步（`RESOURCE_UPLOADED` → SHA-256 校验 → 暂存 → 自动入库 → 记录 `ks_source_map.json`）以及 fail-closed 知识库范围问答（`PLATFORM_TASK_SUBMITTED` / `TASK_DISPATCHED`）与引用元数据回填。
+- **RabbitMQ 联调桥接 (`kw mq-bridge`)**：与 KnowSphere 通过 `kw-external-v1` 契约联动，处理受控文件同步（`RESOURCE_UPLOADED` → 回传 `RESOURCE_SYNCED`）、GitHub 仓库同步与刷新（`GIT_REPOSITORY_SYNC` / `GIT_REPOSITORY_REFRESH` → 回传 `RESOURCE_SYNCED` / `RESOURCE_SYNC_FAILED`）、资源删除（`RESOURCE_DELETED`）以及 fail-closed 知识库范围问答（`PLATFORM_TASK_SUBMITTED` / `TASK_DISPATCHED`，支持 `kwSourceIds` 合并、13 工具 `toolTraces`、历史版本引用解析与目录类问答）。
 
 > [!NOTE]
 > 当前问答链路统一采用 OpenAI 兼容 Chat Completions 原生 Function Calling（`tools` → `tool_calls` → `role: "tool"`），由模型自主选择检索工具，已移除旧版 `fixed` / `rule` 与 `action_id` JSON 路由；未加载训练后的 SEGR 权重。默认通过云端 API（`deepseek-v4.1-flash`）执行对话与工具调用，向量检索默认使用本地 `Qwen3-Embedding-0.6B`。正式 Gold G3 与研究 Benchmark 评测状态仍为 `DEFERRED` / `BLOCKED`，产品交付状态为 `PRODUCT_READY_WITH_G3_DEFERRED`。
@@ -81,8 +81,17 @@ $py = "D:\agent\KnowledgeWeaver\.venv\Scripts\python.exe"
 & $py -m knowledge_weaver.cli ui --port 8501 --api-url http://127.0.0.1:8000
 & $py -m knowledge_weaver.cli mq-bridge --api-url http://127.0.0.1:8000
 
-# 知识源导入与检索
+# 知识源管理、GitHub 导入与检索分析（完整 13 工具与版本演化指南见 docs/user/AGENT_TOOLS_AND_EVOLUTION.md）
+& $py -m knowledge_weaver.cli sources
 & $py -m knowledge_weaver.cli ingest --path D:\path\to\repo --kind python_repo --display-name "Sample Repo"
+& $py -m knowledge_weaver.cli github-add https://github.com/owner/repository --ref-kind branch --ref main
+& $py -m knowledge_weaver.cli source-refresh <source_id>
+& $py -m knowledge_weaver.cli revisions <source_id>
+& $py -m knowledge_weaver.cli diff <source_id> --detail standard
+& $py -m knowledge_weaver.cli outline --source-id <source_id>
+& $py -m knowledge_weaver.cli read-context --mode parent --evidence-id <evidence_id>
+& $py -m knowledge_weaver.cli grep "HTTP_422"
+& $py -m knowledge_weaver.cli call-graph verify_token --direction both
 & $py -m knowledge_weaver.cli search "authentication token" --channel hybrid --top-k 10
 & $py -m knowledge_weaver.cli investigate "How does token validation work?" --max-steps 6
 & $py -m knowledge_weaver.cli investigation-status <run_id>
@@ -101,10 +110,13 @@ Set-Location D:\codex\1190\KnowledgeWeaver
 ## 5. FastAPI 接口一览
 
 - `GET /healthz`, `GET /readyz`
-- `POST /v1/sources`, `GET /v1/sources`（支持 `?corpus_id=...`）, `DELETE /v1/sources/{source_id}`
+- `POST /v1/sources`, `GET /v1/sources`（支持 `?corpus_id=&kind=&status=&origin_type=`）, `DELETE /v1/sources/{source_id}`
+- `POST /v1/sources/github`, `POST /v1/sources/{source_id}/refresh`（支持 `corpus_id` 校验与 `retry_failed`）
+- `GET /v1/sources/{source_id}/revisions`, `POST /v1/sources/{source_id}/diff`
+- `GET /v1/outline`, `POST /v1/context/read`, `POST /v1/grep`, `GET /v1/call-graph`
 - `POST /v1/ingestions`, `GET /v1/jobs/{job_id}`
 - `POST /v1/retrievals`
 - `POST /v1/investigations`, `GET /v1/investigations/{run_id}`
-- `GET /v1/evidence/{evidence_id}?generation_id=...`
+- `GET /v1/evidence/{evidence_id}?generation_id=...&corpus_id=...&allow_historical=true`
 - `GET /v1/graphs?query=...&max_hops=2&max_edges=200`
 - `GET /v1/experiments`

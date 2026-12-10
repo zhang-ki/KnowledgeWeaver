@@ -54,7 +54,7 @@ def profile() -> OpenAIChatProfile:
 async def test_generation_retries_rate_limit_and_charges_each_attempt() -> None:
     calls = 0
 
-    async def handler(request: httpx.Request) -> httpx.Response:
+    async def handler(_request: httpx.Request) -> httpx.Response:
         nonlocal calls
         calls += 1
         if calls == 1:
@@ -87,7 +87,7 @@ async def test_generation_retries_rate_limit_and_charges_each_attempt() -> None:
 async def test_offline_gate_blocks_before_transport() -> None:
     calls = 0
 
-    async def handler(request: httpx.Request) -> httpx.Response:
+    async def handler(_request: httpx.Request) -> httpx.Response:
         nonlocal calls
         calls += 1
         return httpx.Response(200, json={})
@@ -111,7 +111,7 @@ async def test_offline_gate_blocks_before_transport() -> None:
 async def test_schema_rejection_is_sanitized_and_not_retried() -> None:
     calls = 0
 
-    async def handler(request: httpx.Request) -> httpx.Response:
+    async def handler(_request: httpx.Request) -> httpx.Response:
         nonlocal calls
         calls += 1
         return httpx.Response(200, json={
@@ -141,7 +141,7 @@ async def test_cancellation_settles_reserved_budget() -> None:
     entered = asyncio.Event()
 
     class BlockingTransport:
-        async def post_json(self, *args, **kwargs):
+        async def post_json(self, *_args, **_kwargs):
             entered.set()
             await asyncio.Event().wait()
 
@@ -165,6 +165,7 @@ async def test_cancellation_settles_reserved_budget() -> None:
 async def test_local_qwen_embedding_is_loopback_only_and_budgeted_at_zero_cost() -> None:
     class EmbeddingTransport:
         async def post_json(self, endpoint_url, payload, headers, **kwargs):
+            _ = (headers, kwargs)
             assert endpoint_url == "http://127.0.0.1:8080/v1/embeddings"
             assert payload["input"] == ["query text"]
             return {"model": "qwen-revision", "data": [{"index": 0, "embedding": [3, 4]}]}
@@ -222,14 +223,20 @@ async def test_embedding_fingerprints_preserve_mode_and_share_secret_free_config
 
     assert seen_inputs[:2] == [["query: same text"], ["passage: same text"]]
     assert query_batch.fingerprint != document_batch.fingerprint
-    assert query_batch.fingerprint == "8740fce7cb8045f249b146920f766b61c303409deb738198263f901f15d89b63"
-    assert document_batch.fingerprint == "3808d92eaf771e7c00bf896a4834b780c66ad7149d1a7795ca1c2924ea77c98a"
+    assert (
+        query_batch.fingerprint
+        == "8740fce7cb8045f249b146920f766b61c303409deb738198263f901f15d89b63"
+    )
+    assert (
+        document_batch.fingerprint
+        == "3808d92eaf771e7c00bf896a4834b780c66ad7149d1a7795ca1c2924ea77c98a"
+    )
     assert query_batch.configuration_fingerprint == document_batch.configuration_fingerprint
     assert query_batch.configuration_fingerprint == different_secret_batch.configuration_fingerprint
     assert query_batch.configuration_fingerprint != different_prefix_batch.configuration_fingerprint
 
 
-async def _no_sleep(seconds: float) -> None:
+async def _no_sleep(_seconds: float) -> None:
     return None
 
 @pytest.mark.asyncio
@@ -256,6 +263,7 @@ async def test_profile_driven_reranker_preserves_citations_and_paths() -> None:
 
     class Resolver:
         async def resolve_texts(self, chunk_ids, query_context):
+            _ = query_context
             return {chunk_id: f"text {chunk_id[-1]}" for chunk_id in chunk_ids}
 
     async def handler(request: httpx.Request) -> httpx.Response:

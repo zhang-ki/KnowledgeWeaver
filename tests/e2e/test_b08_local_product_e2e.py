@@ -33,7 +33,8 @@ def test_b08_loopback_http_e2e_roundtrip() -> None:
         base_url = f"http://127.0.0.1:{port}"
         for _ in range(50):
             try:
-                if httpx.get(f"{base_url}/healthz", timeout=0.5, trust_env=False).status_code == 200:
+                resp = httpx.get(f"{base_url}/healthz", timeout=0.5, trust_env=False)
+                if resp.status_code == 200:
                     break
             except httpx.HTTPError:
                 time.sleep(0.1)
@@ -43,12 +44,16 @@ def test_b08_loopback_http_e2e_roundtrip() -> None:
         client = KwApiClient(base_url=base_url)
         try:
             assert client.readyz()["status"] == "ready"
-            src = client.register_source(path="D:/fixtures/repo", kind="python_repo", display_name="Repo")
+            src = client.register_source(
+                path="D:/fixtures/repo", kind="python_repo", display_name="Repo"
+            )
             job = client.submit_ingestion(source_id=src["id"], idempotency_key="e2e-ingest")
             assert client.get_job(job["job_id"])["state"] == "succeeded"
             search = client.retrieve(query="token", channel="hybrid", top_k=5)
             assert len(search["result"]["hits"]) == 1
-            inv = client.submit_investigation(query="How does token validation work?", idempotency_key="e2e-inv")
+            inv = client.submit_investigation(
+                query="How does token validation work?", idempotency_key="e2e-inv"
+            )
             inv_res = client.get_investigation(inv["run_id"])
             assert inv_res["answer"]["status"] == "answered"
             ev_id = inv_res["answer"]["claims"][0]["evidence_ids"][0]

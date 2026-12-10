@@ -86,14 +86,10 @@ def main(argv: list[str] | None = None) -> int:
                 "dev_outcomes_sha256": result.dev_outcomes_sha256,
                 "training_tokens": result.training_observed_tokens,
                 "training_cost_usd": (
-                    str(result.training_cost_usd)
-                    if result.training_cost_usd is not None
-                    else None
+                    str(result.training_cost_usd) if result.training_cost_usd is not None else None
                 ),
                 "training_cost_cny": (
-                    str(result.training_cost_cny)
-                    if result.training_cost_cny is not None
-                    else None
+                    str(result.training_cost_cny) if result.training_cost_cny is not None else None
                 ),
                 "dev_tokens": result.dev_total_tokens,
                 "dev_cost_usd": (

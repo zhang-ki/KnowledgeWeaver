@@ -83,9 +83,7 @@ class OpenAIChatProfile(_Profile):
     @classmethod
     def from_environment(cls, values: Mapping[str, str] | None = None) -> OpenAIChatProfile:
         env = os.environ if values is None else values
-        base_url, model, key = _required(
-            env, "KW_LLM_BASE_URL", "KW_LLM_MODEL", "KW_LLM_API_KEY"
-        )
+        base_url, model, key = _required(env, "KW_LLM_BASE_URL", "KW_LLM_MODEL", "KW_LLM_API_KEY")
         raw_think = env.get("KW_LLM_DISABLE_THINKING", "").strip().casefold()
         disable_thinking: bool | None = None
         if raw_think in {"true", "1"}:
@@ -132,9 +130,7 @@ class OpenAIEmbeddingProfile(_Profile):
         return value.strip()
 
     @classmethod
-    def from_environment(
-        cls, values: Mapping[str, str] | None = None
-    ) -> OpenAIEmbeddingProfile:
+    def from_environment(cls, values: Mapping[str, str] | None = None) -> OpenAIEmbeddingProfile:
         env = os.environ if values is None else values
         endpoint, model, key = _required(
             env,

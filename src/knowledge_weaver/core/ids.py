@@ -32,7 +32,10 @@ def sha256_text(value: str) -> str:
 
 
 def source_version_id(source_id: str, manifest_hash: str) -> str:
-    return deterministic_id("source_version", {"source_id": source_id, "manifest_hash": manifest_hash})
+    return deterministic_id(
+        "source_version",
+        {"source_id": source_id, "manifest_hash": manifest_hash},
+    )
 
 
 def document_id(source_id: str, relative_path: str, raw_hash: str, parser_fingerprint: str) -> str:

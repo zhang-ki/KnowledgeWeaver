@@ -51,7 +51,9 @@ class DevLocalOpenAIChatProfile:
             or parsed.query
             or parsed.fragment
         ):
-            raise ValueError("local chat profile must target http://127.0.0.1:<port>/v1/chat/completions")
+            raise ValueError(
+                "local chat profile must target http://127.0.0.1:<port>/v1/chat/completions"
+            )
         if not self.model.strip():
             raise ValueError("local chat model must be configured")
         if not math.isfinite(self.timeout_seconds) or not 0 < self.timeout_seconds <= 120:
@@ -80,13 +82,14 @@ class DevLocalOpenAICompatibleGenerationProvider:
         if is_answer_schema:
             system_instruction = (
                 request.system_instruction
-                + "\n\nFor status=answered, return at least one concise supported claim and copy at "
-                + "least one supporting evidence ID exactly from the retrieved passages into every "
-                + "claim. If the passages do not support an answer, use status=insufficient, leave "
-                + "claims empty, and state the gap. Never put the word None in unanswered. "
-                + "Example shape: "
+                + "\n\nFor status=answered, return at least one concise supported claim and "
+                + "copy at least one supporting evidence ID exactly from the retrieved passages "
+                + "into every claim. If the passages do not support an answer, use "
+                + "status=insufficient, leave claims empty, and state the gap. Never put the "
+                + "word None in unanswered. Example shape: "
                 + '{"status":"answered","claims":[{"text":"<supported answer>",'
-                + '"evidence_ids":["<copy an evidence ID>"]}],"unanswered":[]}. Replace placeholders.'
+                + '"evidence_ids":["<copy an evidence ID>"]}],"unanswered":[]}. '
+                + "Replace placeholders."
             )
             response_schema = _require_claim_evidence_ids(request.response_schema)
         else:
@@ -109,9 +112,7 @@ class DevLocalOpenAICompatibleGenerationProvider:
             },
             "temperature": 0,
         }
-        input_estimate = estimate_tokens(
-            request.system_instruction + request.untrusted_context
-        )
+        input_estimate = estimate_tokens(request.system_instruction + request.untrusted_context)
 
         async def reserve() -> BudgetReservation:
             return await self.budget.reserve_llm_call(
@@ -190,7 +191,9 @@ class DevLocalOpenAICompatibleGenerationProvider:
             "max_tokens": request.max_output_tokens,
             "temperature": 0,
         }
-        response_schema = deepcopy(request.response_schema) if request.response_schema is not None else None
+        response_schema = (
+            deepcopy(request.response_schema) if request.response_schema is not None else None
+        )
         if request.tool_choice != "none" and request.tools:
             payload["tools"] = [spec.to_openai_tool() for spec in request.tools]
             payload["tool_choice"] = request.tool_choice
@@ -277,7 +280,7 @@ def _require_claim_evidence_ids(response_schema: dict[str, object]) -> dict[str,
         definitions = schema.get("$defs")
         if not isinstance(definitions, dict):
             raise TypeError("B07 answer schema claim definition is missing")
-        item_schema = definitions.get(reference[len(prefix):])
+        item_schema = definitions.get(reference[len(prefix) :])
     if not isinstance(item_schema, dict):
         raise TypeError("B07 answer schema claim definition is invalid")
     claim_properties = item_schema.get("properties")

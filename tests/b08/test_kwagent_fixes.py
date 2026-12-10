@@ -1,4 +1,4 @@
-"""Targeted regression tests for kwagent / provider / index fixes exposed on DashScope DeepSeek Flash."""
+"""Targeted regressions for kwagent/provider/index fixes exposed on DashScope DeepSeek Flash."""
 
 from __future__ import annotations
 
@@ -212,13 +212,29 @@ def test_symbol_and_entity_index_match_qualified_suffix_and_nl_queries() -> None
             corpus,
             generation,
             [
-                {"chunk_id": chunk_validate, "source_id": source_py, "name": "py_mod.pipeline.validate_prefix"},
-                {"chunk_id": chunk_badge, "source_id": source_py, "name": "py_mod.pipeline.issue_badge"},
-                {"chunk_id": chunk_other, "source_id": source_other, "name": "other.validate_prefix"},
+                {
+                    "chunk_id": chunk_validate,
+                    "source_id": source_py,
+                    "name": "py_mod.pipeline.validate_prefix",
+                },
+                {
+                    "chunk_id": chunk_badge,
+                    "source_id": source_py,
+                    "name": "py_mod.pipeline.issue_badge",
+                },
+                {
+                    "chunk_id": chunk_other,
+                    "source_id": source_other,
+                    "name": "other.validate_prefix",
+                },
             ],
         )
         exact_suffix = _run_pure_async(
-            symbol.search(IndexQuery(channel=IndexChannel.symbol, context=ctx_py, text="validate_prefix", top_k=5))
+            symbol.search(
+                IndexQuery(
+                    channel=IndexChannel.symbol, context=ctx_py, text="validate_prefix", top_k=5
+                )
+            )
         )
         assert [item.chunk_id for item in exact_suffix] == [chunk_validate]
 
@@ -289,7 +305,15 @@ async def test_agent_rejects_non_tool_provider_and_records_channel_fault_in_tool
         is_leaf=True,
         text=text,
         text_hash=sha256_text(text),
-        spans=[ChunkSpan(chunk_start=0, chunk_end=len(text), document_start=0, document_end=len(text), locator=locator)],
+        spans=[
+            ChunkSpan(
+                chunk_start=0,
+                chunk_end=len(text),
+                document_start=0,
+                document_end=len(text),
+                locator=locator,
+            )
+        ],
         structure_type="paragraph",
         chunker_fingerprint="b08-fixture-v1",
     )
@@ -310,7 +334,9 @@ async def test_agent_rejects_non_tool_provider_and_records_channel_fault_in_tool
         async def get_evidence(self, ids: list[str], _context: QueryContext) -> list[Evidence]:
             return [evidence] if evidence.id in ids else []
 
-        async def get_chunk_evidence(self, ids: list[str], _context: QueryContext) -> list[Evidence]:
+        async def get_chunk_evidence(
+            self, ids: list[str], _context: QueryContext
+        ) -> list[Evidence]:
             return [evidence] if chunk_id in ids else []
 
         async def validate_citations(self, ids: list[str], _context: QueryContext) -> CitationCheck:
@@ -323,10 +349,20 @@ async def test_agent_rejects_non_tool_provider_and_records_channel_fault_in_tool
 
         async def retrieve(self, query: RetrievalQuery) -> RetrievalResult:
             if self.fail:
-                raise ProviderUnavailable("dense channel offline", category="network_error", retryable=True)
+                raise ProviderUnavailable(
+                    "dense channel offline", category="network_error", retryable=True
+                )
             return RetrievalResult(
                 context=query.context,
-                hits=[RetrievalHit(chunk_id=chunk_id, evidence_ids=[evidence.id], score=1.0, channel=self.channel, rank=1)],
+                hits=[
+                    RetrievalHit(
+                        chunk_id=chunk_id,
+                        evidence_ids=[evidence.id],
+                        score=1.0,
+                        channel=self.channel,
+                        rank=1,
+                    )
+                ],
                 usage=Usage(tool_calls=1, count_kind=CountKind.exact),
             )
 
@@ -345,7 +381,11 @@ async def test_agent_rejects_non_tool_provider_and_records_channel_fault_in_tool
             id=query_id,
             text="What does validate_prefix check?",
             context=context,
-            subquestions=[SubQuestion(id=deterministic_id("b08_sq", "1"), text="What does validate_prefix check?")],
+            subquestions=[
+                SubQuestion(
+                    id=deterministic_id("b08_sq", "1"), text="What does validate_prefix check?"
+                )
+            ],
         ),
         context=context,
         budget=Budget(
@@ -379,14 +419,31 @@ async def test_agent_rejects_non_tool_provider_and_records_channel_fault_in_tool
         async def generate_tool_turn(self, req: ToolChatRequest) -> ToolChatResult:
             self.turn += 1
             if self.turn == 1:
-                tc = ToolCall(id="call_dense_1", name="dense", arguments_raw='{"query":"validate_prefix"}', arguments={"query": "validate_prefix"})
+                tc = ToolCall(
+                    id="call_dense_1",
+                    name="dense",
+                    arguments_raw='{"query":"validate_prefix"}',
+                    arguments={"query": "validate_prefix"},
+                )
                 return ToolChatResult(
                     tool_calls=[tc],
                     content="",
                     parsed_json=None,
-                    assistant_message={"role": "assistant", "content": "", "tool_calls": [{"id": tc.id, "type": "function", "function": {"name": tc.name, "arguments": tc.arguments_raw}}]},
+                    assistant_message={
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "id": tc.id,
+                                "type": "function",
+                                "function": {"name": tc.name, "arguments": tc.arguments_raw},
+                            }
+                        ],
+                    },
                     finish_reason="tool_calls",
-                    usage=ModelTokenUsage(input_tokens=12, output_tokens=6, count_kind=CountKind.exact),
+                    usage=ModelTokenUsage(
+                        input_tokens=12, output_tokens=6, count_kind=CountKind.exact
+                    ),
                     provider_request_id="r1",
                     model="fixture",
                     revision="1",
@@ -394,21 +451,44 @@ async def test_agent_rejects_non_tool_provider_and_records_channel_fault_in_tool
             if self.turn == 2:
                 assert req.messages[-1]["role"] == "tool"
                 assert req.messages[-1]["tool_call_id"] == "call_dense_1"
-                tc = ToolCall(id="call_bm25_2", name="bm25", arguments_raw='{"query":"validate_prefix"}', arguments={"query": "validate_prefix"})
+                tc = ToolCall(
+                    id="call_bm25_2",
+                    name="bm25",
+                    arguments_raw='{"query":"validate_prefix"}',
+                    arguments={"query": "validate_prefix"},
+                )
                 return ToolChatResult(
                     tool_calls=[tc],
                     content="",
                     parsed_json=None,
-                    assistant_message={"role": "assistant", "content": "", "tool_calls": [{"id": tc.id, "type": "function", "function": {"name": tc.name, "arguments": tc.arguments_raw}}]},
+                    assistant_message={
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "id": tc.id,
+                                "type": "function",
+                                "function": {"name": tc.name, "arguments": tc.arguments_raw},
+                            }
+                        ],
+                    },
                     finish_reason="tool_calls",
-                    usage=ModelTokenUsage(input_tokens=16, output_tokens=6, count_kind=CountKind.exact),
+                    usage=ModelTokenUsage(
+                        input_tokens=16, output_tokens=6, count_kind=CountKind.exact
+                    ),
                     provider_request_id="r2",
                     model="fixture",
                     revision="1",
                 )
             final = {
                 "status": "answered",
-                "claims": [{"text": "validate_prefix checks prefix kw_.", "evidence_ids": [evidence.id], "relation_ids": []}],
+                "claims": [
+                    {
+                        "text": "validate_prefix checks prefix kw_.",
+                        "evidence_ids": [evidence.id],
+                        "relation_ids": [],
+                    }
+                ],
                 "unanswered": [],
             }
             return ToolChatResult(
@@ -417,14 +497,19 @@ async def test_agent_rejects_non_tool_provider_and_records_channel_fault_in_tool
                 parsed_json=final,
                 assistant_message={"role": "assistant", "content": json.dumps(final)},
                 finish_reason="stop",
-                usage=ModelTokenUsage(input_tokens=20, output_tokens=12, count_kind=CountKind.exact),
+                usage=ModelTokenUsage(
+                    input_tokens=20, output_tokens=12, count_kind=CountKind.exact
+                ),
                 provider_request_id="r3",
                 model="fixture",
                 revision="1",
             )
 
     trace_entries: list[dict[str, Any]] = []
-    retrievers = {name: _Retriever(name, fail=(name == "dense")) for name in ("bm25", "dense", "symbol", "entity", "graph")}
+    retrievers = {
+        name: _Retriever(name, fail=(name == "dense"))
+        for name in ("bm25", "dense", "symbol", "entity", "graph")
+    }
     service = AgentServiceImpl(
         _Store(),
         retrievers,
@@ -436,7 +521,8 @@ async def test_agent_rejects_non_tool_provider_and_records_channel_fault_in_tool
     obs_errors = [
         entry["observation"]["error"]
         for entry in trace_entries
-        if isinstance(entry.get("observation"), dict) and entry["observation"].get("error") is not None
+        if isinstance(entry.get("observation"), dict)
+        and entry["observation"].get("error") is not None
     ]
     assert obs_errors == [ErrorCode.PROVIDER_UNAVAILABLE.value]
 
@@ -477,12 +563,16 @@ def test_structured_verifier_budget_and_reason_enum() -> None:
             subquestions=[SubQuestion(id=deterministic_id("b08_vsq", "1"), text="hello?")],
         )
         verifier = StructuredEvidenceVerifier(_fake_generate)
-        await verifier.evaluate(VerifyRequest(query=query, facets=query.subquestions, evidence=[ev], paths=[]))
+        await verifier.evaluate(
+            VerifyRequest(query=query, facets=query.subquestions, evidence=[ev], paths=[])
+        )
 
     asyncio.run(_run())
     assert len(captured) == 1
     assert captured[0].max_output_tokens >= 1024
-    reason_prop = captured[0].response_schema["properties"]["rows"]["items"]["properties"]["reason_code"]
+    reason_prop = captured[0].response_schema["properties"]["rows"]["items"]["properties"][
+        "reason_code"
+    ]
     assert reason_prop["enum"] == ["supports", "partial", "unsupported", "contradicts", "unrelated"]
 
 
@@ -616,13 +706,17 @@ def test_contextual_query_guard_blocks_noise_and_resolves_summary_vs_recent() ->
 
     # 1. Noise query must NEVER inherit prior topic (TC-21)
     assert (
-        _fallback_contextual_query("111", conversation_summary=summary, conversation_history=history)
+        _fallback_contextual_query(
+            "111", conversation_summary=summary, conversation_history=history
+        )
         == "111"
     )
     # 2. Standalone query naming its own topic must NEVER be polluted by OSPF
     standalone = "这份笔记中，DHCP 会向主机提供哪些网络配置参数？"
     assert (
-        _fallback_contextual_query(standalone, conversation_summary=summary, conversation_history=history)
+        _fallback_contextual_query(
+            standalone, conversation_summary=summary, conversation_history=history
+        )
         == standalone
     )
     # 3. Early-turn recall must resolve from conversation_summary instead of recent OSPF (TC-22)
@@ -686,19 +780,44 @@ def test_final_answer_includes_step2_dense_evidence_beyond_first_10_bm25_hits() 
             is_leaf=True,
             text=text,
             text_hash=sha256_text(text),
-            spans=[ChunkSpan(chunk_start=0, chunk_end=len(text), document_start=0, document_end=len(text), locator=loc)],
+            spans=[
+                ChunkSpan(
+                    chunk_start=0,
+                    chunk_end=len(text),
+                    document_start=0,
+                    document_end=len(text),
+                    locator=loc,
+                )
+            ],
             structure_type="code",
             chunker_fingerprint="b08-fixture-v1",
         )
         ev_map[eid] = Evidence(
-            id=eid, chunk_id=cid, start=0, end=len(text), quote=text, locator=loc, provenance_id=prov_id
+            id=eid,
+            chunk_id=cid,
+            start=0,
+            end=len(text),
+            quote=text,
+            locator=loc,
+            provenance_id=prov_id,
         )
-        bm25_hits.append(RetrievalHit(chunk_id=cid, channel="bm25", score=1.0 - idx * 0.01, rank=idx + 1, evidence_ids=[eid]))
+        bm25_hits.append(
+            RetrievalHit(
+                chunk_id=cid,
+                channel="bm25",
+                score=1.0 - idx * 0.01,
+                rank=idx + 1,
+                evidence_ids=[eid],
+            )
+        )
 
     # Step 2 dense hit #11: actual Conv2d.backward implementation!
     dense_cid = deterministic_id("b08_s2_dense_ch", "backward")
     dense_eid = deterministic_id("b08_s2_dense_ev", "backward")
-    dense_text = "def backward(self, gys): return conv2d_backward_input_array(gys, W), conv2d_backward_weight(gys, x)"
+    dense_text = (
+        "def backward(self, gys): return conv2d_backward_input_array(gys, W), "
+        "conv2d_backward_weight(gys, x)"
+    )
     dense_loc = PythonLocator(path="functions.py", line_start=1255, line_end=1294)
     chunks_map[dense_cid] = Chunk(
         id=dense_cid,
@@ -706,14 +825,32 @@ def test_final_answer_includes_step2_dense_evidence_beyond_first_10_bm25_hits() 
         is_leaf=True,
         text=dense_text,
         text_hash=sha256_text(dense_text),
-        spans=[ChunkSpan(chunk_start=0, chunk_end=len(dense_text), document_start=0, document_end=len(dense_text), locator=dense_loc)],
+        spans=[
+            ChunkSpan(
+                chunk_start=0,
+                chunk_end=len(dense_text),
+                document_start=0,
+                document_end=len(dense_text),
+                locator=dense_loc,
+            )
+        ],
         structure_type="code",
         chunker_fingerprint="b08-fixture-v1",
     )
     ev_map[dense_eid] = Evidence(
-        id=dense_eid, chunk_id=dense_cid, start=0, end=len(dense_text), quote=dense_text, locator=dense_loc, provenance_id=prov_id
+        id=dense_eid,
+        chunk_id=dense_cid,
+        start=0,
+        end=len(dense_text),
+        quote=dense_text,
+        locator=dense_loc,
+        provenance_id=prov_id,
     )
-    dense_hits = [RetrievalHit(chunk_id=dense_cid, channel="dense", score=0.95, rank=1, evidence_ids=[dense_eid])]
+    dense_hits = [
+        RetrievalHit(
+            chunk_id=dense_cid, channel="dense", score=0.95, rank=1, evidence_ids=[dense_eid]
+        )
+    ]
 
     class _FakeStore:
         async def get_evidence(self, ids: list[str], ctx: QueryContext) -> list[Evidence]:
@@ -733,7 +870,14 @@ def test_final_answer_includes_step2_dense_evidence_beyond_first_10_bm25_hits() 
             self._hits = hits
 
         async def retrieve(self, q: Any) -> RetrievalResult:
-            return RetrievalResult(context=q.context, hits=self._hits, paths=[], warnings=[], partial=False, usage=Usage(tool_calls=1, count_kind=CountKind.exact))
+            return RetrievalResult(
+                context=q.context,
+                hits=self._hits,
+                paths=[],
+                warnings=[],
+                partial=False,
+                usage=Usage(tool_calls=1, count_kind=CountKind.exact),
+            )
 
     offered_in_tool_messages: list[str] = []
 
@@ -756,27 +900,61 @@ def test_final_answer_includes_step2_dense_evidence_beyond_first_10_bm25_hits() 
                         p["evidence_id"] for p in body.get("passages", [])
                     )
             if self.turn == 1:
-                tc = ToolCall(id="tc-bm25", name="bm25", arguments_raw='{"query":"Conv2d backward","top_k":10}', arguments={"query": "Conv2d backward", "top_k": 10})
+                tc = ToolCall(
+                    id="tc-bm25",
+                    name="bm25",
+                    arguments_raw='{"query":"Conv2d backward","top_k":10}',
+                    arguments={"query": "Conv2d backward", "top_k": 10},
+                )
                 return ToolChatResult(
                     tool_calls=[tc],
                     content="",
                     parsed_json=None,
-                    assistant_message={"role": "assistant", "content": "", "tool_calls": [{"id": tc.id, "type": "function", "function": {"name": tc.name, "arguments": tc.arguments_raw}}]},
+                    assistant_message={
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "id": tc.id,
+                                "type": "function",
+                                "function": {"name": tc.name, "arguments": tc.arguments_raw},
+                            }
+                        ],
+                    },
                     finish_reason="tool_calls",
-                    usage=ModelTokenUsage(input_tokens=40, output_tokens=12, count_kind=CountKind.exact),
+                    usage=ModelTokenUsage(
+                        input_tokens=40, output_tokens=12, count_kind=CountKind.exact
+                    ),
                     provider_request_id="t1",
                     model="fixture",
                     revision="1",
                 )
             if self.turn == 2:
-                tc = ToolCall(id="tc-dense", name="dense", arguments_raw='{"query":"Conv2d.backward input weight gradient","top_k":5}', arguments={"query": "Conv2d.backward input weight gradient", "top_k": 5})
+                tc = ToolCall(
+                    id="tc-dense",
+                    name="dense",
+                    arguments_raw='{"query":"Conv2d.backward input weight gradient","top_k":5}',
+                    arguments={"query": "Conv2d.backward input weight gradient", "top_k": 5},
+                )
                 return ToolChatResult(
                     tool_calls=[tc],
                     content="",
                     parsed_json=None,
-                    assistant_message={"role": "assistant", "content": "", "tool_calls": [{"id": tc.id, "type": "function", "function": {"name": tc.name, "arguments": tc.arguments_raw}}]},
+                    assistant_message={
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "id": tc.id,
+                                "type": "function",
+                                "function": {"name": tc.name, "arguments": tc.arguments_raw},
+                            }
+                        ],
+                    },
                     finish_reason="tool_calls",
-                    usage=ModelTokenUsage(input_tokens=60, output_tokens=12, count_kind=CountKind.exact),
+                    usage=ModelTokenUsage(
+                        input_tokens=60, output_tokens=12, count_kind=CountKind.exact
+                    ),
                     provider_request_id="t2",
                     model="fixture",
                     revision="1",
@@ -785,7 +963,10 @@ def test_final_answer_includes_step2_dense_evidence_beyond_first_10_bm25_hits() 
                 "status": "answered",
                 "claims": [
                     {
-                        "text": "Conv2d.backward computes input and weight gradients via conv2d_backward_input_array and conv2d_backward_weight.",
+                        "text": (
+                            "Conv2d.backward computes input and weight gradients via "
+                            "conv2d_backward_input_array and conv2d_backward_weight."
+                        ),
                         "evidence_ids": [dense_eid],
                         "relation_ids": [],
                     }
@@ -798,7 +979,9 @@ def test_final_answer_includes_step2_dense_evidence_beyond_first_10_bm25_hits() 
                 parsed_json=final,
                 assistant_message={"role": "assistant", "content": json.dumps(final)},
                 finish_reason="stop",
-                usage=ModelTokenUsage(input_tokens=100, output_tokens=40, count_kind=CountKind.exact),
+                usage=ModelTokenUsage(
+                    input_tokens=100, output_tokens=40, count_kind=CountKind.exact
+                ),
                 provider_request_id="t3",
                 model="fixture",
                 revision="1",
@@ -819,14 +1002,30 @@ def test_final_answer_includes_step2_dense_evidence_beyond_first_10_bm25_hits() 
         id=deterministic_id("b08_s2_q", "1"),
         text="它的反向传播具体是怎么算的？",
         context=context,
-        subquestions=[SubQuestion(id=deterministic_id("b08_s2_sq", "1"), text="Conv2d backward 反向传播具体是如何计算的")],
+        subquestions=[
+            SubQuestion(
+                id=deterministic_id("b08_s2_sq", "1"),
+                text="Conv2d backward 反向传播具体是如何计算的",
+            )
+        ],
     )
     req = InvestigationRequest(
         query=query,
         context=context,
-        budget=Budget(deadline_utc=context.deadline_utc, max_steps=4, max_tool_calls=12, max_llm_calls=8, max_total_tokens=20_000),
+        budget=Budget(
+            deadline_utc=context.deadline_utc,
+            max_steps=4,
+            max_tool_calls=12,
+            max_llm_calls=8,
+            max_total_tokens=20_000,
+        ),
         policy=PolicyKind.llm,
-        features={"enable_expansion": False, "enable_reranker": False, "enable_sufficiency_stop": True, "enable_dynamic_stop": True},
+        features={
+            "enable_expansion": False,
+            "enable_reranker": False,
+            "enable_sufficiency_stop": True,
+            "enable_dynamic_stop": True,
+        },
     )
     answer = asyncio.run(service.investigate(req))
     assert dense_eid in offered_in_tool_messages
@@ -835,7 +1034,9 @@ def test_final_answer_includes_step2_dense_evidence_beyond_first_10_bm25_hits() 
     assert answer.claims[0].evidence_ids == [dense_eid]
 
 
-def test_symbol_index_ranks_class_lifecycle_and_qualified_method_above_siblings(tmp_path: Any) -> None:
+def test_symbol_index_ranks_class_lifecycle_and_qualified_method_above_siblings(
+    tmp_path: Any,
+) -> None:
     from knowledge_weaver.indexing.symbol import SymbolIndex
     from knowledge_weaver.models import IndexChannel, IndexQuery
 
@@ -866,15 +1067,25 @@ def test_symbol_index_ranks_class_lifecycle_and_qualified_method_above_siblings(
             {"source_id": src_id, "chunk_id": ch_init, "name": "functions.Conv2d.__init__"},
             {"source_id": src_id, "chunk_id": ch_fwd, "name": "functions.Conv2d.forward"},
             {"source_id": src_id, "chunk_id": ch_bwd, "name": "functions.Conv2d.backward"},
-            {"source_id": src_id, "chunk_id": ch_win_bwd, "name": "functions.Conv2d.winograd_conv2d_backward"},
+            {
+                "source_id": src_id,
+                "chunk_id": ch_win_bwd,
+                "name": "functions.Conv2d.winograd_conv2d_backward",
+            },
             {"source_id": src_id, "chunk_id": ch_deconv_bwd, "name": "functions.Deconv2d.backward"},
-            {"source_id": src_id, "chunk_id": ch_fused_bwd, "name": "functions.FusedConvReLU.backward"},
+            {
+                "source_id": src_id,
+                "chunk_id": ch_fused_bwd,
+                "name": "functions.FusedConvReLU.backward",
+            },
         ],
     )
 
     # 1. Overview query retrieves Conv2d.__init__, Conv2d.forward, and Conv2d.backward
     overview = asyncio.run(
-        index.search(IndexQuery(context=ctx, text="讲解Conv2d", channel=IndexChannel.symbol, top_k=6))
+        index.search(
+            IndexQuery(context=ctx, text="讲解Conv2d", channel=IndexChannel.symbol, top_k=6)
+        )
     )
     overview_ids = [item.chunk_id for item in overview]
     assert {ch_init, ch_fwd, ch_bwd} <= set(overview_ids)
@@ -894,7 +1105,10 @@ def test_symbol_index_ranks_class_lifecycle_and_qualified_method_above_siblings(
     )
     assert bwd_dotted[0].chunk_id == ch_bwd
     assert bwd_dotted[0].raw_score >= 2.8
-    assert all(item.chunk_id not in {ch_deconv_bwd, ch_fused_bwd} or item.raw_score < 1.0 for item in bwd_dotted)
+    assert all(
+        item.chunk_id not in {ch_deconv_bwd, ch_fused_bwd} or item.raw_score < 1.0
+        for item in bwd_dotted
+    )
 
     # 3. Space-separated follow-up also ranks Conv2d.backward #1 above sibling operators
     bwd_spaced = asyncio.run(

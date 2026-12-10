@@ -45,9 +45,11 @@ def _registry_inputs():
 
 class _AgentServiceStub:
     async def investigate(self, request):
+        _ = request
         raise AssertionError("registry construction must not call AgentService")
 
     async def investigate_with_trace(self, request, execution_profile):
+        _ = (request, execution_profile)
         raise AssertionError("registry construction must not call AgentService")
 
 

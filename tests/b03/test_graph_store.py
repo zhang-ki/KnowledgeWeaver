@@ -110,9 +110,24 @@ class GraphSession:
             locator=locator_b,
             provenance_id=self.provenance_b,
         )
-        mention_a = Mention(id=self.mention_a, entity_id=self.entity_a, evidence_id=self.evidence_a, surface_form="A")
-        mention_b = Mention(id=self.mention_b, entity_id=self.entity_b, evidence_id=self.evidence_b, surface_form="B")
-        old_mention = Mention(id=self.old_mention, entity_id=self.entity_a, evidence_id=self.evidence_a, surface_form="A (old generation)")
+        mention_a = Mention(
+            id=self.mention_a,
+            entity_id=self.entity_a,
+            evidence_id=self.evidence_a,
+            surface_form="A",
+        )
+        mention_b = Mention(
+            id=self.mention_b,
+            entity_id=self.entity_b,
+            evidence_id=self.evidence_b,
+            surface_form="B",
+        )
+        old_mention = Mention(
+            id=self.old_mention,
+            entity_id=self.entity_a,
+            evidence_id=self.evidence_a,
+            surface_form="A (old generation)",
+        )
         relation_cross_source = Relation(
             id=self.relation_cross_source,
             subject_id=self.entity_a,
@@ -137,21 +152,55 @@ class GraphSession:
                 SimpleNamespace(id=self.entity_b, payload=entity_b.model_dump(mode="json")),
             ],
             MentionRow: [
-                SimpleNamespace(id=self.mention_a, entity_id=self.entity_a, evidence_id=self.evidence_a, payload=mention_a.model_dump(mode="json")),
-                SimpleNamespace(id=self.mention_b, entity_id=self.entity_b, evidence_id=self.evidence_b, payload=mention_b.model_dump(mode="json")),
-                SimpleNamespace(id=self.old_mention, entity_id=self.entity_a, evidence_id=self.evidence_a, payload=old_mention.model_dump(mode="json")),
+                SimpleNamespace(
+                    id=self.mention_a,
+                    entity_id=self.entity_a,
+                    evidence_id=self.evidence_a,
+                    payload=mention_a.model_dump(mode="json"),
+                ),
+                SimpleNamespace(
+                    id=self.mention_b,
+                    entity_id=self.entity_b,
+                    evidence_id=self.evidence_b,
+                    payload=mention_b.model_dump(mode="json"),
+                ),
+                SimpleNamespace(
+                    id=self.old_mention,
+                    entity_id=self.entity_a,
+                    evidence_id=self.evidence_a,
+                    payload=old_mention.model_dump(mode="json"),
+                ),
             ],
             RelationRow: [
-                SimpleNamespace(id=self.relation_cross_source, payload=relation_cross_source.model_dump(mode="json")),
-                SimpleNamespace(id=self.relation_outside_generation, payload=relation_outside_generation.model_dump(mode="json")),
+                SimpleNamespace(
+                    id=self.relation_cross_source,
+                    payload=relation_cross_source.model_dump(mode="json"),
+                ),
+                SimpleNamespace(
+                    id=self.relation_outside_generation,
+                    payload=relation_outside_generation.model_dump(mode="json"),
+                ),
             ],
             RelationEvidenceRow: [
-                SimpleNamespace(relation_id=self.relation_cross_source, evidence_id=self.evidence_b),
-                SimpleNamespace(relation_id=self.relation_outside_generation, evidence_id=self.evidence_outside),
+                SimpleNamespace(
+                    relation_id=self.relation_cross_source, evidence_id=self.evidence_b
+                ),
+                SimpleNamespace(
+                    relation_id=self.relation_outside_generation,
+                    evidence_id=self.evidence_outside,
+                ),
             ],
             EvidenceRow: [
-                SimpleNamespace(id=self.evidence_a, chunk_id=self.chunk_a, payload=evidence_a.model_dump(mode="json")),
-                SimpleNamespace(id=self.evidence_b, chunk_id=self.chunk_b, payload=evidence_b.model_dump(mode="json")),
+                SimpleNamespace(
+                    id=self.evidence_a,
+                    chunk_id=self.chunk_a,
+                    payload=evidence_a.model_dump(mode="json"),
+                ),
+                SimpleNamespace(
+                    id=self.evidence_b,
+                    chunk_id=self.chunk_b,
+                    payload=evidence_b.model_dump(mode="json"),
+                ),
             ],
             ChunkRow: [
                 SimpleNamespace(id=self.chunk_a, document_id=self.document_a),

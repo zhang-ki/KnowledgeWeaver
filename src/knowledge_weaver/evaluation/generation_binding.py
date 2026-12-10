@@ -33,9 +33,7 @@ class VerifiedGeneration:
         return self.generation.id
 
 
-def valid_generation_binding(
-    generation_id: str | None, generation_sha256: str | None
-) -> bool:
+def valid_generation_binding(generation_id: str | None, generation_sha256: str | None) -> bool:
     return bool(
         generation_id
         and _UUID_TEXT.fullmatch(generation_id)
@@ -63,8 +61,7 @@ def verify_generation_manifest(
 
     source_version_ids = generation.source_version_ids
     if any(
-        not isinstance(source_version_id, str)
-        or not _UUID_TEXT.fullmatch(source_version_id)
+        not isinstance(source_version_id, str) or not _UUID_TEXT.fullmatch(source_version_id)
         for source_version_id in source_version_ids
     ):
         raise GenerationBindingError("persisted source-version ID is not UUIDText")
@@ -87,20 +84,19 @@ def verify_generation_manifest(
     }
     if observed_member_ids is not None:
         observed_source_versions = observed_member_ids.get("source_version")
-        if (
-            observed_source_versions is not None
-            and sorted(observed_source_versions) != sorted(source_version_ids)
+        if observed_source_versions is not None and sorted(observed_source_versions) != sorted(
+            source_version_ids
         ):
             raise GenerationBindingError(
                 "observed source-version membership differs from persisted Generation"
             )
-        visible_members.update(
-            {kind: list(ids) for kind, ids in observed_member_ids.items()}
-        )
+        visible_members.update({kind: list(ids) for kind, ids in observed_member_ids.items()})
         visible_members["source_version"] = source_version_ids
     for kind, ids in visible_members.items():
         if member_hashes.get(kind) != _member_sha256(ids):
-            raise GenerationBindingError("persisted Generation membership does not match its manifest")
+            raise GenerationBindingError(
+                "persisted Generation membership does not match its manifest"
+            )
 
     payload = {
         "source_version_ids": source_version_ids,
@@ -126,7 +122,9 @@ async def resolve_generation(
     try:
         generation = await lookup.generation(generation_id)
     except Exception:  # noqa: BLE001 - persistence lookup failures must fail closed.
-        raise GenerationBindingError("requested Generation does not exist or could not be read") from None
+        raise GenerationBindingError(
+            "requested Generation does not exist or could not be read"
+        ) from None
     if not isinstance(generation, Generation):
         raise GenerationBindingError("persisted Generation record has an invalid model")
     if generation.id != generation_id:

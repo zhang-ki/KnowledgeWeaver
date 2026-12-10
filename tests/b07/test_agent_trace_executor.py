@@ -45,6 +45,7 @@ class _AgentServiceSpy:
         self.trace_sources = trace_sources
 
     async def investigate(self, request):
+        _ = request
         raise AssertionError("B07 trace adapter must use the additive trace port")
 
     async def investigate_with_trace(self, request, execution_profile):
@@ -59,7 +60,9 @@ class _AgentServiceSpy:
         )
         answer = Answer(
             id=deterministic_id("b07_trace_answer", request.context.request_id),
-            investigation_id=deterministic_id("b07_trace_investigation", request.context.request_id),
+            investigation_id=deterministic_id(
+                "b07_trace_investigation", request.context.request_id
+            ),
             context=request.context,
             status="insufficient",
             claims=[],
@@ -328,7 +331,8 @@ async def test_agent_adapter_fails_closed_on_unknown_cache_and_generation_hash()
 
 
 @pytest.mark.asyncio
-async def test_b04_controller_uses_agent_nested_cache_manifest_and_keeps_external_scope_blocked() -> None:
+async def test_b04_controller_uses_agent_nested_cache_manifest_and_keeps_external_scope_blocked(
+) -> None:
     (
         _protocol,
         _generation,
@@ -368,7 +372,10 @@ async def test_b04_controller_uses_agent_nested_cache_manifest_and_keeps_externa
     assert receipt.applied_state == "cold"
     assert receipt.complete is False
     assert "agent.rule/unknown-cache-scope" not in receipt.uncontrolled_components
-    assert "agent.rule/component/dense/embedding-provider/shared-cache" in receipt.uncontrolled_components
+    assert (
+        "agent.rule/component/dense/embedding-provider/shared-cache"
+        in receipt.uncontrolled_components
+    )
     assert "agent.rule/generation-provider/shared-cache" in receipt.uncontrolled_components
     assert "agent.rule/reranker/shared-provider-cache" in receipt.uncontrolled_components
     assert "agent.rule/answer-provider/shared-cache" in receipt.uncontrolled_components

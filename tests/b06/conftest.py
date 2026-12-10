@@ -58,7 +58,13 @@ def make_chunk_evidence(
     provenance_id = deterministic_id("b06_provenance", text)
     locator: dict[str, Any]
     if kind == "python":
-        locator = {"kind": "python", "path": "src/index.py", "line_start": 1, "line_end": 1, "qualname": "build_index"}
+        locator = {
+            "kind": "python",
+            "path": "src/index.py",
+            "line_start": 1,
+            "line_end": 1,
+            "qualname": "build_index",
+        }
     else:
         locator = {"kind": "markdown", "path": "docs/index.md", "line_start": 1, "line_end": 1}
     chunk = Chunk(
@@ -67,7 +73,15 @@ def make_chunk_evidence(
         is_leaf=True,
         text=text,
         text_hash=sha256_text(text),
-        spans=[ChunkSpan(chunk_start=0, chunk_end=len(text), document_start=0, document_end=len(text), locator=locator)],
+        spans=[
+            ChunkSpan(
+                chunk_start=0,
+                chunk_end=len(text),
+                document_start=0,
+                document_end=len(text),
+                locator=locator,
+            )
+        ],
         structure_type="code" if kind == "python" else "paragraph",
         duplicate_group=duplicate_group,
         chunker_fingerprint="b06-fixture-v1",
@@ -119,15 +133,19 @@ class FakeStore:
         self.validation_calls = 0
 
     async def get_chunks(self, ids: list[str], context: QueryContext) -> list[Chunk]:
+        del context
         return [self.chunks[item] for item in ids if item in self.chunks]
 
     async def get_evidence(self, ids: list[str], context: QueryContext) -> list[Evidence]:
+        del context
         return [self.evidence[item] for item in ids if item in self.evidence]
 
     async def get_chunk_evidence(self, ids: list[str], context: QueryContext) -> list[Evidence]:
+        del context
         return [item for item in self.evidence.values() if item.chunk_id in ids]
 
     async def validate_citations(self, ids: list[str], context: QueryContext) -> CitationCheck:
+        del context
         self.validation_calls += 1
         valid = [item for item in ids if item in self.evidence]
         invalid = [{"id": item, "reason": "missing"} for item in ids if item not in self.evidence]
@@ -163,6 +181,7 @@ class EmptyEntityIndex:
 
 class EmptyGraphStore:
     async def snapshot(self, context: QueryContext) -> Any:
+        del context
         raise AssertionError("an empty EntityIndex must not fetch a graph snapshot")
 
 
@@ -212,7 +231,9 @@ class RecordingProvider:
         self.requests: list[LLMRequest] = []
         self.tool_requests: list[Any] = []
         self.bad_citations = bad_citations
-        self.tool_sequence = tool_sequence or [("bm25", {"query": "What does build_index do?", "top_k": 8})]
+        self.tool_sequence = tool_sequence or [
+            ("bm25", {"query": "What does build_index do?", "top_k": 8})
+        ]
         self._tool_idx = 0
 
     async def generate(self, request: LLMRequest) -> LLMResult:
@@ -233,10 +254,18 @@ class RecordingProvider:
             }
         else:
             evidence_ids = [item["id"] for item in context["evidence"]]
-            selected = "00000000-0000-0000-0000-000000000001" if self.bad_citations else evidence_ids[0]
+            selected = (
+                "00000000-0000-0000-0000-000000000001" if self.bad_citations else evidence_ids[0]
+            )
             payload = {
                 "status": "answered",
-                "claims": [{"text": "The supplied passage describes the function.", "evidence_ids": [selected], "relation_ids": []}],
+                "claims": [
+                    {
+                        "text": "The supplied passage describes the function.",
+                        "evidence_ids": [selected],
+                        "relation_ids": [],
+                    }
+                ],
                 "unanswered": [],
             }
         return LLMResult(
@@ -290,12 +319,24 @@ class RecordingProvider:
                     )
 
         if not offered_ids:
-            payload = {"status": "insufficient", "claims": [], "unanswered": ["No evidence returned."]}
+            payload = {
+                "status": "insufficient",
+                "claims": [],
+                "unanswered": ["No evidence returned."],
+            }
         else:
-            selected = "00000000-0000-0000-0000-000000000001" if self.bad_citations else offered_ids[0]
+            selected = (
+                "00000000-0000-0000-0000-000000000001" if self.bad_citations else offered_ids[0]
+            )
             payload = {
                 "status": "answered",
-                "claims": [{"text": "The supplied passage describes the function.", "evidence_ids": [selected], "relation_ids": []}],
+                "claims": [
+                    {
+                        "text": "The supplied passage describes the function.",
+                        "evidence_ids": [selected],
+                        "relation_ids": [],
+                    }
+                ],
                 "unanswered": [],
             }
         raw_content = json.dumps(payload)
@@ -316,9 +357,15 @@ class FakeReranker:
     def __init__(self) -> None:
         self.calls = 0
 
-    async def rerank(self, query: str, hits: list[RetrievalHit], context: QueryContext, limit: int) -> list[RetrievalHit]:
+    async def rerank(
+        self, query: str, hits: list[RetrievalHit], context: QueryContext, limit: int
+    ) -> list[RetrievalHit]:
+        del query, context
         self.calls += 1
-        return [hit.model_copy(update={"rank": rank, "rerank_score": 1.0 / rank}) for rank, hit in enumerate(reversed(hits[:limit]), 1)]
+        return [
+            hit.model_copy(update={"rank": rank, "rerank_score": 1.0 / rank})
+            for rank, hit in enumerate(reversed(hits[:limit]), 1)
+        ]
 
 
 @pytest.fixture
@@ -329,7 +376,9 @@ def evidence_bundle() -> tuple[FakeStore, Chunk, Evidence]:
 
 
 @pytest.fixture
-def real_b04_retrievers(evidence_bundle: tuple[FakeStore, Chunk, Evidence]) -> tuple[dict[str, Any], FakeIndex, EmptyEntityIndex]:
+def real_b04_retrievers(
+    evidence_bundle: tuple[FakeStore, Chunk, Evidence],
+) -> tuple[dict[str, Any], FakeIndex, EmptyEntityIndex]:
     store, chunk, _ = evidence_bundle
     index = FakeIndex([chunk.id])
     bm25 = Bm25Retriever(index, store)
@@ -341,4 +390,8 @@ def real_b04_retrievers(evidence_bundle: tuple[FakeStore, Chunk, Evidence]) -> t
     from knowledge_weaver.graph import GraphRetriever
 
     graph = GraphRetriever(EmptyGraphStore(), graph_index, store)
-    return {"bm25": bm25, "dense": dense, "symbol": symbol, "entity": entity, "graph": graph}, index, graph_index
+    return (
+        {"bm25": bm25, "dense": dense, "symbol": symbol, "entity": entity, "graph": graph},
+        index,
+        graph_index,
+    )

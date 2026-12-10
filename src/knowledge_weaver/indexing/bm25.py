@@ -41,11 +41,19 @@ class Bm25Index:
         for item in sorted(documents, key=lambda row: row["chunk_id"]):
             terms = tokenize(item["text"])
             rows.append({**item, "terms": terms, "length": len(terms)})
-        payload = {"version": TOKENIZER_VERSION, "corpus_id": corpus_id, "generation_id": generation_id, "documents": rows}
+        payload = {
+            "version": TOKENIZER_VERSION,
+            "corpus_id": corpus_id,
+            "generation_id": generation_id,
+            "documents": rows,
+        }
         target = self.root / corpus_id / generation_id / "bm25.json"
         target.parent.mkdir(parents=True, exist_ok=True)
         temporary = target.with_suffix(".json.tmp")
-        temporary.write_text(json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")), encoding="utf-8")
+        temporary.write_text(
+            json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")),
+            encoding="utf-8",
+        )
         temporary.replace(target)
         return str(target)
 
@@ -76,9 +84,19 @@ class Bm25Index:
                 if not frequency:
                     continue
                 idf = math.log(1 + (n - df[term] + 0.5) / (df[term] + 0.5))
-                denominator = frequency + self.k1 * (1 - self.b + self.b * row["length"] / max(avgdl, 1))
+                denominator = frequency + self.k1 * (
+                    1 - self.b + self.b * row["length"] / max(avgdl, 1)
+                )
                 score += idf * frequency * (self.k1 + 1) / denominator
             if score > 0:
                 scored.append((row["chunk_id"], score))
         scored.sort(key=lambda item: (-item[1], item[0]))
-        return [IndexCandidate(chunk_id=chunk_id, rank=rank, raw_score=score, score_direction=ScoreDirection.higher) for rank, (chunk_id, score) in enumerate(scored[: query.top_k], 1)]
+        return [
+            IndexCandidate(
+                chunk_id=chunk_id,
+                rank=rank,
+                raw_score=score,
+                score_direction=ScoreDirection.higher,
+            )
+            for rank, (chunk_id, score) in enumerate(scored[: query.top_k], 1)
+        ]

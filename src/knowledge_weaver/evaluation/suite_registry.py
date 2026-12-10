@@ -243,7 +243,9 @@ def build_suite_registry(
         elif route_binding is None:
             blockers.append(f"BLOCKED_ROUTE_BINDING: {route_id} has no runtime adapter")
         if generation_config_sha256 is None:
-            blockers.append("BLOCKED_GENERATION_CONFIG: shared answer provider config SHA is missing")
+            blockers.append(
+                "BLOCKED_GENERATION_CONFIG: shared answer provider config SHA is missing"
+            )
         if (suite.system_id == "segr" or suite.ablation_id is not None) and weights_sha256 is None:
             blockers.append("BLOCKED_POLICY: frozen policy weights SHA is missing")
         config_payload = {
@@ -292,9 +294,15 @@ def build_suite_registry(
         if dev_route_binding is None:
             blockers.append("BLOCKED_ROUTE_BINDING: retriever.dense has no runtime adapter")
         if generation_config_sha256 is None:
-            blockers.append("BLOCKED_GENERATION_CONFIG: shared answer provider config SHA is missing")
-        route_config_sha256 = dev_route_binding.config_sha256 if dev_route_binding else _canonical_sha256(
-            {"route_id": route_id, "frozen_behavior": system_specs["dense"].behavior}
+            blockers.append(
+                "BLOCKED_GENERATION_CONFIG: shared answer provider config SHA is missing"
+            )
+        route_config_sha256 = (
+            dev_route_binding.config_sha256
+            if dev_route_binding
+            else _canonical_sha256(
+                {"route_id": route_id, "frozen_behavior": system_specs["dense"].behavior}
+            )
         )
         budget = budget_specs["standard"]
         config_payload = {

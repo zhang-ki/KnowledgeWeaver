@@ -25,7 +25,12 @@ def _usage(raw: Any) -> ModelTokenUsage:
             "provider response usage is invalid", category="usage_invalid", retryable=False
         )
     fields: dict[str, int] = {}
-    for name in ("prompt_tokens", "total_tokens", "prompt_cache_hit_tokens", "prompt_cache_miss_tokens"):
+    for name in (
+        "prompt_tokens",
+        "total_tokens",
+        "prompt_cache_hit_tokens",
+        "prompt_cache_miss_tokens",
+    ):
         value = raw.get(name)
         if value is None:
             continue
@@ -112,8 +117,7 @@ def _batch(
             retryable=False,
         )
     normalized = bool(vectors) and all(
-        abs(math.sqrt(sum(value * value for value in vector)) - 1.0) <= 0.02
-        for vector in vectors
+        abs(math.sqrt(sum(value * value for value in vector)) - 1.0) <= 0.02 for vector in vectors
     )
     revision_value = body.get("model")
     revision = revision_value if isinstance(revision_value, str) and revision_value else model

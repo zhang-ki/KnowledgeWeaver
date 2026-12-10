@@ -114,3 +114,39 @@ def test_docx_archive_rejects_unsafe_member_and_zip_bomb(tmp_path) -> None:
         archive.writestr("word/document.xml", "0" * (2 * 1024 * 1024))
     with pytest.raises(ArchiveSafetyError, match="compression-ratio"):
         validate_docx_archive(oversized)
+
+
+def test_manifest_does_not_inherit_parent_git_head_for_gitignored_staging_dir(
+    tmp_path, source_factory
+) -> None:
+    import subprocess
+
+    from knowledge_weaver.ingestion import ManifestBuilder
+
+    repo_root = tmp_path / "host_repo"
+    repo_root.mkdir()
+    subprocess.run(["git", "init", "-b", "main"], cwd=repo_root, check=True, capture_output=True)
+    subprocess.run(
+        ["git", "config", "user.name", "Test"], cwd=repo_root, check=True, capture_output=True
+    )
+    subprocess.run(
+        ["git", "config", "user.email", "test@example.com"],
+        cwd=repo_root,
+        check=True,
+        capture_output=True,
+    )
+    (repo_root / ".gitignore").write_text(".kw/\n", encoding="utf-8")
+    (repo_root / "README.md").write_text("# Host Repo\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=repo_root, check=True, capture_output=True)
+    subprocess.run(
+        ["git", "commit", "-m", "initial"], cwd=repo_root, check=True, capture_output=True
+    )
+
+    staging_dir = repo_root / ".kw" / "ks_sync_staging" / "res1" / "markdown"
+    staging_dir.mkdir(parents=True)
+    (staging_dir / "v1.md").write_text("# Uploaded v1\n", encoding="utf-8")
+
+    source = source_factory(SourceKind.markdown)
+    result = ManifestBuilder().build(source, staging_dir)
+    assert result.source_version is not None
+    assert result.source_version.revision is None

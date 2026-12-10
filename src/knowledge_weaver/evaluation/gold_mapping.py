@@ -50,12 +50,8 @@ class GoldMappingStatus(StrEnum):
     missing_evidence = "MISSING_GENERATION_EVIDENCE"
 
 
-DIRECT_CALL_PHYSICAL_LINE_BOUNDARY_ADAPTER_VERSION = (
-    "kw-g3-physical-line-boundary-evidence/v1"
-)
-STATIC_CALL_RESOLUTION_QUALIFIER_ADAPTER_VERSION = (
-    "kw-g3-static-call-resolution-qualifier/v1"
-)
+DIRECT_CALL_PHYSICAL_LINE_BOUNDARY_ADAPTER_VERSION = "kw-g3-physical-line-boundary-evidence/v1"
+STATIC_CALL_RESOLUTION_QUALIFIER_ADAPTER_VERSION = "kw-g3-static-call-resolution-qualifier/v1"
 
 
 @dataclass(frozen=True)
@@ -163,18 +159,16 @@ def _locator_overlaps(left: object, right: object) -> bool:
 
     left_start, left_end = left_data.get("line_start"), left_data.get("line_end")
     right_start, right_end = right_data.get("line_start"), right_data.get("line_end")
-    if (
-        None not in (left_start, left_end, right_start, right_end)
-        and max(left_start, right_start) > min(left_end, right_end)
-    ):
+    if None not in (left_start, left_end, right_start, right_end) and max(
+        left_start, right_start
+    ) > min(left_end, right_end):
         return False
 
     left_col_start, left_col_end = left_data.get("col_start"), left_data.get("col_end")
     right_col_start, right_col_end = right_data.get("col_start"), right_data.get("col_end")
-    if (
-        None not in (left_col_start, left_col_end, right_col_start, right_col_end)
-        and max(left_col_start, right_col_start) > min(left_col_end, right_col_end)
-    ):
+    if None not in (left_col_start, left_col_end, right_col_start, right_col_end) and max(
+        left_col_start, right_col_start
+    ) > min(left_col_end, right_col_end):
         return False
 
     left_box, right_box = left_data.get("bbox"), right_data.get("bbox")
@@ -252,7 +246,9 @@ def _span_candidates(
                         and _locator_overlaps(gold.locator, span.locator)
                     ):
                         continue
-                    document_start = span.document_start + local_start - span.chunk_start - indent_len
+                    document_start = (
+                        span.document_start + local_start - span.chunk_start - indent_len
+                    )
                     document_end = document_start + len(gold.quote)
                     if document_start < 0:
                         continue
@@ -330,7 +326,9 @@ def _make_span_mapping(
         evidence_by_chunk=evidence_by_chunk,
     )
     chunk_ids = tuple(sorted({candidate.chunk_id for candidate in candidates}))
-    evidence_ids = tuple(sorted({item for candidate in candidates for item in candidate.evidence_ids}))
+    evidence_ids = tuple(
+        sorted({item for candidate in candidates for item in candidate.evidence_ids})
+    )
     interval_rows = tuple(sorted(intervals))
 
     if not candidates:
@@ -545,9 +543,7 @@ def _is_direct_callsite_evidence(
     line_offsets = [0]
     line_offsets.extend(index + 1 for index, char in enumerate(text) if char == "\n")
     parents = {
-        id(child): parent
-        for parent in ast.walk(tree)
-        for child in ast.iter_child_nodes(parent)
+        id(child): parent for parent in ast.walk(tree) for child in ast.iter_child_nodes(parent)
     }
     module_name = _module_qualname(document.relative_path)
     expected_subject = expectation.subject.qualified_symbol
@@ -562,9 +558,10 @@ def _is_direct_callsite_evidence(
             continue
         parent = parents.get(id(node))
         statement_interval: tuple[int, int] | None = None
-        if isinstance(parent, (ast.Assign, ast.AnnAssign, ast.AugAssign, ast.Return, ast.Expr)) and getattr(
-            parent, "value", None
-        ) is node:
+        if (
+            isinstance(parent, (ast.Assign, ast.AnnAssign, ast.AugAssign, ast.Return, ast.Expr))
+            and getattr(parent, "value", None) is node
+        ):
             statement_interval = _ast_node_interval(parent, text, line_offsets)
         if (evidence_start, evidence_end) not in {call_interval, statement_interval}:
             continue
@@ -676,8 +673,7 @@ def _physical_line_boundary_closure(
     if not physical_prefix or any(char not in " \t" for char in physical_prefix):
         return False
     if (
-        hashlib.sha256(text[gold_start:gold_end].encode("utf-8")).hexdigest()
-        != span.quote_sha256
+        hashlib.sha256(text[gold_start:gold_end].encode("utf-8")).hexdigest() != span.quote_sha256
         or text[gold_start:gold_end] != physical_prefix + evidence.quote
         or text[evidence_start:evidence_end] != evidence.quote
     ):
@@ -739,8 +735,7 @@ def _direct_call_evidence_closure(
                 and evidence_start == gold_start
                 and evidence_end == gold_end
                 and evidence.quote == document.normalized_text[gold_start:gold_end]
-                and hashlib.sha256(evidence.quote.encode("utf-8")).hexdigest()
-                == span.quote_sha256
+                and hashlib.sha256(evidence.quote.encode("utf-8")).hexdigest() == span.quote_sha256
                 and any(
                     _evidence_matches_endpoint(
                         evidence, endpoint, expectation.evidence_basis, context
@@ -749,9 +744,7 @@ def _direct_call_evidence_closure(
                 )
             ):
                 exact_ids.add(evidence_id)
-            elif _physical_line_boundary_closure(
-                evidence, span, expectation, context
-            ):
+            elif _physical_line_boundary_closure(evidence, span, expectation, context):
                 boundary_ids.add(evidence_id)
         selected_ids = exact_ids or boundary_ids
         if not selected_ids:
@@ -761,9 +754,7 @@ def _direct_call_evidence_closure(
         closed_ids.update(selected_ids)
     return (
         tuple(sorted(closed_ids)),
-        DIRECT_CALL_PHYSICAL_LINE_BOUNDARY_ADAPTER_VERSION
-        if used_boundary_adapter
-        else None,
+        DIRECT_CALL_PHYSICAL_LINE_BOUNDARY_ADAPTER_VERSION if used_boundary_adapter else None,
     )
 
 
@@ -786,9 +777,7 @@ def _source_version_for_endpoint(
     return sources[0], version
 
 
-def _document_is_generation_member(
-    document: Document, context: _SemanticProjectionContext
-) -> bool:
+def _document_is_generation_member(document: Document, context: _SemanticProjectionContext) -> bool:
     return any(
         version.id in context.generation.source_version_ids
         and version.source_id == document.source_id
@@ -821,9 +810,7 @@ def _document_matches_endpoint(
     )
 
 
-def _provenance_matches_basis(
-    provenance: Provenance, evidence_basis: GoldEvidenceBasis
-) -> bool:
+def _provenance_matches_basis(provenance: Provenance, evidence_basis: GoldEvidenceBasis) -> bool:
     expected_method = {
         GoldEvidenceBasis.source_code: ProvenanceMethod.STATIC_ANALYSIS,
         GoldEvidenceBasis.normative_specification: ProvenanceMethod.NORMATIVE_SPECIFICATION,
@@ -1035,9 +1022,7 @@ def _semantic_projection_failure(
     semantic_qualifiers, qualifier_adapter_version = _semantic_qualifiers(
         relation, expectation, context
     )
-    adapter_versions = (
-        [qualifier_adapter_version] if qualifier_adapter_version is not None else []
-    )
+    adapter_versions = [qualifier_adapter_version] if qualifier_adapter_version is not None else []
     if _canonical_hash(semantic_qualifiers) != _canonical_hash(expectation.qualifier_values):
         return (), "does not match the exact reviewed qualifier set", ()
     if (
@@ -1060,11 +1045,15 @@ def _semantic_projection_failure(
         swapped = _endpoint_matches(subject, expectation.object, expectation, context) and (
             _endpoint_matches(object_, expectation.subject, expectation, context)
         )
-        return (), (
-            "has an endpoint direction mismatch"
-            if swapped
-            else "has no candidate matching exact source-bound endpoints"
-        ), ()
+        return (
+            (),
+            (
+                "has an endpoint direction mismatch"
+                if swapped
+                else "has no candidate matching exact source-bound endpoints"
+            ),
+            (),
+        )
 
     if (
         expectation.evidence_basis is GoldEvidenceBasis.source_code
@@ -1076,7 +1065,10 @@ def _semantic_projection_failure(
         if not closed_ids:
             return (
                 (),
-                "does not close through exact direct callsite Evidence for every reviewed Gold quote",
+                (
+                    "does not close through exact direct callsite Evidence for every reviewed "
+                    "Gold quote"
+                ),
                 (),
             )
         if adapter_version is not None:
@@ -1173,7 +1165,12 @@ def _resolve_runtime_relation(
         ):
             if preferred_failure in failures:
                 return None, (), preferred_failure, ()
-        return None, (), "has no candidate matching its exact endpoints and Evidence for every Gold quote", ()
+        return (
+            None,
+            (),
+            "has no candidate matching its exact endpoints and Evidence for every Gold quote",
+            (),
+        )
     relation, closed_ids, adapter_versions = matches[0]
     return relation, closed_ids, None, adapter_versions
 
@@ -1295,7 +1292,9 @@ def map_gold_to_generation(
             )
             case_mappings.append(mapped)
             span_mappings.append(mapped)
-            mappings_by_case_quote.setdefault((case.case.id, mapped.quote_sha256), []).append(mapped)
+            mappings_by_case_quote.setdefault((case.case.id, mapped.quote_sha256), []).append(
+                mapped
+            )
             if mapped.status is not GoldMappingStatus.mapped:
                 blockers.append(
                     f"case={case.case.id};gold_index={index};status={mapped.status.value};"
@@ -1315,7 +1314,9 @@ def map_gold_to_generation(
                     span_mappings_for_quote = mappings_by_case_quote.get(
                         (case.case.id, quote_hash), []
                     )
-                    unique_groups = {item.evidence_group_id: item for item in span_mappings_for_quote}
+                    unique_groups = {
+                        item.evidence_group_id: item for item in span_mappings_for_quote
+                    }
                     if len(unique_groups) != 1 and not _same_physical_quote_groups(
                         tuple(unique_groups.values()),
                         source_assets=assets,
@@ -1337,13 +1338,15 @@ def map_gold_to_generation(
                     mapped_evidence_groups.append(span_mapping)
                 if failure:
                     break
-                relation, closed_ids, resolution_failure, adapter_version = _resolve_runtime_relation(
-                    edge.relation_id,
-                    mapped_evidence_groups,
-                    relation_by_id=relation_by_id,
-                    relations=relations,
-                    relation_expectations=relation_expectations,
-                    semantic_context=semantic_context,
+                relation, closed_ids, resolution_failure, adapter_version = (
+                    _resolve_runtime_relation(
+                        edge.relation_id,
+                        mapped_evidence_groups,
+                        relation_by_id=relation_by_id,
+                        relations=relations,
+                        relation_expectations=relation_expectations,
+                        semantic_context=semantic_context,
+                    )
                 )
                 if relation is None:
                     failure = (
@@ -1425,7 +1428,9 @@ def mapped_evidence_group_recall(
         groups.setdefault(item.evidence_group_id, set()).update(item.chunk_ids)
     if not groups:
         raise ValueError("evidence-group recall requires at least one unique Gold group")
-    return sum(bool(returned.intersection(chunk_ids)) for chunk_ids in groups.values()) / len(groups)
+    return sum(bool(returned.intersection(chunk_ids)) for chunk_ids in groups.values()) / len(
+        groups
+    )
 
 
 def strict_chunk_recall(

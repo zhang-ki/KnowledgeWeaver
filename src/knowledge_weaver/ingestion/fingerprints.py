@@ -35,6 +35,9 @@ def parser_fingerprint(source_kind: SourceKind) -> str:
         settings["python_runtime"] = f"{sys.version_info.major}.{sys.version_info.minor}"
         settings["encoding"] = "utf-8-sig"
         settings["ast_type_comments"] = True
+        settings["repo_doc_suffixes"] = [".html", ".markdown", ".md", ".txt"]
+        settings["markdown_preset"] = "commonmark"
+        settings["txt_coordinates"] = "crlf-cr-lf-ff-v1"
     elif source_kind is SourceKind.pdf:
         settings.update(
             {
@@ -43,6 +46,7 @@ def parser_fingerprint(source_kind: SourceKind) -> str:
                 "remote_services": False,
                 "external_plugins": False,
                 "page_images": False,
+                "multipage_prov_split": True,
                 "model_fingerprint": os.environ.get(
                     "KW_DOCLING_MODEL_FINGERPRINT", "unverified-local-cache"
                 ),

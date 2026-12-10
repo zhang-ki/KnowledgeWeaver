@@ -61,7 +61,9 @@ async def live_pipeline(short_tmp_path):
     qdrant_url = os.environ.get("KW_QDRANT_URL")
     qdrant_api_key = os.environ.get("KW_QDRANT_API_KEY")
     if not database_url or not qdrant_url or not qdrant_api_key:
-        pytest.skip("real PG/Qdrant connection configuration is provided only by Orchestrator acceptance")
+        pytest.skip(
+            "real PG/Qdrant connection configuration is provided only by Orchestrator acceptance"
+        )
     database = Database(database_url)
     pipeline = PipelineService(
         database,
@@ -75,13 +77,33 @@ async def live_pipeline(short_tmp_path):
     yield pipeline
     async with database.session() as session:
         for corpus_id in pipeline._test_corpus_ids:
-            generation_ids = list((await session.scalars(select(GenerationRow.id).where(GenerationRow.corpus_id == corpus_id))).all())
+            generation_ids = list(
+                (
+                    await session.scalars(
+                        select(GenerationRow.id).where(GenerationRow.corpus_id == corpus_id)
+                    )
+                ).all()
+            )
             for generation_id in generation_ids:
                 if pipeline.dense:
                     await pipeline.dense.delete_generation(corpus_id, generation_id)
-            source_ids = list((await session.scalars(select(SourceRow.id).where(SourceRow.corpus_id == corpus_id))).all())
+            source_ids = list(
+                (
+                    await session.scalars(
+                        select(SourceRow.id).where(SourceRow.corpus_id == corpus_id)
+                    )
+                ).all()
+            )
             provenance_ids = (
-                list((await session.scalars(select(ProvenanceRow.id).where(ProvenanceRow.source_id.in_(source_ids)))).all())
+                list(
+                    (
+                        await session.scalars(
+                            select(ProvenanceRow.id).where(
+                                ProvenanceRow.source_id.in_(source_ids)
+                            )
+                        )
+                    ).all()
+                )
                 if source_ids
                 else []
             )
@@ -127,7 +149,10 @@ def test_source_extraction_profile_and_report_observations_are_bound() -> None:
         {structured_profile, normative_profile, configured_profile, code_profile}
     ) == 4
 
-    observation = EXTRACTION_OBSERVATION_PREFIX + '{"schema_version":2,"lane":"NORMATIVE_TEXT","outcome":"PROVIDER_NOT_CONFIGURED"}'
+    observation = (
+        EXTRACTION_OBSERVATION_PREFIX
+        + '{"schema_version":2,"lane":"NORMATIVE_TEXT","outcome":"PROVIDER_NOT_CONFIGURED"}'
+    )
     result = ExtractionResult(
         document_id=str(uuid4()),
         chunk_ids=[],
@@ -136,7 +161,8 @@ def test_source_extraction_profile_and_report_observations_are_bound() -> None:
     assert _extraction_observations(result) == [observation]
 
 
-def test_generation_member_hashes_materialize_empty_entity_relation_without_mutating_members() -> None:
+def test_generation_member_hashes_materialize_empty_entity_relation_without_mutating_members(
+) -> None:
     source_version_id = "11111111-1111-4111-8111-111111111111"
     chunk_id = "22222222-2222-4222-8222-222222222222"
     members = {"source_version": {source_version_id}, "chunk": {chunk_id}}
@@ -160,11 +186,15 @@ class _ConfiguredFakeEmbeddingProvider:
 
     async def embed(self, texts, mode):
         batch = await self.provider.embed(texts, mode)
-        return batch.model_copy(update={"configuration_fingerprint": self.configuration_fingerprint})
+        return batch.model_copy(
+            update={"configuration_fingerprint": self.configuration_fingerprint}
+        )
 
 
 @pytest.mark.asyncio
-async def test_published_dense_fingerprints_persist_in_postgres(live_pipeline, short_tmp_path) -> None:
+async def test_published_dense_fingerprints_persist_in_postgres(
+    live_pipeline, short_tmp_path
+) -> None:
     corpus_id, source_id = str(uuid4()), str(uuid4())
     live_pipeline._test_corpus_ids.append(corpus_id)
     assert live_pipeline.dense is not None
@@ -200,7 +230,9 @@ async def test_published_dense_fingerprints_persist_in_postgres(live_pipeline, s
 
 
 @pytest.mark.asyncio
-async def test_generation_lifecycle_evidence_filter_delete_rebuild_and_lease(live_pipeline, short_tmp_path) -> None:
+async def test_generation_lifecycle_evidence_filter_delete_rebuild_and_lease(
+    live_pipeline, short_tmp_path
+) -> None:
     corpus_id, source_id = str(uuid4()), str(uuid4())
     live_pipeline._test_corpus_ids.append(corpus_id)
     root = short_tmp_path / "s"
@@ -208,7 +240,9 @@ async def test_generation_lifecycle_evidence_filter_delete_rebuild_and_lease(liv
     file = root / "note.md"
     file.write_text("generation one has persistent evidence", encoding="utf-8")
     source = _source(root, corpus_id, source_id)
-    first_request = IngestRequest(corpus_id=corpus_id, source_spec=source, idempotency_key="b03-lifecycle-1")
+    first_request = IngestRequest(
+        corpus_id=corpus_id, source_spec=source, idempotency_key="b03-lifecycle-1"
+    )
     first = await live_pipeline.ingest(first_request)
     repeated = await live_pipeline.ingest(first_request)
     assert repeated.generation_id == first.generation_id
@@ -221,7 +255,9 @@ async def test_generation_lifecycle_evidence_filter_delete_rebuild_and_lease(liv
     evidence = await live_pipeline.knowledge_store.get_chunk_evidence(generation.chunk_ids, leased)
     assert evidence and all(item.quote for item in evidence)
     file.write_text("generation two updates the source and removes previous text", encoding="utf-8")
-    updated = await live_pipeline.ingest(IngestRequest(corpus_id=corpus_id, source_spec=source, idempotency_key="b03-lifecycle-2"))
+    updated = await live_pipeline.ingest(
+        IngestRequest(corpus_id=corpus_id, source_spec=source, idempotency_key="b03-lifecycle-2")
+    )
     assert updated.generation_id != first.generation_id
     assert await live_pipeline.knowledge_store.get_chunks(generation.chunk_ids, leased)
     updated_generation = await live_pipeline.knowledge_store.generation(updated.generation_id)
@@ -238,17 +274,25 @@ async def test_generation_lifecycle_evidence_filter_delete_rebuild_and_lease(liv
     expired_gc = await live_pipeline.collect_garbage(corpus_id, now=future)
     assert first.generation_id in expired_gc
     assert updated.generation_id not in expired_gc
-    deleted = await live_pipeline.delete_source(DeleteSourceRequest(corpus_id=corpus_id, source_id=source_id, idempotency_key="b03-delete-1"))
+    deleted = await live_pipeline.delete_source(
+        DeleteSourceRequest(
+            corpus_id=corpus_id, source_id=source_id, idempotency_key="b03-delete-1"
+        )
+    )
     assert deleted.generation_id is not None and deleted.generation_id != updated.generation_id
     current = await live_pipeline.knowledge_store.resolve_context(corpus_id, str(uuid4()))
     assert await live_pipeline.knowledge_store.get_chunks([], current) == []
     with pytest.raises(KnowledgeWeaverError, match="outside the query generation"):
         await live_pipeline.knowledge_store.get_chunks(deleted_chunk_ids, current)
-    rebuilt = await live_pipeline.ingest(IngestRequest(corpus_id=corpus_id, source_spec=source, idempotency_key="b03-lifecycle-3"))
+    rebuilt = await live_pipeline.ingest(
+        IngestRequest(corpus_id=corpus_id, source_spec=source, idempotency_key="b03-lifecycle-3")
+    )
     assert rebuilt.generation_id != deleted.generation_id
     after_rebuild = await live_pipeline.knowledge_store.resolve_context(corpus_id, str(uuid4()))
     rebuilt_generation = await live_pipeline.knowledge_store.generation(rebuilt.generation_id)
-    assert await live_pipeline.knowledge_store.get_chunk_evidence(rebuilt_generation.chunk_ids, after_rebuild)
+    assert await live_pipeline.knowledge_store.get_chunk_evidence(
+        rebuilt_generation.chunk_ids, after_rebuild
+    )
 
 
 @pytest.mark.asyncio
@@ -273,40 +317,69 @@ async def test_active_generation_rejects_missing_and_cross_corpus_targets(live_p
             ),
         ])
         await session.flush()
-        await session.execute(update(CorpusRow).where(CorpusRow.id == corpus_id).values(active_generation_id=generation_id))
+        await session.execute(
+            update(CorpusRow)
+            .where(CorpusRow.id == corpus_id)
+            .values(active_generation_id=generation_id)
+        )
         await session.commit()
 
     async with live_pipeline.knowledge_store.database.session() as session:
-        await session.execute(update(CorpusRow).where(CorpusRow.id == other_corpus_id).values(active_generation_id=generation_id))
+        await session.execute(
+            update(CorpusRow)
+            .where(CorpusRow.id == other_corpus_id)
+            .values(active_generation_id=generation_id)
+        )
         with pytest.raises(IntegrityError):
             await session.commit()
         await session.rollback()
 
     async with live_pipeline.knowledge_store.database.session() as session:
-        await session.execute(update(CorpusRow).where(CorpusRow.id == corpus_id).values(active_generation_id=str(uuid4())))
+        await session.execute(
+            update(CorpusRow)
+            .where(CorpusRow.id == corpus_id)
+            .values(active_generation_id=str(uuid4()))
+        )
         with pytest.raises(IntegrityError):
             await session.commit()
         await session.rollback()
 
 
 @pytest.mark.asyncio
-async def test_failed_publish_preserves_active_and_concurrent_cas(live_pipeline, short_tmp_path) -> None:
+async def test_failed_publish_preserves_active_and_concurrent_cas(
+    live_pipeline, short_tmp_path
+) -> None:
     corpus_id, source_id = str(uuid4()), str(uuid4())
     live_pipeline._test_corpus_ids.append(corpus_id)
     root = short_tmp_path / "s"
     root.mkdir()
     (root / "note.md").write_text("cas stable source", encoding="utf-8")
     source = _source(root, corpus_id, source_id)
-    first = await live_pipeline.ingest(IngestRequest(corpus_id=corpus_id, source_spec=source, idempotency_key="b03-cas-base"))
+    first = await live_pipeline.ingest(
+        IngestRequest(corpus_id=corpus_id, source_spec=source, idempotency_key="b03-cas-base")
+    )
     assert first.generation_id
     before = await live_pipeline.knowledge_store.resolve_context(corpus_id, str(uuid4()))
     (root / "note.md").write_text("candidate facts", encoding="utf-8")
     for stage in ("after_facts", "after_indexes", "before_cas", "after_cas"):
-        live_pipeline.failure_injector = lambda observed, failure_stage=stage: (_ for _ in ()).throw(RuntimeError("injected")) if observed == failure_stage else None
+        def _fail_at_stage(observed: str, failure_stage: str = stage) -> None:
+            if observed == failure_stage:
+                raise RuntimeError("injected")
+
+        live_pipeline.failure_injector = _fail_at_stage
         with pytest.raises(RuntimeError, match="injected"):
-            await live_pipeline.ingest(IngestRequest(corpus_id=corpus_id, source_spec=source, idempotency_key=f"b03-fail-{stage}"))
+            await live_pipeline.ingest(
+                IngestRequest(
+                    corpus_id=corpus_id,
+                    source_spec=source,
+                    idempotency_key=f"b03-fail-{stage}",
+                )
+            )
     live_pipeline.failure_injector = None
-    assert (await live_pipeline.knowledge_store.resolve_context(corpus_id, str(uuid4()))).generation_id == before.generation_id
+    resolved_after_failure = await live_pipeline.knowledge_store.resolve_context(
+        corpus_id, str(uuid4())
+    )
+    assert resolved_after_failure.generation_id == before.generation_id
     (root / "note.md").write_text("concurrent publishers race", encoding="utf-8")
     other_root = short_tmp_path / "o"
     other_root.mkdir()
@@ -325,8 +398,14 @@ async def test_failed_publish_preserves_active_and_concurrent_cas(live_pipeline,
 
     live_pipeline.failure_injector = synchronize
     outcomes = await asyncio.gather(
-        live_pipeline.ingest(IngestRequest(corpus_id=corpus_id, source_spec=source, idempotency_key="b03-race-a")),
-        live_pipeline.ingest(IngestRequest(corpus_id=corpus_id, source_spec=source_b, idempotency_key="b03-race-b")),
+        live_pipeline.ingest(
+            IngestRequest(corpus_id=corpus_id, source_spec=source, idempotency_key="b03-race-a")
+        ),
+        live_pipeline.ingest(
+            IngestRequest(
+                corpus_id=corpus_id, source_spec=source_b, idempotency_key="b03-race-b"
+            )
+        ),
         return_exceptions=True,
     )
     assert sum(not isinstance(item, BaseException) for item in outcomes) == 1

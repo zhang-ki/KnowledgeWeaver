@@ -195,7 +195,9 @@ async def test_ast_emits_located_static_relations_and_rejects_dynamic_calls() ->
         and entity.kind == EntityKind.function
         for entity in result.entities
     )
-    calls = [relation for relation in result.relations if relation.predicate == RelationPredicate.CALLS]
+    calls = [
+        relation for relation in result.relations if relation.predicate == RelationPredicate.CALLS
+    ]
     call_evidence = [
         evidence
         for relation in calls
@@ -216,7 +218,10 @@ async def test_ast_emits_located_static_relations_and_rejects_dynamic_calls() ->
     entities = {entity.id for entity in result.entities}
     evidence_ids = {evidence.id for evidence in result.evidence}
     provenance_ids = {item.id for item in result.provenance}
-    assert all(relation.subject_id in entities and relation.object_id in entities for relation in result.relations)
+    assert all(
+        relation.subject_id in entities and relation.object_id in entities
+        for relation in result.relations
+    )
     assert all(set(relation.evidence_ids) <= evidence_ids for relation in result.relations)
     assert all(relation.provenance_id in provenance_ids for relation in result.relations)
     for evidence in result.evidence:
@@ -370,7 +375,13 @@ def test_ast_import_alias_resolves_to_same_source_definition(
             "tx()",
         ),
     ],
-    ids=["conditional-module-definition", "conditional-class-member", "function-local-definition", "module-rebind", "module-delete"],
+    ids=[
+        "conditional-module-definition",
+        "conditional-class-member",
+        "function-local-definition",
+        "module-rebind",
+        "module-delete",
+    ],
 )
 def test_ast_source_index_rejects_nonstable_definitions(
     target_text: str,
@@ -383,7 +394,9 @@ def test_ast_source_index_rejects_nonstable_definitions(
         document_id="00000000-0000-4000-8000-000000000161",
         chunk_id="00000000-0000-4000-8000-000000000261",
     )
-    caller_alias = "outer" if import_name == "enclosing" else "target" if import_name == "Handler" else "tx"
+    caller_alias = (
+        "outer" if import_name == "enclosing" else "target" if import_name == "Handler" else "tx"
+    )
     caller_request, _caller_chunk = make_request(
         f"from pkg.target import {import_name} as {caller_alias}\n"
         f"def caller():\n    {call_expression}\n",
@@ -486,7 +499,10 @@ def test_ast_source_index_keeps_plain_module_and_direct_class_definitions() -> N
             "from pkg import transform as tx\ndef caller():\n    tx()\n",
             SOURCE_ID,
             SOURCE_VERSION_ID,
-            [("pkg/__init__.py", "from .target import transform\n"), ("pkg/target.py", "def transform():\n    return None\n")],
+            [
+                ("pkg/__init__.py", "from .target import transform\n"),
+                ("pkg/target.py", "def transform():\n    return None\n"),
+            ],
         ),
         (
             "from pkg.target import transform as tx\ndef caller(tx):\n    tx()\n",
@@ -538,7 +554,10 @@ def test_ast_source_index_leaves_ambiguous_or_unbound_targets_unresolved(
     )
     extractor = KnowledgeExtractor(
         corpus_id=CORPUS_ID,
-        source_kinds_by_id={SOURCE_ID: SourceKind.python_repo, SECOND_SOURCE_ID: SourceKind.python_repo},
+        source_kinds_by_id={
+            SOURCE_ID: SourceKind.python_repo,
+            SECOND_SOURCE_ID: SourceKind.python_repo,
+        },
         _python_source_index=source_index,
         _python_source_version_id=source_version_id,
     )
@@ -1068,7 +1087,9 @@ async def test_ast_distinguishes_explicit_returns_raises_guards_and_fallthrough(
     implicit_none = next(
         item for item in result.entities if item.canonical_name == "src.flow.implicit_none"
     )
-    bare_none = next(item for item in result.entities if item.canonical_name == "src.flow.bare_none")
+    bare_none = next(
+        item for item in result.entities if item.canonical_name == "src.flow.bare_none"
+    )
     returns = [
         item
         for item in result.relations
@@ -1122,8 +1143,12 @@ async def test_ast_relations_retain_enclosing_function_source_evidence() -> None
 
     evidence_by_id = {item.id: item for item in result.evidence}
     entities_by_id = {item.id: item for item in result.entities}
-    caller = next(item for item in result.entities if item.canonical_name == "src.function_evidence.caller")
-    target = next(item for item in result.entities if item.canonical_name == "src.function_evidence.target")
+    caller = next(
+        item for item in result.entities if item.canonical_name == "src.function_evidence.caller"
+    )
+    target = next(
+        item for item in result.entities if item.canonical_name == "src.function_evidence.target"
+    )
     call = next(
         item
         for item in result.relations
@@ -1474,6 +1499,7 @@ async def test_normative_json_object_prompt_and_schema_repair_use_explicit_field
             timeout_seconds: float,
             local_only: bool = False,
         ) -> dict[str, Any]:
+            _ = (endpoint_url, headers, timeout_seconds, local_only)
             self.requests.append(payload)
             response, finish_reason = self.responses[len(self.requests) - 1]
             content = response if isinstance(response, str) else json.dumps(response)
@@ -1805,7 +1831,7 @@ async def test_partial_outputs_and_provider_failures_have_distinct_outcomes() ->
 
 @pytest.mark.asyncio
 async def test_python_source_kind_overrides_file_suffix_for_lane_selection() -> None:
-    request, _chunk = make_request("ordinary text", path="notes.txt")
+    request, _chunk = make_request("ordinary text", path="script.custom")
     result = await KnowledgeExtractor(
         corpus_id=CORPUS_ID,
         source_kinds_by_id={SOURCE_ID: SourceKind.python_repo},
@@ -1814,6 +1840,19 @@ async def test_python_source_kind_overrides_file_suffix_for_lane_selection() -> 
     assert observation["lane"] == "PYTHON_AST"
     assert observation["outcome"] == "STRUCTURE_REJECTED"
     assert "AST_PARSE_FAILED" in observation["rejection_codes"]
+
+
+@pytest.mark.asyncio
+async def test_python_repo_docs_route_to_structured_text_lane() -> None:
+    for doc_path in ("README.md", "docs/design.txt"):
+        request, _chunk = make_request("# Architecture\n\nDesign overview.\n", path=doc_path)
+        result = await KnowledgeExtractor(
+            corpus_id=CORPUS_ID,
+            source_kinds_by_id={SOURCE_ID: SourceKind.python_repo},
+        ).extract(request)
+        observation = extraction_observation(result)
+        assert observation["lane"] == "STRUCTURED_TEXT"
+        assert "AST_PARSE_FAILED" not in observation["rejection_codes"]
 
 
 @pytest.mark.asyncio
@@ -1883,12 +1922,16 @@ async def test_text_entities_keep_same_name_senses_separate_and_aliases_scoped()
         "relations": [],
     }
     request, _ = make_request(text)
-    result = await KnowledgeExtractor(QueueProvider([payload]), corpus_id=CORPUS_ID).extract(request)
+    result = await KnowledgeExtractor(
+        QueueProvider([payload]), corpus_id=CORPUS_ID
+    ).extract(request)
 
     mercury_entities = [entity for entity in result.entities if entity.canonical_name == "Mercury"]
     assert len(mercury_entities) == 2
     assert mercury_entities[0].id != mercury_entities[1].id
-    assert scoped_alias_key(mercury_entities[0], "Hg") != scoped_alias_key(mercury_entities[1], "Hg")
+    assert scoped_alias_key(mercury_entities[0], "Hg") != scoped_alias_key(
+        mercury_entities[1], "Hg"
+    )
 
 
 @pytest.mark.asyncio
@@ -1918,9 +1961,9 @@ async def test_cross_source_alignment_requires_evidence_or_manual_mapping() -> N
         document_id="00000000-0000-4000-8000-000000000102",
         chunk_id="00000000-0000-4000-8000-000000000202",
     )
-    right_result = await KnowledgeExtractor(QueueProvider([right_payload]), corpus_id=CORPUS_ID).extract(
-        right_request
-    )
+    right_result = await KnowledgeExtractor(
+        QueueProvider([right_payload]), corpus_id=CORPUS_ID
+    ).extract(right_request)
     right = right_result.entities[0]
     assert left.id != right.id
     assert left.namespace != right.namespace
@@ -1930,7 +1973,7 @@ async def test_cross_source_alignment_requires_evidence_or_manual_mapping() -> N
     alias_evidence = next(
         evidence
         for evidence in left_result.evidence
-        if "Gamma is also known as Gamma-X." == evidence.quote
+        if evidence.quote == "Gamma is also known as Gamma-X."
     )
     evidence_mapping = propose_text_alignment(left, right, evidence=alias_evidence)
     assert evidence_mapping.accepted
@@ -1972,7 +2015,9 @@ async def test_pseudo_and_ambiguous_quotes_are_rejected_without_relations() -> N
         ],
     }
     request, _ = make_request(text)
-    result = await KnowledgeExtractor(QueueProvider([payload]), corpus_id=CORPUS_ID).extract(request)
+    result = await KnowledgeExtractor(
+        QueueProvider([payload]), corpus_id=CORPUS_ID
+    ).extract(request)
     assert result.relations == []
     assert any(item.code == "INVALID_QUOTE" for item in result.rejected_items)
 
@@ -2160,14 +2205,24 @@ async def test_text_extractor_accepts_parenthetical_and_quoted_surface_forms() -
                 "local_id": "jwt",
                 "name": "JSON Web Token",
                 "kind": "concept",
-                "mentions": [{"surface_form": "JSON Web Token (JWT)", "quote": 'A JSON Web Token (JWT) carries the "exp" claim.'}],
+                "mentions": [
+                    {
+                        "surface_form": "JSON Web Token (JWT)",
+                        "quote": 'A JSON Web Token (JWT) carries the "exp" claim.',
+                    }
+                ],
                 "aliases": [],
             },
             {
                 "local_id": "exp",
                 "name": "exp claim",
                 "kind": "concept",
-                "mentions": [{"surface_form": '"exp" claim', "quote": 'The processing of the "exp" claim MUST reject expired tokens.'}],
+                "mentions": [
+                    {
+                        "surface_form": '"exp" claim',
+                        "quote": 'The processing of the "exp" claim MUST reject expired tokens.',
+                    }
+                ],
                 "aliases": [],
             },
         ],
@@ -2179,7 +2234,12 @@ async def test_text_extractor_accepts_parenthetical_and_quoted_surface_forms() -
                 "polarity": "positive",
                 "qualifiers": {},
                 "confidence": 0.9,
-                "evidence": [{"surface_form": '"exp" claim', "quote": 'A JSON Web Token (JWT) carries the "exp" claim.'}],
+                "evidence": [
+                    {
+                        "surface_form": '"exp" claim',
+                        "quote": 'A JSON Web Token (JWT) carries the "exp" claim.',
+                    }
+                ],
             }
         ],
     }

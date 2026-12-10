@@ -176,4 +176,9 @@ def pareto_frontier(points: Sequence[ParetoPoint]) -> tuple[ParetoPoint, ...]:
         )
         if not dominated:
             frontier.append(candidate)
-    return tuple(sorted(frontier, key=lambda item: (item.total_tokens, item.latency_ms, -item.quality, item.system_id)))
+    return tuple(
+        sorted(
+            frontier,
+            key=lambda item: (item.total_tokens, item.latency_ms, -item.quality, item.system_id),
+        )
+    )

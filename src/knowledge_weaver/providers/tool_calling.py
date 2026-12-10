@@ -184,7 +184,8 @@ def parse_openai_tool_chat_response(
             ):
                 raise KnowledgeWeaverError(
                     ErrorCode.SCHEMA_INVALID,
-                    "tool_call entry must include a non-empty id, type='function', and function object",
+                    "tool_call entry must include a non-empty id, type='function', and "
+                    "function object",
                 )
             if call_id in seen_ids:
                 raise KnowledgeWeaverError(
@@ -263,14 +264,16 @@ def parse_openai_tool_chat_response(
 
     if message.get("function_call") is not None:
         raise ProviderUnavailable(
-            f"Configured model '{model}' returned legacy function_call without Chat Completions tool_calls; native function calling is required.",
+            f"Configured model '{model}' returned legacy function_call without Chat Completions "
+            "tool_calls; native function calling is required.",
             category="tool_calling_unsupported",
             retryable=False,
         )
 
     if tool_choice == "required":
         raise ProviderUnavailable(
-            f"Configured model '{model}' did not return tool_calls when tool_choice='required'; native function calling is not supported.",
+            f"Configured model '{model}' did not return tool_calls when tool_choice='required'; "
+            "native function calling is not supported.",
             category="tool_calling_unsupported",
             retryable=False,
         )

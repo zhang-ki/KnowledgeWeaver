@@ -48,7 +48,10 @@ class _LocalReranker:
     def __init__(self, config: dict[str, str]) -> None:
         self.b07_dev_local_config = config
 
-    async def rerank(self, query: str, hits: list[object], context: object, limit: int) -> list[object]:
+    async def rerank(
+        self, query: str, hits: list[object], context: object, limit: int
+    ) -> list[object]:
+        _ = (query, hits, context, limit)
         raise AssertionError("construction preflight must not invoke the reranker")
 
 
@@ -79,6 +82,7 @@ def _local_services() -> dict[str, tuple[str, int]]:
 
 class _NoNetworkQdrantClient:
     def __init__(self, url: str, *, api_key: str | None = None) -> None:
+        _ = api_key
         parsed = urlsplit(url)
         self._client = SimpleNamespace(_host=parsed.hostname, _port=parsed.port)
 
@@ -160,12 +164,18 @@ def test_endpoint_preflight_refuses_non_loopback_before_connecting() -> None:
     assert check.detail == "endpoint is not a valid loopback TCP address"
 
 
+def _ok_probe(component: str, host: str, port: int) -> FixedAgentDevCheck:
+    _ = (host, port)
+    return FixedAgentDevCheck(component, True, "test loopback")
+
+
 @pytest.mark.parametrize("kind", ["fake", "cloud"])
 def test_preflight_rejects_fake_and_cloud_rerankers(tmp_path, kind: str) -> None:
-    if kind == "fake":
-        build = lambda _ledger: FakeProvider()
-    else:
-        build = lambda _ledger: CloudReranker.__new__(CloudReranker)
+    def build(_ledger: BudgetLedger) -> object:
+        if kind == "fake":
+            return FakeProvider()
+        return CloudReranker.__new__(CloudReranker)
+
     factory, _config = _local_factory(tmp_path, build)
 
     report = preflight_fixed_agent_dev(
@@ -176,7 +186,9 @@ def test_preflight_rejects_fake_and_cloud_rerankers(tmp_path, kind: str) -> None
         generation_profile=None,
     )
 
-    reranker_check = next(item for item in report.checks if item.component == "separate local reranker")
+    reranker_check = next(
+        item for item in report.checks if item.component == "separate local reranker"
+    )
     assert reranker_check.available is False
     assert "construction failed" in reranker_check.detail
     assert report.component_config_sha256 is None
@@ -187,11 +199,7 @@ def test_preflight_binds_sha_to_actual_channel_configuration(tmp_path, monkeypat
         tmp_path,
         lambda _ledger: _LocalReranker(local_config),
     )
-    monkeypatch.setattr(
-        fixed_agent_dev,
-        "_probe_endpoint",
-        lambda component, host, port: FixedAgentDevCheck(component, True, "test loopback"),
-    )
+    monkeypatch.setattr(fixed_agent_dev, "_probe_endpoint", _ok_probe)
     first = _components(tmp_path, "first", monkeypatch)
     second = _components(tmp_path, "second", monkeypatch)
 
@@ -217,16 +225,14 @@ def test_preflight_binds_sha_to_actual_channel_configuration(tmp_path, monkeypat
     assert first_report.component_config_sha256 != second_report.component_config_sha256
 
 
-def test_builder_constructs_budget_bound_ports_without_invoking_providers(tmp_path, monkeypatch) -> None:
+def test_builder_constructs_budget_bound_ports_without_invoking_providers(
+    tmp_path, monkeypatch
+) -> None:
     factory, local_config = _local_factory(
         tmp_path,
         lambda _ledger: _LocalReranker(local_config),
     )
-    monkeypatch.setattr(
-        fixed_agent_dev,
-        "_probe_endpoint",
-        lambda component, host, port: FixedAgentDevCheck(component, True, "test loopback"),
-    )
+    monkeypatch.setattr(fixed_agent_dev, "_probe_endpoint", _ok_probe)
     store, channel_factory, graph = _components(tmp_path, "assembly", monkeypatch)
     assembly = build_fixed_agent_dev_assembly(
         knowledge_store=store,
@@ -256,7 +262,11 @@ def test_builder_constructs_budget_bound_ports_without_invoking_providers(tmp_pa
     assert retrievers["graph"] is graph
     assert isinstance(retrievers["hybrid"], HybridRetriever)
     assert retrievers["hybrid"].reranker is None
-    assert retrievers["hybrid"].channels == {key: value for key, value in retrievers.items() if key in {"bm25", "dense", "symbol", "entity"}}
+    assert retrievers["hybrid"].channels == {
+        key: value
+        for key, value in retrievers.items()
+        if key in {"bm25", "dense", "symbol", "entity"}
+    }
     assert retrievers["dense"].index.provider.budget is ledger
     assert len(assembly.generation_config_sha256) == 64
     assert len(assembly.component_config_sha256) == 64
@@ -290,7 +300,9 @@ def test_loopback_constructor_builds_the_actual_b04_channel_types(tmp_path, monk
     assert "unit-test-only" not in str(fixed_agent_dev._safe_config(constructor))
 
 
-def test_builder_fails_closed_before_any_query_when_local_reranker_is_absent(tmp_path, monkeypatch) -> None:
+def test_builder_fails_closed_before_any_query_when_local_reranker_is_absent(
+    tmp_path, monkeypatch
+) -> None:
     store, channel_factory, graph = _components(tmp_path, "blocked", monkeypatch)
     with pytest.raises(FixedAgentDevPreflightError) as caught:
         build_fixed_agent_dev_assembly(
@@ -350,11 +362,7 @@ async def test_dev_only_text_reranker_scores_hydrated_text_and_uses_stable_order
 
 
 def test_dev_only_text_assembly_cannot_create_a_formal_route_adapter(tmp_path, monkeypatch) -> None:
-    monkeypatch.setattr(
-        fixed_agent_dev,
-        "_probe_endpoint",
-        lambda component, host, port: FixedAgentDevCheck(component, True, "test loopback"),
-    )
+    monkeypatch.setattr(fixed_agent_dev, "_probe_endpoint", _ok_probe)
     store, channel_factory, graph = _components(tmp_path, "dev-text", monkeypatch)
     assembly = build_fixed_agent_dev_assembly(
         knowledge_store=store,

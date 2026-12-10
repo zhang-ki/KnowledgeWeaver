@@ -39,7 +39,11 @@ class SymbolIndex:
         if not path.exists():
             return []
         symbol = _norm(query.symbol or query.text)
-        raw_tokens = [tok.strip(".") for tok in re.findall(r"[a-z0-9_.]+", symbol) if tok.strip(".")] if symbol else []
+        raw_tokens = (
+            [tok.strip(".") for tok in re.findall(r"[a-z0-9_.]+", symbol) if tok.strip(".")]
+            if symbol
+            else []
+        )
         query_tokens = list(dict.fromkeys(tok for tok in raw_tokens if len(tok) >= 2))
         dotted_tokens = [tok for tok in query_tokens if "." in tok]
         plain_tokens = [tok for tok in query_tokens if "." not in tok]
@@ -54,7 +58,9 @@ class SymbolIndex:
             for j, second in enumerate(plain_tokens[:6]):
                 if i != j and first not in _GENERIC_METHOD_TOKENS:
                     qualified_pairs.append((first, second))
-        has_qualifier = any(tok not in _GENERIC_METHOD_TOKENS for tok in plain_tokens) or bool(dotted_tokens)
+        has_qualifier = any(
+            tok not in _GENERIC_METHOD_TOKENS for tok in plain_tokens
+        ) or bool(dotted_tokens)
 
         allowed = None if query.context.source_ids is None else set(query.context.source_ids)
         scores: dict[str, float] = defaultdict(float)
@@ -68,7 +74,10 @@ class SymbolIndex:
             if (
                 name == symbol
                 or (symbol and "." in symbol and name.endswith(f".{symbol}"))
-                or (dotted_tokens and any(name == tok or name.endswith(f".{tok}") for tok in dotted_tokens))
+                or (
+                    dotted_tokens
+                    and any(name == tok or name.endswith(f".{tok}") for tok in dotted_tokens)
+                )
             ):
                 row_score = max(row_score, 3.0)
             if qualified_pairs:
@@ -76,7 +85,9 @@ class SymbolIndex:
                     pair = f"{cls_tok}.{member_tok}"
                     if name == pair or name.endswith(f".{pair}"):
                         row_score = max(row_score, 2.8)
-                    elif (f".{cls_tok}." in name or name.startswith(f"{cls_tok}.")) and member_tok in name.split(".")[-1]:
+                    elif (
+                        f".{cls_tok}." in name or name.startswith(f"{cls_tok}.")
+                    ) and member_tok in name.split(".")[-1]:
                         row_score = max(row_score, 2.4)
             if symbol and name.endswith(f".{symbol}"):
                 row_score = max(row_score, 2.2)
@@ -97,8 +108,16 @@ class SymbolIndex:
                         row_score = max(row_score, 1.5 + 0.1 / (1 + len(tail)))
             if row_score > 0.0:
                 scores[row["chunk_id"]] = max(scores[row["chunk_id"]], row_score)
-        ordered = sorted(scores.items(), key=lambda item: (-item[1], item[0]))[:query.top_k]
-        return [IndexCandidate(chunk_id=key, rank=i, raw_score=score, score_direction=ScoreDirection.higher) for i, (key, score) in enumerate(ordered, 1)]
+        ordered = sorted(scores.items(), key=lambda item: (-item[1], item[0]))[: query.top_k]
+        return [
+            IndexCandidate(
+                chunk_id=key,
+                rank=i,
+                raw_score=score,
+                score_direction=ScoreDirection.higher,
+            )
+            for i, (key, score) in enumerate(ordered, 1)
+        ]
 
 
 class EntityIndex:
@@ -137,5 +156,13 @@ class EntityIndex:
                 if name
             ):
                 scores[row["chunk_id"]] = max(scores[row["chunk_id"]], 1.0)
-        ordered = sorted(scores.items(), key=lambda item: (-item[1], item[0]))[:query.top_k]
-        return [IndexCandidate(chunk_id=key, rank=i, raw_score=score, score_direction=ScoreDirection.higher) for i, (key, score) in enumerate(ordered, 1)]
+        ordered = sorted(scores.items(), key=lambda item: (-item[1], item[0]))[: query.top_k]
+        return [
+            IndexCandidate(
+                chunk_id=key,
+                rank=i,
+                raw_score=score,
+                score_direction=ScoreDirection.higher,
+            )
+            for i, (key, score) in enumerate(ordered, 1)
+        ]

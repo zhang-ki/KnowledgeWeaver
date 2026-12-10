@@ -76,7 +76,9 @@ class CacheStateReceipt(BaseModel):
             self.controlled_components
         ) and all(item.verified for item in self.operations)
         if self.applied_state is not None and not all_verified:
-            raise ValueError("applied cache state requires a verified operation for every component")
+            raise ValueError(
+                "applied cache state requires a verified operation for every component"
+            )
         if self.complete and (
             self.applied_state != self.requested_state
             or self.uncontrolled_components
@@ -123,7 +125,9 @@ class CacheStateController:
                 raise ValueError("cache participant IDs must be unique within a route")
             profiles[route_id] = CacheRouteProfile(
                 route_id=route_id,
-                participants=tuple(sorted(profile.participants, key=lambda item: item.component_id)),
+                participants=tuple(
+                    sorted(profile.participants, key=lambda item: item.component_id)
+                ),
                 uncontrolled_components=tuple(sorted(set(profile.uncontrolled_components))),
                 inventory_sha256=profile.inventory_sha256,
             )

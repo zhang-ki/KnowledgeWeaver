@@ -101,7 +101,9 @@ async def _member_ids(session: Any, generation_id: str) -> dict[str, list[str]]:
 class PostgresGoldProjectionLookup:
     """Load immutable Generation members through the configured Postgres store."""
 
-    def __init__(self, store: PersistedGenerationLookup, database: _ReadDatabase | None = None) -> None:
+    def __init__(
+        self, store: PersistedGenerationLookup, database: _ReadDatabase | None = None
+    ) -> None:
         self._store = store
         selected_database = database if database is not None else getattr(store, "database", None)
         if selected_database is None:
@@ -135,9 +137,7 @@ class PostgresGoldProjectionLookup:
             document_rows = await rows_for(DocumentRow, members["document"], "Document")
             chunk_rows = await rows_for(ChunkRow, members["chunk"], "Chunk")
             evidence_rows = await rows_for(EvidenceRow, members["evidence"], "Evidence")
-            provenance_rows = await rows_for(
-                ProvenanceRow, members["provenance"], "Provenance"
-            )
+            provenance_rows = await rows_for(ProvenanceRow, members["provenance"], "Provenance")
             entity_rows = await rows_for(EntityRow, members["entity"], "Entity")
             mention_rows = await rows_for(MentionRow, members["mention"], "Mention")
             relation_rows = await rows_for(RelationRow, members["relation"], "Relation")
@@ -160,9 +160,7 @@ class PostgresGoldProjectionLookup:
                 source_version_document_rows = list(result.all())
             actual_evidence_by_relation: dict[str, set[str]] = {}
             for row in relation_evidence_rows:
-                actual_evidence_by_relation.setdefault(row.relation_id, set()).add(
-                    row.evidence_id
-                )
+                actual_evidence_by_relation.setdefault(row.relation_id, set()).add(row.evidence_id)
 
             sources = tuple(
                 Source(
@@ -212,8 +210,7 @@ class PostgresGoldProjectionLookup:
             relations_list = [Relation.model_validate(row.payload) for row in relation_rows]
 
             actual_version_documents = {
-                (row.source_version_id, row.document_id)
-                for row in source_version_document_rows
+                (row.source_version_id, row.document_id) for row in source_version_document_rows
             }
             expected_version_documents = {
                 (version.id, file.document_id)
@@ -235,7 +232,8 @@ class PostgresGoldProjectionLookup:
                         or document.raw_hash != file.raw_hash
                     ):
                         raise ValueError(
-                            "persisted SourceVersion file is outside or differs from Generation Documents"
+                            "persisted SourceVersion file is outside or differs from "
+                            "Generation Documents"
                         )
 
             for row, chunk_item in zip(chunk_rows, chunks, strict=True):
@@ -308,7 +306,9 @@ class PostgresGoldProjectionLookup:
                     or actual_evidence != set(relation_item.evidence_ids)
                     or not actual_evidence.issubset(set(members["evidence"]))
                 ):
-                    raise ValueError("persisted Relation columns or Evidence links differ from its payload")
+                    raise ValueError(
+                        "persisted Relation columns or Evidence links differ from its payload"
+                    )
 
             return PersistedGoldProjection(
                 generation=generation,

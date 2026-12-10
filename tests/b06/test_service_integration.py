@@ -54,11 +54,14 @@ async def _service_call(label: str, operation: Awaitable[Any]) -> Any:
     try:
         return await operation
     except Exception as exc:  # noqa: BLE001 - hide provider/client exception details from test output.
-        pytest.fail(f"{label} failed ({type(exc).__name__}); inspect local service logs securely", pytrace=False)
+        pytest.fail(
+            f"{label} failed ({type(exc).__name__}); inspect local service logs securely",
+            pytrace=False,
+        )
 
 
 class _DeterministicIntegrationProvider:
-    """Only supplies schema-valid native tool_calls and answers; storage and retrieval remain real."""
+    """Supplies schema-valid native tool_calls and answers; storage and retrieval stay real."""
 
     def __init__(
         self,
@@ -77,6 +80,7 @@ class _DeterministicIntegrationProvider:
         self._turn = 0
 
     async def generate(self, request: LLMRequest) -> LLMResult:
+        del request
         raise AssertionError("legacy generate router/verifier must not be called")
 
     async def generate_tool_turn(self, request: Any) -> Any:
@@ -117,11 +121,17 @@ class _DeterministicIntegrationProvider:
                     "role": "assistant",
                     "content": "",
                     "tool_calls": [
-                        {"id": call_id, "type": "function", "function": {"name": tool_name, "arguments": raw}}
+                        {
+                            "id": call_id,
+                            "type": "function",
+                            "function": {"name": tool_name, "arguments": raw},
+                        }
                     ],
                 },
                 finish_reason="tool_calls",
-                usage=ModelTokenUsage(input_tokens=16, output_tokens=12, count_kind=CountKind.exact),
+                usage=ModelTokenUsage(
+                    input_tokens=16, output_tokens=12, count_kind=CountKind.exact
+                ),
                 provider_request_id=f"int-{self._turn}",
                 model="deterministic-integration-fixture",
                 revision="schema-output-v1",
@@ -138,7 +148,9 @@ class _DeterministicIntegrationProvider:
         if not self.answerable:
             payload = {"status": "insufficient", "claims": [], "unanswered": ["unanswerable"]}
         else:
-            claim_evidence_ids = path_evidence_ids or ([passages[0]["evidence_id"]] if passages else [])
+            claim_evidence_ids = path_evidence_ids or (
+                [passages[0]["evidence_id"]] if passages else []
+            )
             payload = {
                 "status": "answered" if claim_evidence_ids else "insufficient",
                 "claims": (
@@ -201,9 +213,7 @@ async def _delete_owned_provenance(database: Database, source_ids: list[str]) ->
             await session.execute(
                 delete(EvidenceRow).where(EvidenceRow.provenance_id.in_(provenance_ids))
             )
-            await session.execute(
-                delete(ProvenanceRow).where(ProvenanceRow.id.in_(provenance_ids))
-            )
+            await session.execute(delete(ProvenanceRow).where(ProvenanceRow.id.in_(provenance_ids)))
         await session.commit()
 
 
@@ -277,7 +287,9 @@ async def _run_real_service_scenario(scenario: str) -> None:
                 "Qdrant collection preflight",
                 pipeline.dense.client.collection_exists(collection),
             ):
-                pytest.fail("unique synthetic Qdrant collection already exists; refusing to alter it")
+                pytest.fail(
+                    "unique synthetic Qdrant collection already exists; refusing to alter it"
+                )
             collection_owned = True
             report = await _service_call(
                 "synthetic ingest",
@@ -294,7 +306,7 @@ async def _run_real_service_scenario(scenario: str) -> None:
                         ),
                         idempotency_key=f"b06-agent-service-{uuid4()}",
                     ),
-                )
+                ),
             )
             assert report.generation_id is not None
             assert report.counts.get("entities", 0) >= 3
@@ -321,9 +333,7 @@ async def _run_real_service_scenario(scenario: str) -> None:
                     required_source_types=[SourceKind.python_repo],
                 )
                 facets = [direct_facet, path_facet]
-                query_text = (
-                    "How does entrypoint reach normalizevalue through dispatchstep?"
-                )
+                query_text = "How does entrypoint reach normalizevalue through dispatchstep?"
                 integration_provider = _DeterministicIntegrationProvider(
                     scenario=scenario,
                     partial_facet_id=direct_facet.id,
@@ -352,9 +362,7 @@ async def _run_real_service_scenario(scenario: str) -> None:
             if scenario == "seeded_graph":
                 seed_probe = await _service_call(
                     "persisted Entity seed preflight",
-                    EntityRetriever(
-                        pipeline.entity, pipeline.knowledge_store
-                    ).retrieve(
+                    EntityRetriever(pipeline.entity, pipeline.knowledge_store).retrieve(
                         RetrievalQuery(
                             text="entrypoint",
                             context=context,
@@ -421,8 +429,7 @@ async def _run_real_service_scenario(scenario: str) -> None:
                 assert any(result.hits for result in recorders["dense"].results)
                 assert not recorders["graph"].results
                 assert all(
-                    (entry.get("selected_action") or {}).get("tool") != "graph"
-                    for entry in trace
+                    (entry.get("selected_action") or {}).get("tool") != "graph" for entry in trace
                 )
                 assert trace[-1]["protocol"] == "openai_chat_tools"
                 assert trace[-1]["stop_reason"] == "actions_exhausted"
@@ -438,14 +445,10 @@ async def _run_real_service_scenario(scenario: str) -> None:
                     if (entry.get("selected_action") or {}).get("tool") == "graph"
                 ]
                 assert graph_entries
-                assert any(
-                    entry["selected_action"].get("hops") == 2 for entry in graph_entries
-                )
+                assert any(entry["selected_action"].get("hops") == 2 for entry in graph_entries)
                 assert recorders["graph"].results
                 graph_paths = [
-                    path
-                    for result in recorders["graph"].results
-                    for path in result.paths
+                    path for result in recorders["graph"].results for path in result.paths
                 ]
                 multihop_paths = [path for path in graph_paths if len(path.steps) >= 2]
                 assert multihop_paths, [len(path.steps) for path in graph_paths]
@@ -457,14 +460,10 @@ async def _run_real_service_scenario(scenario: str) -> None:
                 evidence_ids = {evidence.id for evidence in snapshot.evidence}
 
                 claim_evidence_ids = {
-                    evidence_id
-                    for claim in answer.claims
-                    for evidence_id in claim.evidence_ids
+                    evidence_id for claim in answer.claims for evidence_id in claim.evidence_ids
                 }
                 claim_relation_ids = {
-                    relation_id
-                    for claim in answer.claims
-                    for relation_id in claim.relation_ids
+                    relation_id for claim in answer.claims for relation_id in claim.relation_ids
                 }
                 closed_path = None
                 for path in sorted(
@@ -474,18 +473,19 @@ async def _run_real_service_scenario(scenario: str) -> None:
                 ):
                     path_relation_ids = {step.relation_id for step in path.steps}
                     path_evidence_ids = {
-                        evidence_id
-                        for step in path.steps
-                        for evidence_id in step.evidence_ids
+                        evidence_id for step in path.steps for evidence_id in step.evidence_ids
                     }
-                    if path_relation_ids <= claim_relation_ids and path_evidence_ids <= claim_evidence_ids:
+                    if (
+                        path_relation_ids <= claim_relation_ids
+                        and path_evidence_ids <= claim_evidence_ids
+                    ):
                         closed_path = path
                         break
                 assert closed_path is not None
                 assert len(closed_path.entity_ids) == len(closed_path.steps) + 1
                 assert all(
                     left.to_id == right.from_id
-                    for left, right in zip(closed_path.steps, closed_path.steps[1:])
+                    for left, right in zip(closed_path.steps, closed_path.steps[1:], strict=False)
                 )
                 for step in closed_path.steps:
                     assert step.relation_id in relation_by_id

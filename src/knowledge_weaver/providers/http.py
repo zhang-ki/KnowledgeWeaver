@@ -19,6 +19,22 @@ _TOOL_REJECTION_CUES = (
 )
 
 
+_CONTEXT_LENGTH_CUES = (
+    "exceeds the available context size",
+    "context_length_exceeded",
+    "maximum context length",
+    "context window",
+    "too many tokens",
+)
+
+
+def _is_context_length_exceeded(status: int, raw_text: str) -> bool:
+    if status != 400:
+        return False
+    snippet = raw_text[:600].casefold()
+    return any(cue in snippet for cue in _CONTEXT_LENGTH_CUES)
+
+
 def _is_tool_calling_rejection(status: int, raw_text: str) -> bool:
     if status not in {400, 404, 422, 501}:
         return False
@@ -76,7 +92,13 @@ class HttpxJsonTransport:
                 category="timeout",
                 retryable=True,
             ) from None
-        except (httpx.InvalidURL, httpx.UnsupportedProtocol, httpx.LocalProtocolError, TypeError, ValueError):
+        except (
+            httpx.InvalidURL,
+            httpx.UnsupportedProtocol,
+            httpx.LocalProtocolError,
+            TypeError,
+            ValueError,
+        ):
             raise ProviderUnavailable(
                 "provider request was invalid",
                 category="request_invalid",
@@ -94,10 +116,19 @@ class HttpxJsonTransport:
 
         status = response.status_code
         if status >= 400:
-            if "tools" in payload and _is_tool_calling_rejection(status, response.text or ""):
+            raw_err = response.text or ""
+            if _is_context_length_exceeded(status, raw_err):
+                raise ProviderUnavailable(
+                    "provider request exceeded model context window",
+                    category="context_length_exceeded",
+                    retryable=False,
+                    http_status=status,
+                )
+            if "tools" in payload and _is_tool_calling_rejection(status, raw_err):
                 model_name = str(payload.get("model") or "unknown")
                 raise ProviderUnavailable(
-                    f"Configured model '{model_name}' does not support native Chat Completions function calling (HTTP {status}).",
+                    f"Configured model '{model_name}' does not support native Chat Completions "
+                    f"function calling (HTTP {status}).",
                     category="tool_calling_unsupported",
                     retryable=False,
                     http_status=status,
