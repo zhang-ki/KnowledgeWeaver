@@ -42,6 +42,8 @@ $env:KW_KS_INTERNAL_API_URL = "http://127.0.0.1:8080"
 $env:KW_KS_INTERNAL_SYNC_TOKEN = "<shared-internal-token>"
 ```
 
+**来源映射维护（2026-12-13，格式 v1）**　每个映射文件由一个 MQ Bridge 进程负责写入。桥接服务先写临时文件，再原子替换旧文件。同一次回答的引用共用一份映射快照。若提示映射文件结构无效，请保留原文件并核对备份，避免覆盖历史版本对应关系。
+
 ## 3. 启动命令
 
 ### 一键启动 / 停止（完整脚本与端口清单见 `D:\agent\KnowSphere\scripts\README.md`）

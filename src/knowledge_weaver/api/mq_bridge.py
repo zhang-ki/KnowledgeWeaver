@@ -4,14 +4,10 @@ from __future__ import annotations
 
 import hashlib
 import inspect
-import io
 import json
 import os
-import re
 import shutil
-import stat
 import sys
-import tempfile
 import threading
 import time
 import zipfile
@@ -20,22 +16,32 @@ from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import suppress
 from dataclasses import dataclass
-from datetime import UTC, datetime
-from pathlib import Path, PureWindowsPath
+from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 import httpx
 
-from knowledge_weaver.ingestion.paths import (
-    MAX_ARCHIVE_COMPRESSION_RATIO,
-    MAX_ARCHIVE_MEMBERS,
-    MAX_ARCHIVE_UNCOMPRESSED_BYTES,
-    is_supported_path,
-    normalize_relative_path,
+from knowledge_weaver.api.bridge_events import (
+    CONTRACT_VERSION,  # noqa: F401 - preserve existing bridge imports
+    build_completed_event,
+    build_failed_event,
+    build_resource_sync_failed_event,
+    build_resource_synced_event,
+    build_resource_syncing_event,
+    build_running_event,
+    extract_tool_traces,  # noqa: F401 - preserve existing bridge imports
 )
-from knowledge_weaver.models import SourceKind
+from knowledge_weaver.api.source_mapping import KsSourceMappingStore, normalize_optional_uuid
+from knowledge_weaver.api.upload_staging import (
+    _stage_zip_upload,
+    _validate_internal_payload_ref,
+    fetch_resource_content,
+    sanitize_staged_filename,
+    source_kind_for_filename,
+    stage_single_file,
+    staged_upload_filename,  # noqa: F401 - preserve existing bridge imports
+)
 from knowledge_weaver.ui.app import ApiError, KwApiClient
 
 
@@ -60,7 +66,6 @@ class BridgeShutdownError(RuntimeError):
     """Raised when an in-flight command or poll is interrupted by graceful bridge shutdown."""
 
 
-CONTRACT_VERSION = "kw-external-v1"
 DEFAULT_EXCHANGE = "knowsphere.agent.exchange"
 DEFAULT_COMMAND_QUEUE = "kw.commands"
 DEFAULT_COMMAND_BINDING = "kw.command.task.#"
@@ -111,10 +116,6 @@ def corpus_id_for_space(space_id: str) -> str:
         return str(uuid5(NAMESPACE_URL, f"knowsphere:space:{cleaned}"))
 
 
-def _utc_now_iso() -> str:
-    return datetime.now(UTC).isoformat().replace("+00:00", "Z")
-
-
 def parse_command_envelope(raw_body: bytes | str) -> dict[str, Any]:
     """Parse and validate a KnowSphere PlatformMessageEnvelope JSON payload."""
     text = raw_body.decode("utf-8") if isinstance(raw_body, bytes) else raw_body
@@ -144,395 +145,6 @@ def parse_command_envelope(raw_body: bytes | str) -> dict[str, Any]:
     }
 
 
-def build_running_event(*, task_id: str, trace_id: str, command_message_id: str) -> dict[str, Any]:
-    """Build a kw-external-v1 RUNNING InboundAgentMessage."""
-    return {
-        "messageId": f"kw-evt:{command_message_id}:running",
-        "taskId": task_id,
-        "kind": "RUNNING",
-        "traceId": trace_id,
-        "resultDraft": None,
-        "errorCode": None,
-        "errorMessage": None,
-        "retryable": False,
-        "occurredAt": _utc_now_iso(),
-    }
-
-
-def build_failed_event(
-    *,
-    task_id: str,
-    trace_id: str,
-    command_message_id: str,
-    error_code: str,
-    error_message: str,
-    retryable: bool,
-) -> dict[str, Any]:
-    """Build a kw-external-v1 FAILED InboundAgentMessage."""
-    return {
-        "messageId": f"kw-evt:{command_message_id}:failed",
-        "taskId": task_id,
-        "kind": "FAILED",
-        "traceId": trace_id,
-        "resultDraft": None,
-        "errorCode": error_code,
-        "errorMessage": error_message[:500],
-        "retryable": retryable,
-        "occurredAt": _utc_now_iso(),
-    }
-
-
-def build_resource_syncing_event(
-    *,
-    command_message_id: str,
-    trace_id: str,
-    resource_id: str,
-    space_id: str,
-    kw_source_id: str | None = None,
-) -> dict[str, Any]:
-    """Build a kw-external-v1 RESOURCE_SYNCING InboundAgentMessage."""
-    return {
-        "messageId": f"kw-evt:{command_message_id}:resource_syncing",
-        "taskId": None,
-        "kind": "RESOURCE_SYNCING",
-        "traceId": trace_id,
-        "resourceId": resource_id,
-        "spaceId": space_id,
-        "kwSourceId": kw_source_id,
-        "commitSha": None,
-        "revisionId": None,
-        "errorCode": None,
-        "errorMessage": None,
-        "retryable": False,
-        "occurredAt": _utc_now_iso(),
-    }
-
-
-def build_resource_synced_event(
-    *,
-    command_message_id: str,
-    trace_id: str,
-    resource_id: str,
-    space_id: str,
-    kw_source_id: str,
-    commit_sha: str | None = None,
-    revision_id: str | None = None,
-) -> dict[str, Any]:
-    """Build a kw-external-v1 RESOURCE_SYNCED InboundAgentMessage."""
-    return {
-        "messageId": f"kw-evt:{command_message_id}:resource_synced",
-        "taskId": None,
-        "kind": "RESOURCE_SYNCED",
-        "traceId": trace_id,
-        "resourceId": resource_id,
-        "spaceId": space_id,
-        "kwSourceId": kw_source_id,
-        "commitSha": commit_sha,
-        "revisionId": revision_id,
-        "errorCode": None,
-        "errorMessage": None,
-        "retryable": False,
-        "occurredAt": _utc_now_iso(),
-    }
-
-
-def build_resource_sync_failed_event(
-    *,
-    command_message_id: str,
-    trace_id: str,
-    resource_id: str,
-    space_id: str,
-    kw_source_id: str | None = None,
-    error_code: str,
-    error_message: str,
-    retryable: bool,
-) -> dict[str, Any]:
-    """Build a kw-external-v1 RESOURCE_SYNC_FAILED InboundAgentMessage."""
-    return {
-        "messageId": f"kw-evt:{command_message_id}:resource_sync_failed",
-        "taskId": None,
-        "kind": "RESOURCE_SYNC_FAILED",
-        "traceId": trace_id,
-        "resourceId": resource_id,
-        "spaceId": space_id,
-        "kwSourceId": kw_source_id,
-        "commitSha": None,
-        "revisionId": None,
-        "errorCode": error_code,
-        "errorMessage": error_message[:500],
-        "retryable": retryable,
-        "occurredAt": _utc_now_iso(),
-    }
-
-
-def _status_detail(answer_status: str | None) -> str:
-    normalized = (answer_status or "").lower()
-    if normalized == "answered":
-        return "ANSWERED"
-    if normalized == "conflicted":
-        return "CONFLICTED"
-    return "INSUFFICIENT"
-
-
-def _format_locator_hint(
-    locator: dict[str, Any] | None,
-    relative_path: str | None,
-    *,
-    is_historical: bool = False,
-    commit_sha: str | None = None,
-    revision_id: str | None = None,
-) -> str | None:
-    if not locator and not relative_path:
-        return None
-    path = relative_path or (locator.get("path") if locator else None) or "source"
-    if locator and "line_start" in locator and "line_end" in locator:
-        hint = f"{path}#L{locator['line_start']}-L{locator['line_end']}"
-    elif locator and "page" in locator:
-        hint = f"{path}#page={locator['page']}"
-    else:
-        hint = str(path)
-    if is_historical:
-        if commit_sha and commit_sha.strip():
-            hint = f"{hint} @{commit_sha.strip()[:7]}"
-        elif revision_id and revision_id.strip():
-            hint = f"{hint} (rev:{revision_id.strip()[:8]})"
-    return hint[:250]
-
-
-def extract_tool_traces(trace: Any) -> list[dict[str, Any]]:
-    """Convert raw KW Investigation trace entries into compact kw-external-v1 toolTraces."""
-    if not isinstance(trace, list):
-        return []
-    items: list[dict[str, Any]] = []
-    for entry in trace:
-        if not isinstance(entry, dict):
-            continue
-        tc = entry.get("tool_call")
-        action = entry.get("selected_action")
-        if not isinstance(tc, dict) and not isinstance(action, dict):
-            continue
-        tool_name = (
-            str(tc.get("name") or "").strip()
-            if isinstance(tc, dict)
-            else str(action.get("tool") or "").strip()
-            if isinstance(action, dict)
-            else ""
-        )
-        if not tool_name:
-            continue
-        tc_args = tc.get("arguments") if isinstance(tc, dict) else None
-        action_args = action.get("arguments") if isinstance(action, dict) else None
-        raw_args: dict[str, Any] = (
-            dict(tc_args)
-            if isinstance(tc_args, dict)
-            else dict(action_args)
-            if isinstance(action_args, dict)
-            else {}
-        )
-        raw_res = entry.get("tool_result_returned")
-        res: dict[str, Any] = raw_res if isinstance(raw_res, dict) else {}
-        raw_obs = entry.get("observation")
-        obs: dict[str, Any] = raw_obs if isinstance(raw_obs, dict) else {}
-        raw_usage = obs.get("usage")
-        usage: dict[str, Any] = raw_usage if isinstance(raw_usage, dict) else {}
-        raw_offered = res.get("offered_evidence_ids")
-        offered_ids = (
-            [str(eid) for eid in raw_offered[:50] if eid] if isinstance(raw_offered, list) else []
-        )
-        raw_step = entry.get("step")
-        raw_turn = entry.get("turn")
-        raw_hits = res.get("hit_count")
-        raw_new = obs.get("new_evidence_count")
-        raw_elapsed = usage.get("elapsed_ms")
-        raw_err = entry.get("error_code") or res.get("error") or obs.get("error")
-        raw_stop = entry.get("stop_reason")
-        items.append(
-            {
-                "step": int(raw_step) if isinstance(raw_step, int) else len(items) + 1,
-                "turn": int(raw_turn) if isinstance(raw_turn, int) else None,
-                "toolName": tool_name,
-                "arguments": raw_args,
-                "hitCount": int(raw_hits) if isinstance(raw_hits, int) else 0,
-                "offeredEvidenceIds": offered_ids,
-                "newEvidenceCount": int(raw_new) if isinstance(raw_new, int) else 0,
-                "elapsedMs": int(raw_elapsed) if isinstance(raw_elapsed, int) else None,
-                "errorCode": str(raw_err) if raw_err else None,
-                "stopReason": str(raw_stop) if raw_stop else None,
-            }
-        )
-    return items
-
-
-def build_completed_event(
-    *,
-    task_id: str,
-    trace_id: str,
-    command_message_id: str,
-    investigation: dict[str, Any],
-    evidences: dict[str, dict[str, Any]],
-    source_metadata_by_id: dict[str, dict[str, Any]] | None = None,
-    summary_covered_until: str | None = None,
-    summary_covered_turns: int | None = None,
-) -> dict[str, Any]:
-    """Build a kw-external-v1 COMPLETED InboundAgentMessage from investigation + evidence."""
-    answer = investigation.get("answer") or {}
-    claims = answer.get("claims") or []
-    summary_parts = [str(c.get("text", "")).strip() for c in claims if c.get("text")]
-    summary = (
-        "\n".join(summary_parts) if summary_parts else "No grounded claims found for the query."
-    )
-    if len(summary) > 8000:
-        summary = summary[:7997] + "..."
-
-    references: list[dict[str, Any]] = []
-    seen_ev_ids: set[str] = set()
-    gen_id = (answer.get("context") or {}).get("generation_id") or ""
-    meta_map = source_metadata_by_id or {}
-    for claim in claims:
-        for ev_id in claim.get("evidence_ids") or []:
-            if ev_id in seen_ev_ids:
-                continue
-            seen_ev_ids.add(ev_id)
-            ev = evidences.get(ev_id, {})
-            kw_source_id = str(ev.get("source_id") or "").strip()
-            meta = meta_map.get(kw_source_id) or {}
-            is_historical = bool(ev.get("is_historical", False))
-            source_revision_id = str(ev["revision_id"]).strip() if ev.get("revision_id") else None
-            commit_sha = str(ev["commit_sha"]).strip() if ev.get("commit_sha") else None
-            ev_gen_id = str(ev.get("generation_id") or gen_id or "")
-            rev_ver_map = meta.get("revision_version_map")
-            mapped_rev_version: str | None = None
-            if (
-                source_revision_id
-                and isinstance(rev_ver_map, dict)
-                and isinstance(rev_ver_map.get(source_revision_id), str)
-                and rev_ver_map[source_revision_id].strip()
-            ):
-                mapped_rev_version = rev_ver_map[source_revision_id].strip()
-            if mapped_rev_version is not None:
-                resource_version_id: str | None = mapped_rev_version
-            elif is_historical:
-                # Never stamp the latest KS version_id onto an unmapped historical citation.
-                resource_version_id = None
-            else:
-                resource_version_id = meta.get("version_id") or None
-            display_label = str(
-                ev.get("source_name") or meta.get("display_name") or "KnowledgeWeaver Source"
-            )[:250]
-            references.append(
-                {
-                    "id": str(uuid5(NAMESPACE_URL, f"kw:ref:{task_id}:{ev_id}")),
-                    "referenceType": "EVIDENCE_SUMMARY",
-                    "knowledgeBaseId": meta.get("knowledge_base_id") or None,
-                    "resourceId": meta.get("resource_id") or None,
-                    "resourceVersionId": resource_version_id,
-                    "displayLabel": display_label,
-                    "excerptSummary": (ev.get("quote") or "")[:400] or None,
-                    "locatorHint": _format_locator_hint(
-                        ev.get("locator"),
-                        ev.get("relative_path"),
-                        is_historical=is_historical,
-                        commit_sha=commit_sha,
-                        revision_id=source_revision_id,
-                    ),
-                    "opaqueRef": f"kw:evidence:{ev_gen_id}:{ev_id}"[:250],
-                    "authorizationRequired": True,
-                    "isHistorical": is_historical,
-                    "sourceRevisionId": source_revision_id,
-                    "commitSha": commit_sha,
-                }
-            )
-
-    tool_traces = extract_tool_traces(investigation.get("trace"))
-    return {
-        "messageId": f"kw-evt:{command_message_id}:completed",
-        "taskId": task_id,
-        "kind": "COMPLETED",
-        "traceId": trace_id,
-        "resultDraft": {
-            "id": str(uuid5(NAMESPACE_URL, f"kw:result:{task_id}:{command_message_id}")),
-            "resultType": "ANSWER_SUMMARY",
-            "title": "KnowledgeWeaver Investigation",
-            "summary": summary,
-            "statusDetail": _status_detail(answer.get("status")),
-            "unansweredItems": list(answer.get("unanswered") or []),
-            "references": references,
-            "toolTraces": tool_traces,
-            "storageRef": None,
-            "executionMode": "KNOWLEDGEWEAVER",
-            "isMockResult": False,
-            "agentContractVersion": CONTRACT_VERSION,
-            "createdAt": _utc_now_iso(),
-        },
-        "errorCode": None,
-        "errorMessage": None,
-        "retryable": False,
-        "occurredAt": _utc_now_iso(),
-        **(
-            {
-                "conversationSummary": str(investigation["conversation_summary"]).strip()[:2000],
-                **({"summaryCoveredUntil": summary_covered_until} if summary_covered_until else {}),
-                **(
-                    {"summaryCoveredTurns": int(summary_covered_turns)}
-                    if isinstance(summary_covered_turns, int) and summary_covered_turns > 0
-                    else {}
-                ),
-            }
-            if isinstance(investigation.get("conversation_summary"), str)
-            and investigation["conversation_summary"].strip()
-            else {}
-        ),
-    }
-
-
-_SAFE_FILENAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
-_EXTENSION_TO_SOURCE_KIND: dict[str, str] = {
-    ".pdf": "pdf",
-    ".docx": "docx",
-    ".py": "python_repo",
-    ".zip": "python_repo",
-    ".md": "markdown",
-    ".markdown": "markdown",
-    ".txt": "markdown",
-    ".html": "markdown",
-}
-
-
-def source_kind_for_filename(file_name: str) -> str | None:
-    suffix = Path(file_name.strip()).suffix.lower()
-    return _EXTENSION_TO_SOURCE_KIND.get(suffix)
-
-
-_INTERNAL_PAYLOAD_REF_RE = re.compile(
-    r"^/api/v1/internal/[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*$"
-)
-MAX_INTERNAL_FETCH_BYTES = 100 * 1024 * 1024
-_REAL_HTTPX_GET = httpx.get
-
-
-def _validate_internal_payload_ref(base_url: str, payload_ref: str) -> str:
-    """Validate an internal KS content path strictly, blocking path traversal and redirects."""
-    if (
-        not payload_ref
-        or not payload_ref.startswith("/api/v1/internal/")
-        or not _INTERNAL_PAYLOAD_REF_RE.fullmatch(payload_ref)
-        or ".." in payload_ref.split("/")
-    ):
-        raise ValueError("Invalid internal resource payload_ref")
-    base_parts = urlsplit(base_url)
-    fetch_url = f"{base_url.rstrip('/')}{payload_ref}"
-    fetch_parts = urlsplit(fetch_url)
-    if (
-        fetch_parts.scheme != base_parts.scheme
-        or fetch_parts.netloc != base_parts.netloc
-        or not fetch_parts.path.startswith("/api/v1/internal/")
-        or fetch_parts.query
-        or fetch_parts.fragment
-    ):
-        raise ValueError("Invalid internal resource payload_ref")
-    return fetch_url
-
-
 def _supports_kwarg(fn: Any, name: str) -> bool:
     try:
         sig = inspect.signature(fn)
@@ -541,108 +153,6 @@ def _supports_kwarg(fn: Any, name: str) -> bool:
     return name in sig.parameters or any(
         p.kind is inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
     )
-
-
-def sanitize_staged_filename(file_name: str, fallback: str = "document.md") -> str:
-    base = Path(file_name.strip()).name if file_name else ""
-    cleaned = _SAFE_FILENAME_RE.sub("_", base).strip("._")
-    if not cleaned:
-        return fallback
-    stem_check = cleaned.split(".", 1)[0]
-    if PureWindowsPath(cleaned).is_reserved() or PureWindowsPath(stem_check).is_reserved():
-        cleaned = f"_{cleaned}"
-    return cleaned[:120]
-
-
-def staged_upload_filename(file_name: str) -> str:
-    # Keep the suffix used by the ingestion manifest even when the stem is empty or long.
-    path = Path(file_name.strip())
-    suffix = path.suffix
-    stem = sanitize_staged_filename(path.stem, "document")
-    return stem[: 96 - len(suffix)].rstrip("._") + suffix
-
-
-def _stage_zip_upload(
-    content: bytes,
-    stage_dir: Path,
-    *,
-    max_uncompressed_bytes: int = MAX_ARCHIVE_UNCOMPRESSED_BYTES,
-    max_compression_ratio: int = MAX_ARCHIVE_COMPRESSION_RATIO,
-) -> None:
-    """Stage a bounded snapshot containing only indexable files with streamed size enforcement."""
-    with tempfile.TemporaryDirectory(prefix=".archive-", dir=stage_dir.parent) as scratch:
-        staged = Path(scratch) / "contents"
-        staged.mkdir()
-        declared_total_bytes = 0
-        actual_total_bytes = 0
-        extracted = 0
-        with zipfile.ZipFile(io.BytesIO(content)) as archive:
-            members = archive.infolist()
-            if len(members) > MAX_ARCHIVE_MEMBERS:
-                raise ValueError("ZIP archive contains too many entries")
-            for member in members:
-                relative = normalize_relative_path(member.filename.rstrip("/"))
-                if any(
-                    PureWindowsPath(part).is_reserved()
-                    or part.endswith((" ", "."))
-                    or any(char in '<>"|?*' or ord(char) < 32 for char in part)
-                    for part in relative.split("/")
-                ):
-                    raise ValueError("ZIP archive contains an invalid file name")
-                mode = stat.S_IFMT(member.external_attr >> 16)
-                if mode not in {0, stat.S_IFREG, stat.S_IFDIR} or member.flag_bits & 1:
-                    raise ValueError("ZIP archive contains a link, special file, or encrypted entry")
-                effective_compress_size = max(1, min(member.compress_size, len(content)))
-                member_ratio_cap = effective_compress_size * max_compression_ratio
-                declared_total_bytes += member.file_size
-                if (
-                    declared_total_bytes > max_uncompressed_bytes
-                    or member.file_size > member_ratio_cap
-                ):
-                    raise ValueError("ZIP archive exceeds the extraction limits")
-                if member.is_dir() or mode == stat.S_IFDIR:
-                    continue
-                if not is_supported_path(SourceKind.python_repo, relative):
-                    continue
-                destination = staged / relative
-                destination.parent.mkdir(parents=True, exist_ok=True)
-                member_written = 0
-                with archive.open(member) as source, destination.open("xb") as target:
-                    while True:
-                        chunk = source.read(65_536)
-                        if not chunk:
-                            break
-                        member_written += len(chunk)
-                        actual_total_bytes += len(chunk)
-                        if (
-                            actual_total_bytes > max_uncompressed_bytes
-                            or member_written > member_ratio_cap
-                        ):
-                            raise ValueError("ZIP archive exceeds the extraction limits")
-                        target.write(chunk)
-                extracted += 1
-        if not extracted:
-            raise ValueError("ZIP archive has no supported Python or text files")
-
-        previous = Path(scratch) / "previous"
-        stage_dir.replace(previous)
-        try:
-            staged.replace(stage_dir)
-        except OSError:
-            previous.replace(stage_dir)
-            raise
-
-
-def _normalize_optional_uuid(value: Any) -> str | None:
-    if value is None:
-        return None
-    cleaned = str(value).strip()
-    if not cleaned:
-        return None
-    try:
-        return str(UUID(cleaned))
-    except ValueError:
-        return cleaned
 
 
 def extract_knowledge_base_ids(
@@ -770,175 +280,23 @@ def _extract_source_metadata_by_kw_id(payload: dict[str, Any]) -> dict[str, dict
         if isinstance(raw_rev_map, dict):
             for rk, rv in raw_rev_map.items():
                 if isinstance(rk, str) and rk.strip() and isinstance(rv, str) and rv.strip():
-                    norm_rv = _normalize_optional_uuid(rv)
+                    norm_rv = normalize_optional_uuid(rv)
                     if norm_rv:
                         rev_map[rk.strip()] = norm_rv
         result[kw_id.strip()] = {
-            "knowledge_base_id": _normalize_optional_uuid(
+            "knowledge_base_id": normalize_optional_uuid(
                 meta.get("knowledgeBaseId") or meta.get("knowledge_base_id")
             ),
-            "resource_id": _normalize_optional_uuid(
+            "resource_id": normalize_optional_uuid(
                 meta.get("resourceId") or meta.get("resource_id")
             ),
-            "version_id": _normalize_optional_uuid(meta.get("versionId") or meta.get("version_id")),
+            "version_id": normalize_optional_uuid(meta.get("versionId") or meta.get("version_id")),
             "display_name": (
                 str(meta.get("displayName") or meta.get("display_name") or "").strip() or None
             ),
             **({"revision_version_map": rev_map} if rev_map else {}),
         }
     return result
-
-
-class KsSourceMappingStore:
-    """Persistent mapping between KnowSphere (KB/resource/version) IDs and KW source IDs."""
-
-    def __init__(self, path: str | Path | None = None) -> None:
-        self.path = Path(path) if path is not None and str(path).strip() else None
-        self._lock = threading.Lock()
-        self._sources: dict[str, dict[str, Any]] = {}
-        self._load_locked()
-
-    def _load_locked(self) -> None:
-        if self.path is None or not self.path.exists():
-            return
-        try:
-            data = json.loads(self.path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
-            raise RuntimeError(
-                f"Failed to read KnowSphere source mapping file {self.path}: {exc}"
-            ) from exc
-        sources = data.get("sources") if isinstance(data, dict) else None
-        if isinstance(sources, dict):
-            self._sources = {str(k): dict(v) for k, v in sources.items() if isinstance(v, dict)}
-
-    def _save_locked(self) -> None:
-        if self.path is None:
-            return
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        tmp_path = self.path.with_suffix(self.path.suffix + ".tmp")
-        tmp_path.write_text(
-            json.dumps({"schema_version": 1, "sources": self._sources}, indent=2, sort_keys=True),
-            encoding="utf-8",
-        )
-        os.replace(tmp_path, self.path)
-
-    def record(
-        self,
-        kw_source_id: str,
-        *,
-        corpus_id: str,
-        knowledge_base_id: str | None,
-        resource_id: str | None,
-        version_id: str | None,
-        revision_id: str | None = None,
-        display_name: str | None = None,
-        file_name: str | None = None,
-        origin_type: str | None = None,
-        repo_url: str | None = None,
-    ) -> None:
-        with self._lock:
-            self._load_locked()
-            existing = self._sources.get(str(kw_source_id)) or {}
-            rev_ver_map: dict[str, str] = {}
-            raw_existing_map = existing.get("revision_version_map")
-            if isinstance(raw_existing_map, dict):
-                for rk, rv in raw_existing_map.items():
-                    if isinstance(rk, str) and rk.strip() and isinstance(rv, str) and rv.strip():
-                        rev_ver_map[rk.strip()] = rv.strip()
-            norm_ver = _normalize_optional_uuid(version_id)
-            norm_rev = (
-                str(revision_id).strip()
-                if revision_id and str(revision_id).strip()
-                else None
-            )
-            if norm_rev and norm_ver:
-                rev_ver_map[norm_rev] = norm_ver
-            entry: dict[str, Any] = {
-                "corpus_id": str(UUID(corpus_id)),
-                "knowledge_base_id": _normalize_optional_uuid(knowledge_base_id),
-                "resource_id": _normalize_optional_uuid(resource_id),
-                "version_id": norm_ver,
-                "display_name": display_name,
-                "file_name": file_name,
-                "updated_at": _utc_now_iso(),
-            }
-            if rev_ver_map:
-                entry["revision_version_map"] = rev_ver_map
-            if origin_type:
-                entry["origin_type"] = origin_type
-            if repo_url:
-                entry["repo_url"] = repo_url
-            self._sources[str(kw_source_id)] = entry
-            self._save_locked()
-
-    def source_ids_for_kbs(
-        self,
-        *,
-        corpus_id: str,
-        knowledge_base_ids: list[str],
-        allowed_resource_ids: set[str] | None = None,
-    ) -> list[str]:
-        target_corpus = str(UUID(corpus_id))
-        target_kbs = {
-            kb for kb in (_normalize_optional_uuid(item) for item in knowledge_base_ids) if kb
-        }
-        if not target_kbs:
-            return []
-        normalized_allowed: set[str] | None = None
-        if allowed_resource_ids is not None:
-            normalized_allowed = {
-                rid for rid in (_normalize_optional_uuid(item) for item in allowed_resource_ids) if rid
-            }
-        with self._lock:
-            self._load_locked()
-            matched = [
-                src_id
-                for src_id, entry in self._sources.items()
-                if entry.get("corpus_id") == target_corpus
-                and entry.get("knowledge_base_id") in target_kbs
-                and (
-                    normalized_allowed is None
-                    or entry.get("resource_id") in normalized_allowed
-                )
-            ]
-        return sorted(matched)
-
-    def lookup(self, kw_source_id: str | None) -> dict[str, Any] | None:
-        if not kw_source_id:
-            return None
-        with self._lock:
-            self._load_locked()
-            entry = self._sources.get(str(kw_source_id))
-            return dict(entry) if entry is not None else None
-
-    def source_ids_for_resource(self, *, corpus_id: str, resource_id: str) -> list[str]:
-        target_corpus = str(UUID(corpus_id))
-        target_resource = _normalize_optional_uuid(resource_id)
-        if not target_resource:
-            return []
-        with self._lock:
-            self._load_locked()
-            matched = [
-                src_id
-                for src_id, entry in self._sources.items()
-                if entry.get("corpus_id") == target_corpus
-                and entry.get("resource_id") == target_resource
-            ]
-        return sorted(matched)
-
-    def remove_sources(self, kw_source_ids: list[str]) -> list[str]:
-        if not kw_source_ids:
-            return []
-        removed: list[str] = []
-        with self._lock:
-            self._load_locked()
-            for src_id in kw_source_ids:
-                if str(src_id) in self._sources:
-                    del self._sources[str(src_id)]
-                    removed.append(str(src_id))
-            if removed:
-                self._save_locked()
-        return removed
 
 
 @dataclass(frozen=True)
@@ -1155,53 +513,10 @@ class KnowledgeWeaverMqBridge:
                 ),
             )
 
-        content_chunks = bytearray()
         try:
-            if httpx.get is _REAL_HTTPX_GET:
-                with (
-                    httpx.Client(
-                        timeout=30.0,
-                        follow_redirects=False,
-                        trust_env=False,
-                    ) as fetch_client,
-                    fetch_client.stream(
-                        "GET",
-                        fetch_url,
-                        headers={"X-KS-Internal-Token": self.ks_internal_sync_token},
-                    ) as response,
-                ):
-                    if response.status_code in {404, 410}:
-                        print(
-                            f"[mq-bridge] skipping sync for deleted/missing resource={resource_id} "
-                            f"version={version_id} (HTTP {response.status_code})",
-                            file=sys.stderr,
-                            flush=True,
-                        )
-                        return
-                    response.raise_for_status()
-                    for chunk in response.iter_bytes(65_536):
-                        if len(content_chunks) + len(chunk) > MAX_INTERNAL_FETCH_BYTES:
-                            raise ValueError("Synced resource exceeds maximum transfer size")
-                        content_chunks.extend(chunk)
-                content_bytes = bytes(content_chunks)
-            else:
-                response = httpx.get(
-                    fetch_url,
-                    headers={"X-KS-Internal-Token": self.ks_internal_sync_token},
-                    timeout=30.0,
-                )
-                if response.status_code in {404, 410}:
-                    print(
-                        f"[mq-bridge] skipping sync for deleted/missing resource={resource_id} "
-                        f"version={version_id} (HTTP {response.status_code})",
-                        file=sys.stderr,
-                        flush=True,
-                    )
-                    return
-                response.raise_for_status()
-                if len(response.content) > MAX_INTERNAL_FETCH_BYTES:
-                    raise ValueError("Synced resource exceeds maximum transfer size")
-                content_bytes = response.content
+            content_bytes = fetch_resource_content(fetch_url, self.ks_internal_sync_token)
+            if content_bytes is None:
+                return
         except httpx.HTTPError as exc:
             if is_web_page or is_zip_archive:
                 _emit_sync_failed(
@@ -1249,27 +564,7 @@ class KnowledgeWeaverMqBridge:
                 )
                 return
         else:
-            staged_file = stage_dir / staged_upload_filename(file_name)
-            legacy_file = stage_dir / sanitize_staged_filename(file_name, "document.md")
-            if (
-                legacy_file != staged_file
-                and legacy_file.is_file()
-                and legacy_file.read_bytes() == content_bytes
-            ):
-                # Move the old copy out of the manifest without deleting unrelated files.
-                legacy_file.replace(staged_file)
-            elif (
-                not staged_file.is_file()
-                or hashlib.sha256(staged_file.read_bytes()).hexdigest().lower() != actual_sha256
-            ):
-                staged_file.write_bytes(content_bytes)
-            for existing_entry in list(stage_dir.iterdir()):
-                if existing_entry == staged_file:
-                    continue
-                if existing_entry.is_dir():
-                    shutil.rmtree(existing_entry)
-                else:
-                    existing_entry.unlink()
+            stage_single_file(stage_dir, file_name, content_bytes)
 
         kw_source_id: str | None = known_kw_source_id
         try:
@@ -2006,7 +1301,7 @@ class KnowledgeWeaverMqBridge:
                     allowed_resource_ids = {
                         rid
                         for rid in (
-                            _normalize_optional_uuid(item) for item in raw_active_resources
+                            normalize_optional_uuid(item) for item in raw_active_resources
                         )
                         if rid
                     }
@@ -2020,39 +1315,16 @@ class KnowledgeWeaverMqBridge:
                     _emit("kw.event.task.running", running_event)
                     _emit(
                         "kw.event.task.completed",
-                        {
-                            "messageId": f"kw-evt:{cmd['message_id']}:completed",
-                            "taskId": cmd["task_id"],
-                            "kind": "COMPLETED",
-                            "traceId": cmd["trace_id"],
-                            "resultDraft": {
-                                "id": str(
-                                    uuid5(
-                                        NAMESPACE_URL,
-                                        f"kw:result:{cmd['task_id']}:{cmd['message_id']}",
-                                    )
-                                ),
-                                "resultType": "ANSWER_SUMMARY",
-                                "title": "KnowledgeWeaver Investigation",
-                                "summary": (
-                                    "No indexed sources are synced for the selected "
-                                    "knowledge base(s)."
-                                ),
-                                "statusDetail": "INSUFFICIENT",
-                                "unansweredItems": [query],
-                                "references": [],
-                                "toolTraces": [],
-                                "storageRef": None,
-                                "executionMode": "KNOWLEDGEWEAVER",
-                                "isMockResult": False,
-                                "agentContractVersion": CONTRACT_VERSION,
-                                "createdAt": _utc_now_iso(),
-                            },
-                            "errorCode": None,
-                            "errorMessage": None,
-                            "retryable": False,
-                            "occurredAt": _utc_now_iso(),
-                        },
+                        build_completed_event(
+                            task_id=cmd["task_id"],
+                            trace_id=cmd["trace_id"],
+                            command_message_id=cmd["message_id"],
+                            investigation={"answer": {"status": "insufficient", "unanswered": [query]}},
+                            evidences={},
+                            empty_summary=(
+                                "No indexed sources are synced for the selected knowledge base(s)."
+                            ),
+                        ),
                     )
                     return events
                 source_ids = combined_source_ids
@@ -2164,23 +1436,19 @@ class KnowledgeWeaverMqBridge:
                                     allow_historical=True,
                                 )
                                 evidences[ev_id] = ev_data
-                                kw_src_id = str(ev_data.get("source_id") or "").strip()
-                                if kw_src_id:
-                                    meta = self.source_map.lookup(kw_src_id)
-                                    if meta is not None:
-                                        existing_meta = source_metadata_by_id.get(kw_src_id) or {}
-                                        merged_meta = {**existing_meta, **meta}
-                                        if not merged_meta.get("knowledge_base_id"):
-                                            merged_meta["knowledge_base_id"] = existing_meta.get(
-                                                "knowledge_base_id"
-                                            )
-                                        if not merged_meta.get("resource_id"):
-                                            merged_meta["resource_id"] = existing_meta.get(
-                                                "resource_id"
-                                            )
-                                        source_metadata_by_id[kw_src_id] = merged_meta
                             except ApiError:
-                                pass
+                                continue
+
+                evidence_source_ids = {
+                    str(item["source_id"]).strip() for item in evidences.values() if item.get("source_id")
+                }
+                for source_id, meta in self.source_map.lookup_many(evidence_source_ids).items():
+                    existing = source_metadata_by_id.get(source_id) or {}
+                    merged = {**existing, **meta}
+                    for key in ("knowledge_base_id", "resource_id"):
+                        if not merged.get(key):
+                            merged[key] = existing.get(key)
+                    source_metadata_by_id[source_id] = merged
 
             _emit(
                 "kw.event.task.completed",

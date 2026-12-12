@@ -244,16 +244,17 @@ def test_mq_bridge_syncs_uploaded_resource_to_space_corpus(
             )
         raise AssertionError(f"Unexpected KW request: {request.method} {request.url}")
 
-    def fake_get(url: str, *, headers: dict[str, str], timeout: float) -> httpx.Response:
-        del timeout
+    def serve_content(_transport: Any, request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        headers = request.headers
         assert (
             url
             == f"http://127.0.0.1:8080/api/v1/internal/spaces/{space_uuid}/resources/res-1/versions/ver-1/content"
         )
         assert headers["X-KS-Internal-Token"] == "test-sync-secret"
-        return httpx.Response(200, content=doc_bytes, request=httpx.Request("GET", url))
+        return httpx.Response(200, content=doc_bytes, request=request)
 
-    monkeypatch.setattr(httpx, "get", fake_get)
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", serve_content)
 
     api = KwApiClient(
         client=httpx.Client(
@@ -434,12 +435,12 @@ def test_mq_bridge_enforces_kb_filtering_backfills_citations_and_blocks_empty_kb
             )
         raise AssertionError(f"Unexpected KW request: {request.method} {request.url}")
 
-    def fake_get(url: str, *, headers: dict[str, str], timeout: float) -> httpx.Response:
-        del headers, timeout
+    def serve_content(_transport: Any, request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
         content = doc_a if res_a in url else doc_b
-        return httpx.Response(200, content=content, request=httpx.Request("GET", url))
+        return httpx.Response(200, content=content, request=request)
 
-    monkeypatch.setattr(httpx, "get", fake_get)
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", serve_content)
 
     api = KwApiClient(
         client=httpx.Client(
@@ -599,11 +600,9 @@ def test_mq_bridge_fails_loud_when_sync_token_missing_or_ingestion_fails(
         bridge_no_token.process_command(envelope)
 
     monkeypatch.setattr(
-        httpx,
-        "get",
-        lambda url, **_kw: httpx.Response(
-            200, content=b"# Test\n", request=httpx.Request("GET", url)
-        ),
+        httpx.HTTPTransport,
+        "handle_request",
+        lambda _transport, request: httpx.Response(200, content=b"# Test\n", request=request),
     )
     bridge_with_token = KnowledgeWeaverMqBridge(
         api,
@@ -893,17 +892,17 @@ def test_mq_bridge_skips_404_deleted_resource_but_rejects_500(
 
     # 404 (soft-deleted resource) skips cleanly without raising ResourceSyncError -> DLQ
     monkeypatch.setattr(
-        httpx,
-        "get",
-        lambda url, **_kw: httpx.Response(404, request=httpx.Request("GET", url)),
+        httpx.HTTPTransport,
+        "handle_request",
+        lambda _transport, request: httpx.Response(404, request=request),
     )
     assert bridge.process_command(envelope) == []
 
     # 500 still raises ResourceSyncError (fail-closed)
     monkeypatch.setattr(
-        httpx,
-        "get",
-        lambda url, **_kw: httpx.Response(500, request=httpx.Request("GET", url)),
+        httpx.HTTPTransport,
+        "handle_request",
+        lambda _transport, request: httpx.Response(500, request=request),
     )
     with pytest.raises(ResourceSyncError):
         bridge.process_command(envelope)
@@ -2027,14 +2026,14 @@ def test_mq_bridge_reuses_same_kw_source_across_file_versions(
 
     payloads_by_ver = {"ver-1": v1_bytes, "ver-2": v2_bytes}
 
-    def fake_get(url: str, *, headers: dict[str, str], timeout: float) -> httpx.Response:
-        del headers, timeout
+    def serve_content(_transport: Any, request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
         for ver_key, data in payloads_by_ver.items():
             if f"/versions/{ver_key}/" in url:
-                return httpx.Response(200, content=data, request=httpx.Request("GET", url))
-        return httpx.Response(404, request=httpx.Request("GET", url))
+                return httpx.Response(200, content=data, request=request)
+        return httpx.Response(404, request=request)
 
-    monkeypatch.setattr(httpx, "get", fake_get)
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", serve_content)
     api = KwApiClient(
         client=httpx.Client(
             base_url="http://127.0.0.1:8000", transport=httpx.MockTransport(kw_handler)
@@ -2208,14 +2207,14 @@ def test_mq_bridge_maps_historical_and_current_citations_to_exact_ks_version_ids
 
     payloads = {ver1_uuid: v1_bytes, ver2_uuid: v2_bytes}
 
-    def fake_get(url: str, *, headers: dict[str, str], timeout: float) -> httpx.Response:
-        del headers, timeout
+    def serve_content(_transport: Any, request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
         for vid, data in payloads.items():
             if f"/versions/{vid}/" in url:
-                return httpx.Response(200, content=data, request=httpx.Request("GET", url))
-        return httpx.Response(404, request=httpx.Request("GET", url))
+                return httpx.Response(200, content=data, request=request)
+        return httpx.Response(404, request=request)
 
-    monkeypatch.setattr(httpx, "get", fake_get)
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", serve_content)
     api = KwApiClient(
         client=httpx.Client(
             base_url="http://127.0.0.1:8000", transport=httpx.MockTransport(kw_handler)
@@ -2509,14 +2508,14 @@ def test_mq_bridge_emits_resource_sync_failed_on_web_page_sync_interruption_keep
 
     mode = {"fetch": "ok", "kw": "ok"}
 
-    def fake_get(url: str, *, headers: dict[str, str], timeout: float) -> httpx.Response:
-        del headers, timeout
+    def serve_content(_transport: Any, request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
         if mode["fetch"] == "503":
-            return httpx.Response(503, request=httpx.Request("GET", url))
+            return httpx.Response(503, request=request)
         data = v1_bytes if "/ver-1/" in url else v2_bytes
-        return httpx.Response(200, content=data, request=httpx.Request("GET", url))
+        return httpx.Response(200, content=data, request=request)
 
-    monkeypatch.setattr(httpx, "get", fake_get)
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", serve_content)
 
     def kw_handler(request: httpx.Request) -> httpx.Response:
         if request.url.path == "/v1/sources" and request.method == "POST":
@@ -2933,3 +2932,83 @@ def test_stage_zip_upload_enforces_actual_streamed_bytes_against_forged_header(
     _stage_zip_upload(ok_buf.getvalue(), stage_dir, max_uncompressed_bytes=1024)
     assert not sentinel.exists()
     assert "Body text." in (stage_dir / "docs" / "readme.md").read_text(encoding="utf-8")
+
+
+def test_mapping_snapshot_isolated_and_corrupt_store_preserved(tmp_path: Any, monkeypatch: Any) -> None:
+    from pathlib import Path
+
+    from knowledge_weaver.api.source_mapping import KsSourceMappingStore
+
+    path = tmp_path / "mapping.json"
+    store = KsSourceMappingStore(path)
+    corpus = "11111111-1111-4111-8111-111111111111"
+    store.record("src", corpus_id=corpus, knowledge_base_id="kb", resource_id="r",
+                 version_id="v1", revision_id="rev")
+    snapshot = store.lookup_many({"src", "unknown"})
+    assert set(snapshot) == {"src"}
+    snapshot["src"]["revision_version_map"]["rev"] = "changed"
+    assert store.lookup_many({"src"})["src"]["revision_version_map"] == {"rev": "v1"}
+
+    def fail_replace(*_args: Any) -> None:
+        raise OSError("write failed")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "replace", fail_replace)
+        with pytest.raises(OSError, match="write failed"):
+            store.remove_sources(["src"])
+    assert KsSourceMappingStore(path).lookup("src") is not None
+    path.write_text('{"sources": []}', encoding="utf-8")
+    with pytest.raises(RuntimeError, match="Invalid KnowSphere"):
+        store.remove_sources(["src"])
+    assert path.read_text(encoding="utf-8") == '{"sources": []}'
+    path.unlink()
+    assert store.lookup("src") is None
+
+
+def test_resource_fetch_bounds_stream_and_closes_response(monkeypatch: pytest.MonkeyPatch) -> None:
+    from knowledge_weaver.api import upload_staging
+
+    closed = []
+
+    class Chunks(httpx.SyncByteStream):
+        def __iter__(self) -> Any:
+            yield b"x" * 65_536
+            yield b"y" * 65_536
+            pytest.fail("read past the transfer limit")
+
+        def close(self) -> None:
+            closed.append(True)
+
+    monkeypatch.setattr(upload_staging, "MAX_INTERNAL_FETCH_BYTES", 65_536)
+    monkeypatch.setattr(
+        httpx.HTTPTransport,
+        "handle_request",
+        lambda _transport, request: httpx.Response(200, stream=Chunks(), request=request),
+    )
+    with pytest.raises(ValueError, match="maximum transfer size"):
+        upload_staging.fetch_resource_content("http://127.0.0.1/content", "test")
+    assert closed == [True]
+
+
+def test_failed_single_file_swap_restores_previous_version(
+    tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from pathlib import Path
+
+    from knowledge_weaver.api.upload_staging import stage_single_file
+
+    live = tmp_path / "markdown"
+    live.mkdir()
+    (live / "old.md").write_bytes(b"first version")
+    replace = Path.replace
+
+    def fail_install(path: Path, target: Path) -> Path:
+        if target == live and path.suffix != ".old":
+            raise OSError("install failed")
+        return replace(path, target)
+
+    monkeypatch.setattr(Path, "replace", fail_install)
+    with pytest.raises(OSError, match="install failed"):
+        stage_single_file(live, "new.md", b"second version")
+    assert (live / "old.md").read_bytes() == b"first version"
+    assert not (live / "new.md").exists()
