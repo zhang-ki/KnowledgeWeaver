@@ -122,3 +122,15 @@ Set-Location D:\codex\1190\KnowledgeWeaver
 - `GET /v1/evidence/{evidence_id}?generation_id=...&corpus_id=...&allow_historical=true`
 - `GET /v1/graphs?query=...&max_hops=2&max_edges=200`
 - `GET /v1/experiments`
+
+## Runtime notes (2026-12-13, base 6a5a1dc)
+
+Keep the embedding endpoint stable across restarts. Its URL participates in the
+embedding fingerprint. A port change can require re-embedding existing chunks on
+the next import, even when the model name is unchanged. Check the job state and
+embedding service activity before resubmitting slow imports.
+
+The agent loop delegates tool payloads, evidence selection and synthesis messages
+to separate modules in `agent/`. The API tracks running jobs in `api/job_execution.py`.
+Only the registered task may remove its handle, so a late completion callback cannot
+unregister a retry with the same job ID. These changes preserve the external API.

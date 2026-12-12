@@ -18,6 +18,7 @@ from sqlalchemy import select, text
 from sqlalchemy.exc import SQLAlchemyError
 
 from knowledge_weaver.agent import AgentServiceImpl
+from knowledge_weaver.api.job_execution import INVESTIGATION_CAPACITY, execute_job, track_job
 from knowledge_weaver.core.budget import BudgetLedger
 from knowledge_weaver.core.config import RemoteUseApproval
 from knowledge_weaver.core.errors import ErrorCode, KnowledgeWeaverError, ProviderUnavailable
@@ -389,7 +390,7 @@ class LocalProduct:
         self.github_syncer = GitHubRepoSyncer(github_storage_root)
         self._job_lock = asyncio.Lock()
         self._mutation_slots = asyncio.Semaphore(1)
-        self._investigation_slots = asyncio.Semaphore(4)
+        self._investigation_slots = asyncio.Semaphore(INVESTIGATION_CAPACITY)
         # Retain _job_slots as alias for the mutation lane for legacy callers/tests.
         self._job_slots = self._mutation_slots
         self._tasks: dict[str, asyncio.Task[None]] = {}
@@ -1440,16 +1441,16 @@ class LocalProduct:
                     await session.commit()
                     schedule = True
             if schedule:
-                task_ops = self._task_operations()
-                task_ops[job_id] = operation
-                task = asyncio.create_task(self._run_job(job_id, operation, handler))
-                self._tasks[job_id] = task
-
-                def _cleanup(_done: asyncio.Task[None], jid: str = job_id) -> None:
-                    self._tasks.pop(jid, None)
-                    task_ops.pop(jid, None)
-
-                task.add_done_callback(_cleanup)
+                task = asyncio.create_task(
+                    execute_job(
+                        self.database,
+                        self._slots_for_operation(operation),
+                        job_id,
+                        operation,
+                        handler,
+                    )
+                )
+                track_job(self._tasks, self._task_operations(), job_id, operation, task)
         return JobView(job_id=job_id, operation=operation, state=initial_state)
 
     def _task_operations(self) -> dict[str, str]:
@@ -1465,7 +1466,7 @@ class LocalProduct:
             return True
         active_ops = self._task_operations().values()
         if operation == "investigation":
-            return sum(1 for op in active_ops if op == "investigation") >= 4
+            return sum(1 for op in active_ops if op == "investigation") >= INVESTIGATION_CAPACITY
         return any(op != "investigation" for op in active_ops)
 
     @staticmethod
@@ -1485,7 +1486,7 @@ class LocalProduct:
             inv_slots = getattr(self, "_investigation_slots", None)
             if isinstance(inv_slots, asyncio.Semaphore):
                 return inv_slots
-            self._investigation_slots = asyncio.Semaphore(4)
+            self._investigation_slots = asyncio.Semaphore(INVESTIGATION_CAPACITY)
             return self._investigation_slots
         mut_slots = getattr(self, "_mutation_slots", None)
         if isinstance(mut_slots, asyncio.Semaphore):
@@ -1495,45 +1496,6 @@ class LocalProduct:
             return legacy_slots
         self._mutation_slots = asyncio.Semaphore(1)
         return self._mutation_slots
-
-    async def _run_job(
-        self,
-        job_id: str,
-        operation: str,
-        handler: Callable[[], Awaitable[dict[str, Any]]],
-    ) -> None:
-        async with self._slots_for_operation(operation):
-            async with self.database.session() as session:
-                row = await session.get(JobRow, job_id)
-                if row is not None and row.state == "queued":
-                    row.state = "running"
-                    await session.commit()
-            try:
-                output = await handler()
-                result: dict[str, Any] = {"operation": operation, **output}
-                state = "succeeded"
-            except asyncio.CancelledError:
-                raise
-            except KnowledgeWeaverError as exc:
-                result = {"operation": operation, "error": exc.to_dict()}
-                state = "failed"
-            except Exception:  # noqa: BLE001
-                result = {
-                    "operation": operation,
-                    "error": {
-                        "code": ErrorCode.INTERNAL_ERROR.value,
-                        "message": "The local job failed. Run doctor for service status.",
-                        "retryable": False,
-                    },
-                }
-                state = "failed"
-            async with self.database.session() as session:
-                row = await session.get(JobRow, job_id)
-                if row is not None:
-                    old_result = row.result or {}
-                    row.result = {**old_result, **result}
-                    row.state = state
-                    await session.commit()
 
     async def get_job(self, job_id: str, *, corpus_id: str | None = None) -> JobView:
         target_corpus = await self._resolve_target_corpus(corpus_id, allow_create=False)

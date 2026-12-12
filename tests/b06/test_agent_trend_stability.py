@@ -10,13 +10,13 @@ from typing import Any
 import pytest
 
 from knowledge_weaver.agent.evidence import EvidenceEntry, EvidenceLedger
-from knowledge_weaver.agent.service import (
-    AgentServiceImpl,
+from knowledge_weaver.agent.evidence_selection import (
     _build_verified_evidence_catalog,
     _extract_evidence_ids_from_json,
-    _format_extended_tool_message_content,
-    _shrink_tool_message_content,
 )
+from knowledge_weaver.agent.service import AgentServiceImpl
+from knowledge_weaver.agent.synthesis_messages import _shrink_tool_message_content
+from knowledge_weaver.agent.tool_messages import _format_extended_tool_message_content
 from knowledge_weaver.core.errors import ProviderUnavailable
 from knowledge_weaver.core.ids import deterministic_id, sha256_text
 from knowledge_weaver.models import (

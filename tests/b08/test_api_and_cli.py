@@ -1252,3 +1252,32 @@ def test_local_product_investigations_run_concurrently_with_slow_mutation() -> N
         assert (await product.get_job(delete_job.job_id)).state == "succeeded"
 
     asyncio.run(_run())
+
+
+def test_finished_job_cannot_unregister_retry() -> None:
+    import asyncio
+
+    from knowledge_weaver.api.job_execution import track_job
+
+    async def exercise() -> None:
+        tasks: dict[str, asyncio.Task[None]] = {}
+        operations: dict[str, str] = {}
+        first = asyncio.create_task(asyncio.sleep(0))
+        gate = asyncio.Event()
+
+        async def wait_for_release() -> None:
+            await gate.wait()
+
+        retry = asyncio.create_task(wait_for_release())
+        await first
+        # Register a completed task to reproduce delayed callback delivery.
+        track_job(tasks, operations, "id", "ingest", first)
+        track_job(tasks, operations, "id", "ingest", retry)
+        assert tasks["id"] is retry
+        await asyncio.sleep(0)
+        assert tasks["id"] is retry and operations["id"] == "ingest"
+        gate.set()
+        await retry
+        assert not tasks and not operations
+
+    asyncio.run(exercise())
