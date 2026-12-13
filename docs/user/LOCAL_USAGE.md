@@ -6,7 +6,7 @@ KnowledgeWeaver 本地产品由以下组件组成（均仅绑定 `127.0.0.1` 回
 - **数据服务 (Docker Compose)**：PostgreSQL (`127.0.0.1:55432`) 与 Qdrant (`127.0.0.1:56333`)，配置见 `infra/compose.yaml`。
 - **本地模型服务 (`llama-server.exe`，可选自动拉起)**：
   - 对话模型 Qwen3.5-4B：`http://127.0.0.1:56337/v1/chat/completions`（alias `qwen3.5-4b-local`）
-  - 向量模型 Qwen3-Embedding-0.6B：`http://127.0.0.1:56338/v1`（alias `kw-acceptance-embedding`）
+  - 向量模型 Qwen3-Embedding-0.6B：`http://127.0.0.1:18638/v1`（alias `kw-acceptance-embedding`）
 - **FastAPI 本地服务 (`kw serve`)**：默认监听 `http://127.0.0.1:8000`（支持 `--port` / `-ApiPort` 指定，如联调验收端口 `18082`），提供 `/healthz`、`/readyz` 及 `/v1/*` 能力。联合运行默认启用 `KW_MULTI_CORPUS=true` 多空间严格隔离（不存在的 `corpus_id` 返回 `404 MISSING_REFERENCE`，绝不回退默认库）。
 - **Streamlit 本地 UI (`kw ui`)** 与 **CLI (`kw`)**：均通过 `KW_API_URL` 调用 FastAPI `/v1/*` 接口（UI 来源导入按钮为 `Ingest` / `Check Job`）。
 - **RabbitMQ 联调桥接 (`kw mq-bridge`)**：与 KnowSphere 通过 `kw-external-v1` 契约联动，处理受控文件同步（`RESOURCE_UPLOADED` → 回传 `RESOURCE_SYNCED`）、GitHub 仓库同步与刷新（`GIT_REPOSITORY_SYNC` / `GIT_REPOSITORY_REFRESH` → 回传 `RESOURCE_SYNCED` / `RESOURCE_SYNC_FAILED`）、资源删除（`RESOURCE_DELETED`）以及 fail-closed 知识库范围问答（`PLATFORM_TASK_SUBMITTED` / `TASK_DISPATCHED`，支持 `kwSourceIds` 合并、13 工具 `toolTraces`、历史版本引用解析与目录类问答）。
@@ -31,7 +31,7 @@ $env:KW_KS_SOURCE_MAP_PATH = "D:\agent\KnowledgeWeaver\.kw\ks_sync_staging\ks_so
 # Dense 检索与本地 Q&A（本机 llama-server 默认端口）
 $env:KW_QDRANT_URL = "http://127.0.0.1:56333"
 $env:KW_QDRANT_API_KEY = "<local-qdrant-key>"
-$env:KW_EMBEDDING_BASE_URL = "http://127.0.0.1:56338/v1"
+$env:KW_EMBEDDING_BASE_URL = "http://127.0.0.1:18638/v1"
 $env:KW_EMBEDDING_MODEL = "kw-acceptance-embedding"
 $env:KW_LOCAL_CHAT_URL = "http://127.0.0.1:56337/v1/chat/completions"
 $env:KW_LOCAL_CHAT_MODEL = "qwen3.5-4b-local"
@@ -125,10 +125,12 @@ Set-Location D:\codex\1190\KnowledgeWeaver
 
 ## Runtime notes (2026-12-13, base 6a5a1dc)
 
-Keep the embedding endpoint stable across restarts. Its URL participates in the
-embedding fingerprint. A port change can require re-embedding existing chunks on
-the next import, even when the model name is unchanged. Check the job state and
-embedding service activity before resubmitting slow imports.
+As of 2026-12-13, changing only the embedding port preserves vector identity.
+The host, protocol, path, model, revision, dimensions and preprocessing still
+participate in validation. Historical local indexes on ports 56338 and 18638
+are recognized by their original fingerprint pairs. Other legacy ports require
+one publish on the original port before moving, or a rebuild. Use a distinct
+model identifier when changing weights behind a shared alias.
 
 The agent loop delegates tool payloads, evidence selection and synthesis messages
 to separate modules in `agent/`. The API tracks running jobs in `api/job_execution.py`.

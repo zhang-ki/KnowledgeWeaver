@@ -10,9 +10,10 @@ import uuid
 from array import array
 from collections import Counter
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from qdrant_client import AsyncQdrantClient, models
 
@@ -23,10 +24,10 @@ from knowledge_weaver.models import (
     ScoreDirection,
 )
 from knowledge_weaver.ports import EmbeddingProvider
-from knowledge_weaver.providers._common import config_fingerprint
 from knowledge_weaver.providers.embedding import (
     CloudEmbeddingProvider,
     LocalQwenEmbeddingProvider,
+    embedding_fingerprints,
 )
 from knowledge_weaver.providers.fake import FakeEmbeddingProvider
 from knowledge_weaver.providers.profiles import LocalQwenProfile, OpenAIEmbeddingProfile
@@ -92,75 +93,49 @@ def _is_valid_vector(vector: list[float], *, dimension: int, normalized: bool) -
     return True
 
 
-def _profile_matches_meta(
+def _document_identities(
     profile: LocalQwenProfile | OpenAIEmbeddingProfile,
-    *,
-    provider_identity: str,
-    meta: _DenseEmbeddingMeta,
-) -> bool:
-    if meta.model != profile.model:
-        return False
-    if profile.dimensions is not None and meta.dimension != profile.dimensions:
-        return False
-    norm_label = "l2" if meta.normalized else "raw"
-    expected_fp = config_fingerprint(
-        profile.profile_id,
-        profile.model,
-        meta.revision,
-        str(meta.dimension),
-        "document",
-        profile.endpoint_url,
-        norm_label,
-    )
-    if meta.fingerprint != expected_fp:
-        return False
-    expected_cfg = config_fingerprint(
-        "embedding-configuration-v1",
-        provider_identity,
-        profile.profile_id,
-        profile.model,
-        meta.revision,
-        str(meta.dimension),
-        norm_label,
-        profile.endpoint_url,
-        profile.model_field,
-        profile.input_field,
-        profile.dimensions_field or "",
-        str(profile.dimensions) if profile.dimensions is not None else "",
-        profile.query_prefix,
-        profile.document_prefix,
-    )
-    return meta.configuration_fingerprint == expected_cfg
-
-
-def _provider_allows_reuse(provider: EmbeddingProvider, meta: _DenseEmbeddingMeta) -> bool:
-    if isinstance(provider, FakeEmbeddingProvider):
-        return False
-    if isinstance(provider, LocalQwenEmbeddingProvider):
-        return _profile_matches_meta(
-            provider.profile,
-            provider_identity="local-qwen-embedding",
-            meta=meta,
-        )
-    if isinstance(provider, CloudEmbeddingProvider):
-        return _profile_matches_meta(
-            provider.profile,
-            provider_identity="cloud-openai-embedding",
-            meta=meta,
-        )
-    profile = getattr(provider, "profile", None)
+    revision: str,
+    dimension: int,
+    normalized: bool,
+) -> tuple[tuple[str, str], ...]:
+    # The first pair is canonical. Accept old ports only as complete, matched
+    # document/configuration pairs, never by dimension or model name alone.
+    ports = {urlsplit(profile.endpoint_url).port}
     if isinstance(profile, LocalQwenProfile):
-        return _profile_matches_meta(
-            profile,
-            provider_identity="local-qwen-embedding",
-            meta=meta,
-        )
-    if isinstance(profile, OpenAIEmbeddingProfile):
-        return _profile_matches_meta(
-            profile,
-            provider_identity="cloud-openai-embedding",
-            meta=meta,
-        )
+        ports.update((56338, 18638))
+    return (
+        embedding_fingerprints(profile, revision, dimension, normalized, "document"),
+        *(
+            embedding_fingerprints(
+                profile, revision, dimension, normalized, "document", legacy_port=port
+            )
+            for port in ports
+            if port is not None
+        ),
+    )
+
+
+def _reusable_vector(provider: EmbeddingProvider, entry: _CachedVector) -> _CachedVector | None:
+    if isinstance(provider, FakeEmbeddingProvider):
+        return None
+    meta = entry.meta
+    profile = getattr(provider, "profile", None)
+    if isinstance(profile, (LocalQwenProfile, OpenAIEmbeddingProfile)):
+        if meta.model != profile.model or profile.dimensions not in (None, meta.dimension):
+            return None
+        pairs = _document_identities(profile, meta.revision, meta.dimension, meta.normalized)
+        actual = (meta.fingerprint, meta.configuration_fingerprint)
+        if actual == pairs[0]:
+            return entry
+        if actual not in pairs:
+            return None
+        fp, cfg = pairs[0]
+        return replace(entry, meta=replace(meta, fingerprint=fp, configuration_fingerprint=cfg))
+    return entry if _opaque_provider_matches(provider, meta) else None
+
+
+def _opaque_provider_matches(provider: EmbeddingProvider, meta: _DenseEmbeddingMeta) -> bool:
     cfg_fp = getattr(provider, "configuration_fingerprint", None)
     if isinstance(cfg_fp, str) and cfg_fp and meta.configuration_fingerprint != cfg_fp:
         return False
@@ -462,7 +437,8 @@ class QdrantDenseIndex:
                 if entry is None:
                     continue
                 expected_hash = needed_by_chunk.get(entry.chunk_id)
-                if expected_hash is None or not _provider_allows_reuse(provider, entry.meta):
+                entry = _reusable_vector(provider, entry)
+                if expected_hash is None or entry is None:
                     continue
                 if entry.text_hash is not None:
                     if entry.text_hash == expected_hash:
@@ -633,10 +609,10 @@ class QdrantDenseIndex:
                         preferred_cfg_fp,
                     )
                     for entry in disk_entries:
-                        if entry.text_hash is not None and _provider_allows_reuse(
-                            provider, entry.meta
-                        ):
-                            candidates_by_key.setdefault((entry.chunk_id, entry.text_hash), entry)
+                        candidate = _reusable_vector(provider, entry)
+                        if candidate is not None and candidate.text_hash is not None:
+                            key = (candidate.chunk_id, candidate.text_hash)
+                            candidates_by_key.setdefault(key, candidate)
 
         raw_reused: dict[int, _CachedVector] = {}
         for index, (row, row_hash) in enumerate(zip(rows, row_hashes, strict=True)):
@@ -812,6 +788,14 @@ class QdrantDenseIndex:
             with_payload=True,
         )
         scores = []
+        profile = getattr(provider, "profile", None)
+        accepted: tuple[tuple[str, str], ...] = ()
+        if isinstance(profile, (LocalQwenProfile, OpenAIEmbeddingProfile)):
+            accepted = _document_identities(
+                profile, batch.revision, batch.dimension, batch.normalized
+            )
+            if batch.configuration_fingerprint != accepted[0][1]:
+                raise ValueError("query configuration does not match the embedding profile")
         for point in points.points:
             payload = point.payload or {}
             if (
@@ -824,8 +808,13 @@ class QdrantDenseIndex:
                 )
             if not payload.get("embedding_fingerprint"):
                 raise ValueError("published document embedding fingerprint is missing")
+            stored_cfg = payload.get("configuration_fingerprint")
+            compatible = (
+                (payload["embedding_fingerprint"], stored_cfg) in accepted
+                if accepted else stored_cfg == batch.configuration_fingerprint
+            )
             if (
-                payload.get("configuration_fingerprint") != batch.configuration_fingerprint
+                not compatible
                 or payload.get("dimension") != batch.dimension
                 or payload.get("normalized") != batch.normalized
                 or payload.get("model") != batch.model

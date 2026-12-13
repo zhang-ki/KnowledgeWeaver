@@ -1,7 +1,7 @@
 ﻿<#
 .SYNOPSIS
   一键启动 KnowledgeWeaver 本地全套服务（统一入口，位于 D:\agent\KnowledgeWeaver\scripts）：
-  自动拉起 Docker Desktop -> KW Postgres & Qdrant 容器 -> 本地向量模型 (Qwen3-Embedding:56338) -> 加载本地密钥（默认使用云端对话 API，默认不启动本地 4B 对话模型） -> 启动 FastAPI (8000) + Streamlit UI (8501) + RabbitMQ Bridge（若 KnowSphere RabbitMQ 运行中）。
+  自动拉起 Docker Desktop -> KW Postgres & Qdrant 容器 -> 本地向量模型 (Qwen3-Embedding:18638) -> 加载本地密钥（默认使用云端对话 API，默认不启动本地 4B 对话模型） -> 启动 FastAPI (8000) + Streamlit UI (8501) + RabbitMQ Bridge（若 KnowSphere RabbitMQ 运行中）。
 .EXAMPLE
   D:\agent\KnowledgeWeaver\scripts\start-kw.ps1
   D:\agent\KnowledgeWeaver\scripts\start-kw.ps1 -Restart
@@ -13,7 +13,7 @@ param(
     [int]$ApiPort = 8000,
     [int]$UiPort = 8501,
     [int]$LocalChatPort = 56337,
-    [int]$LocalEmbedPort = 56338,
+    [ValidateRange(1, 65535)][int]$LocalEmbedPort = 18638,
     [string]$CorpusId = "",
     [string]$DatabaseName = "knowledgeweaver",
     [string]$DataDir = "",
@@ -58,6 +58,31 @@ function Read-DotEnvMap {
         $map[$k] = $v
     }
     return $map
+}
+
+# The port routes local traffic and is not part of the embedding identity.
+function Test-KwEmbeddingReady {
+    param([int]$Port, [string]$Model)
+    $url = "http://127.0.0.1:$Port/v1"
+    try {
+        $models = Invoke-RestMethod -Uri "$url/models" -TimeoutSec 3 -MaximumRedirection 0
+        if (@($models.data.id) -cnotcontains $Model) { return $false }
+        $body = @{ model = $Model; input = @("readiness") } | ConvertTo-Json -Compress
+        $reply = Invoke-RestMethod -Uri "$url/embeddings" -Method Post -ContentType "application/json" -Body $body -TimeoutSec 8 -MaximumRedirection 0
+        $vector = $reply.data[0].embedding
+        return ($vector -is [array] -and $vector.Length -gt 0 -and $vector[0] -is [ValueType])
+    } catch { return $false }
+}
+
+function Assert-KwEmbeddingPortAvailable {
+    param([int]$Port)
+    $listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, $Port)
+    try {
+        $listener.ExclusiveAddressUse = $true
+        $listener.Start()
+    } catch {
+        throw "[KW] 127.0.0.1:$Port 无法绑定。请释放端口或显式指定 -LocalEmbedPort。"
+    } finally { $listener.Stop() }
 }
 
 function Test-TcpPort {
@@ -358,7 +383,7 @@ if ($hasRemoteLlm) {
     Write-Warning "[KW] 请设置环境变量，或参考 scripts\local.env.example 配置 .kw\secrets\local.env 后重启。"
 }
 
-# 4.6 本地模型服务（默认仅自动拉起轻量级本地向量模型 Qwen3-Embedding-0.6B:56338；本地 4B 对话模型仅在 -WithLocalChatModel 时启动）
+# 4.6 本地模型服务（默认仅自动拉起轻量级本地向量模型 Qwen3-Embedding-0.6B:18638；本地 4B 对话模型仅在 -WithLocalChatModel 时启动）
 if (-not $NoLocalModels) {
     $llamaExe = "D:\agent\models\qwen3.5-4b\.runtime\llama-b11424\llama-server.exe"
     $chatGguf = "D:\agent\models\qwen3.5-4b\Qwen3.5-4B-Q4_K_M.gguf"
@@ -404,11 +429,18 @@ if (-not $NoLocalModels) {
     }
 
     if (-not $env:KW_EMBEDDING_BASE_URL) {
+        $embedModel = "kw-acceptance-embedding"
+        if ($env:KW_EMBEDDING_MODEL) { $embedModel = $env:KW_EMBEDDING_MODEL }
         if (Test-TcpPort -Port $LocalEmbedPort) {
-            Write-Host "[KW] 本地向量模型服务已在 127.0.0.1:$LocalEmbedPort 运行，自动复用。" -ForegroundColor Green
-            $env:KW_EMBEDDING_BASE_URL = "http://127.0.0.1:$LocalEmbedPort/v1"
-            if (-not $env:KW_EMBEDDING_MODEL) { $env:KW_EMBEDDING_MODEL = "kw-acceptance-embedding" }
+            if (-not (Test-KwEmbeddingReady -Port $LocalEmbedPort -Model $embedModel)) {
+                throw "[KW] 端口 $LocalEmbedPort 上的服务未通过模型名和向量响应检查，拒绝复用。"
+            }
+            Write-Host "[KW] 已验证并复用本地向量服务 (127.0.0.1:$LocalEmbedPort)。" -ForegroundColor Green
         } elseif ((Test-Path $llamaExe) -and (Test-Path $embedGguf)) {
+            Assert-KwEmbeddingPortAvailable -Port $LocalEmbedPort
+            if ($embedModel -cne "kw-acceptance-embedding") {
+                throw "[KW] 自定义向量模型请同时指定 -EmbeddingUrl 和 -EmbeddingModel。"
+            }
             Write-Host "[KW] 正在后台启动本地向量模型 Qwen3-Embedding-0.6B (127.0.0.1:$LocalEmbedPort)..." -ForegroundColor Cyan
             $embedProc = Start-Process -FilePath $llamaExe `
                 -ArgumentList @(
@@ -425,22 +457,23 @@ if (-not $NoLocalModels) {
             $pids.llama_embed_pid = $embedProc.Id
             $modelDeadline = (Get-Date).AddSeconds(60)
             $embedUp = $false
-            while ((Get-Date) -lt $modelDeadline) {
-                if ($embedProc.HasExited) {
-                    Write-Warning "[KW] 本地向量模型进程提前退出 (exit=$($embedProc.ExitCode))，请检查 $(Join-Path $RunDir 'llama-embed.err.log')"
+            while ((Get-Date) -lt $modelDeadline -and -not $embedProc.HasExited) {
+                if (Test-KwEmbeddingReady -Port $LocalEmbedPort -Model $embedModel) {
+                    $embedUp = $true
                     break
                 }
-                if (Test-TcpPort -Port $LocalEmbedPort) { $embedUp = $true; break }
                 Start-Sleep -Seconds 2
             }
-            if ($embedUp) {
-                $env:KW_EMBEDDING_BASE_URL = "http://127.0.0.1:$LocalEmbedPort/v1"
-                if (-not $env:KW_EMBEDDING_MODEL) { $env:KW_EMBEDDING_MODEL = "kw-acceptance-embedding" }
-                Write-Host "[KW] 本地向量模型已就绪 (PID=$($embedProc.Id), 127.0.0.1:$LocalEmbedPort)。" -ForegroundColor Green
-            } else {
-                Write-Warning "[KW] 本地向量模型在 60s 内未就绪，将继续启动 KW 服务（可查看 llama-embed.err.log）。"
+            if (-not $embedUp -or $embedProc.HasExited) {
+                if (-not $embedProc.HasExited) { $embedProc.Kill() }
+                throw "[KW] 向量模型在端口 $LocalEmbedPort 启动失败，请查看 llama-embed.err.log。"
             }
+            Write-Host "[KW] 本地向量模型已就绪 (PID=$($embedProc.Id), 127.0.0.1:$LocalEmbedPort)。" -ForegroundColor Green
+        } else {
+            throw "[KW] 缺少本地向量模型或运行文件。请配置 -EmbeddingUrl 或显式使用 -NoLocalModels。"
         }
+        $env:KW_EMBEDDING_BASE_URL = "http://127.0.0.1:$LocalEmbedPort/v1"
+        $env:KW_EMBEDDING_MODEL = $embedModel
     }
 }
 

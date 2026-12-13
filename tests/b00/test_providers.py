@@ -221,15 +221,19 @@ async def test_embedding_fingerprints_preserve_mode_and_share_secret_free_config
         base.model_copy(update={"document_prefix": "document: "}), "query"
     )
 
+    moved = base.model_copy(update={"endpoint_url": "http://127.0.0.1:18080/v1/embeddings"})
+    moved_batch = await embed_with(moved, "query")
+    assert moved_batch.fingerprint == query_batch.fingerprint
+    assert moved_batch.configuration_fingerprint == query_batch.configuration_fingerprint
     assert seen_inputs[:2] == [["query: same text"], ["passage: same text"]]
     assert query_batch.fingerprint != document_batch.fingerprint
     assert (
         query_batch.fingerprint
-        == "8740fce7cb8045f249b146920f766b61c303409deb738198263f901f15d89b63"
+        == "1aaa731c8824ed6d5de4379c7d573eeff05a68d8e1135f2b38ef5671313a728d"
     )
     assert (
         document_batch.fingerprint
-        == "3808d92eaf771e7c00bf896a4834b780c66ad7149d1a7795ca1c2924ea77c98a"
+        == "dc4d8df239c65207dfb1f3ba557a7834b383d7cff71a8ae505b7893fca2bbf57"
     )
     assert query_batch.configuration_fingerprint == document_batch.configuration_fingerprint
     assert query_batch.configuration_fingerprint == different_secret_batch.configuration_fingerprint

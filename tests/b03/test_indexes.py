@@ -821,7 +821,20 @@ async def test_dense_publish_fallbacks_on_text_change_corruption_and_profile_swi
     assert len(transport.requests) == 1
     assert q_meta1["model"] == "qwen-embed-v1"
 
-    # Same profile => 0 transport requests on delete/re-publish!
+    # Simulate a generation published before the port-independent identity change.
+    from knowledge_weaver.providers.embedding import embedding_fingerprints
+
+    old_fp, old_cfg = embedding_fingerprints(
+        profile_v1, q_meta1["revision"], q_meta1["dimension"], True,
+        "document", legacy_port=56338,
+    )
+    assert old_cfg != q_meta1["configuration_fingerprint"]
+    for point in qwen_client.points[qwen_index.collection(q_corpus)].values():
+        point.payload.update(embedding_fingerprint=old_fp, configuration_fingerprint=old_cfg)
+    moved = profile_v1.model_copy(update={"endpoint_url": "http://127.0.0.1:18638/v1/embeddings"})
+    qwen_index.provider = LocalQwenEmbeddingProvider(moved, budget, transport=transport)
+    # No transport requests on migration. New writes use the canonical pair.
+
     q_meta2 = await qwen_index.publish(
         q_corpus,
         q_gen2,
@@ -831,6 +844,8 @@ async def test_dense_publish_fallbacks_on_text_change_corruption_and_profile_swi
         previous_dense_meta=q_meta1,
     )
     assert len(transport.requests) == 1
+    assert q_meta2["fingerprint"] == q_meta1["fingerprint"]
+    assert q_meta2["configuration_fingerprint"] == q_meta1["configuration_fingerprint"]
     assert q_meta2["reused_chunks"] == 1
     assert q_meta2["embedded_chunks"] == 0
 
@@ -1133,3 +1148,19 @@ async def test_pipeline_build_indexes_wires_dense_vector_reuse_for_ingest_and_de
     }
     assert gen3_chunks == {c1, c2, c4}
     await pipeline.dense.close()
+
+def test_embedding_ports_do_not_define_model_identity() -> None:
+    from knowledge_weaver.providers.embedding import embedding_fingerprints
+    from knowledge_weaver.providers.profiles import LocalQwenProfile
+
+    def pair(port: int, prefix: str = "", revision: str = "r1") -> tuple[str, str]:
+        profile = LocalQwenProfile(
+            endpoint_url=f"http://127.0.0.1:{port}/v1/embeddings",
+            model="encoder",
+            query_prefix=prefix,
+        )
+        return embedding_fingerprints(profile, revision, 1024, True, "document")
+
+    assert pair(18638) == pair(56338) == pair(32123)
+    assert pair(18638)[1] != pair(32123, prefix="search: ")[1]
+    assert pair(18638)[1] != pair(32123, revision="r2")[1]

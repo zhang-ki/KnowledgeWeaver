@@ -5,6 +5,7 @@ import math
 from collections.abc import Awaitable, Callable
 from decimal import Decimal
 from typing import Any
+from urllib.parse import urlsplit
 
 from knowledge_weaver.core.budget import BudgetLedger, BudgetReservation
 from knowledge_weaver.core.config import RemoteUseApproval, RuntimeSettings
@@ -48,24 +49,62 @@ def _usage(raw: Any) -> ModelTokenUsage:
     )
 
 
+def embedding_fingerprints(
+    profile: LocalQwenProfile | OpenAIEmbeddingProfile,
+    revision: str,
+    dimension: int,
+    normalized: bool,
+    mode: EmbeddingMode,
+    *,
+    legacy_port: int | None = None,
+) -> tuple[str, str]:
+    """Hash model semantics and endpoint namespace, never the runtime port.
+
+    legacy_port is only used to verify pre-migration document hashes.
+    """
+    url = urlsplit(profile.endpoint_url)
+    authority = url.netloc.rsplit(":", 1)[0] if url.port is not None else url.netloc
+    if legacy_port is not None:
+        authority = f"{authority}:{legacy_port}"
+    namespace = url._replace(netloc=authority).geturl()
+    norm = "l2" if normalized else "raw"
+    identity = (
+        "local-qwen-embedding"
+        if isinstance(profile, LocalQwenProfile)
+        else "cloud-openai-embedding"
+    )
+    fp = config_fingerprint(
+        profile.profile_id, profile.model, revision, str(dimension), mode, namespace, norm
+    )
+    cfg = config_fingerprint(
+        "embedding-configuration-v1",
+        identity,
+        profile.profile_id,
+        profile.model,
+        revision,
+        str(dimension),
+        norm,
+        namespace,
+        profile.model_field,
+        profile.input_field,
+        profile.dimensions_field or "",
+        str(profile.dimensions) if profile.dimensions is not None else "",
+        profile.query_prefix,
+        profile.document_prefix,
+    )
+    return fp, cfg
+
+
 def _batch(
     body: dict[str, Any],
     *,
-    profile_id: str,
-    model: str,
-    expected_dimension: int | None,
+    profile: LocalQwenProfile | OpenAIEmbeddingProfile,
     texts: list[str],
     usage: ModelTokenUsage,
     mode: EmbeddingMode,
-    endpoint_url: str,
-    provider_identity: str,
-    model_field: str,
-    input_field: str,
-    dimensions_field: str | None,
-    configured_dimensions: int | None,
-    query_prefix: str,
-    document_prefix: str,
 ) -> EmbeddingBatch:
+    model = profile.model
+    expected_dimension = profile.dimensions
     items = body.get("data")
     if not isinstance(items, list) or len(items) != len(texts):
         raise ProviderUnavailable(
@@ -121,30 +160,8 @@ def _batch(
     )
     revision_value = body.get("model")
     revision = revision_value if isinstance(revision_value, str) and revision_value else model
-    fingerprint = config_fingerprint(
-        profile_id,
-        model,
-        revision,
-        str(dimension),
-        mode,
-        endpoint_url,
-        "l2" if normalized else "raw",
-    )
-    configuration_fingerprint = config_fingerprint(
-        "embedding-configuration-v1",
-        provider_identity,
-        profile_id,
-        model,
-        revision,
-        str(dimension),
-        "l2" if normalized else "raw",
-        endpoint_url,
-        model_field,
-        input_field,
-        dimensions_field or "",
-        str(configured_dimensions) if configured_dimensions is not None else "",
-        query_prefix,
-        document_prefix,
+    fingerprint, configuration_fingerprint = embedding_fingerprints(
+        profile, revision, dimension, normalized, mode
     )
     try:
         return EmbeddingBatch(
@@ -213,23 +230,7 @@ async def _embed(
     )
     try:
         usage = _usage(body.get("usage"))
-        result = _batch(
-            body,
-            profile_id=profile.profile_id,
-            model=profile.model,
-            expected_dimension=profile.dimensions,
-            texts=texts,
-            usage=usage,
-            mode=mode,
-            endpoint_url=profile.endpoint_url,
-            provider_identity="local-qwen-embedding" if local_only else "cloud-openai-embedding",
-            model_field=profile.model_field,
-            input_field=profile.input_field,
-            dimensions_field=profile.dimensions_field,
-            configured_dimensions=profile.dimensions,
-            query_prefix=profile.query_prefix,
-            document_prefix=profile.document_prefix,
-        )
+        result = _batch(body, profile=profile, texts=texts, usage=usage, mode=mode)
     except ProviderUnavailable:
         await reservation.finish(None)
         raise
