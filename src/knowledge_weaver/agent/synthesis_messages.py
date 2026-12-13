@@ -9,6 +9,20 @@ from knowledge_weaver.agent.tool_messages import _format_extended_tool_message_c
 from knowledge_weaver.models import Language, StopReason
 from knowledge_weaver.providers.tool_calling import ToolChatRequest, estimate_tool_request_tokens
 
+SynthesisMode = Literal[
+    "default", "format_repair", "citation_repair", "diff_recheck", "conflict_recheck"
+]
+
+CONFLICT_INSTRUCTION = (
+    'When sources contradict each other about the same fact under the same conditions, '
+    'return status="conflicted". In ONE claim explicitly say "conflict" or "冲突", '
+    'state both positions and cite the evidence IDs of BOTH sides in that claim. '
+    'Preserve the exact values and units from the cited text; never round or convert deadlines. '
+    'Do not put the conflict only in unanswered. Different periods, subjects or '
+    'eligibility conditions alone do not constitute a conflict.'
+)
+
+
 _ANSWER_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {
@@ -56,8 +70,7 @@ def _compact_synthesis_system_prompt(language: Language | None) -> str:
         "heading-only lines (e.g. `# Title`). Keep the response concise "
         "(at most 4 claims, 1-2 sentences each) so the JSON never truncates.\n"
         '- Return status="insufficient", claims=[], and list gaps in unanswered ONLY if the '
-        "returned evidence genuinely does not answer the question. If sources directly conflict, "
-        'cite both sides and set status="conflicted".\n'
+        f"returned evidence genuinely does not answer the question. {CONFLICT_INSTRUCTION}\n"
         "- Output ONLY valid JSON: "
         '{"status":"answered","claims":[{"text":"...","evidence_ids":["..."],'
         '"relation_ids":[]}],"unanswered":[]}.'
@@ -251,7 +264,7 @@ def _shrink_tool_message_content(content: str, *, target_chars: int) -> str:
 def _build_synthesis_instruction(
     *,
     stop_reason: StopReason | None,
-    repair_mode: Literal["default", "format_repair", "citation_repair", "diff_recheck"],
+    repair_mode: SynthesisMode,
     repair_hint: str | None,
     evidence_catalog: list[dict[str, Any]] | None,
 ) -> str:
@@ -262,6 +275,13 @@ def _build_synthesis_instruction(
             "Rewrite the final JSON answer citing ONLY exact `evidence_id` values listed in "
             "`verified_evidence_catalog` below (NEVER cite revision_id, source_id, or "
             "document_id). Keep the answer concise (at most 4 claims)."
+        )
+    elif repair_mode == "conflict_recheck":
+        base = (
+            "Recheck the original question against verified_evidence_catalog. Compare subject, "
+            "effective dates, units, and applicability before deciding. " + CONFLICT_INSTRUCTION
+            + " Cite only verified evidence IDs. If compatible, return answered with citations. "
+            "If either position cannot be verified, return insufficient with no claims."
         )
     elif repair_mode == "diff_recheck":
         base = (
@@ -334,7 +354,7 @@ def _build_synthesis_messages(
     max_input_tokens: int | None = None,
     evidence_catalog: list[dict[str, Any]] | None = None,
     repair_hint: str | None = None,
-    repair_mode: Literal["default", "format_repair", "citation_repair", "diff_recheck"] = "default",
+    repair_mode: SynthesisMode = "default",
     strip_memory: bool = False,
     resolved_queries: list[str] | None = None,
 ) -> list[dict[str, Any]]:
@@ -445,7 +465,7 @@ def _build_flattened_synthesis_messages(
     max_input_tokens: int | None = None,
     evidence_catalog: list[dict[str, Any]] | None = None,
     repair_hint: str | None = None,
-    repair_mode: Literal["default", "format_repair", "citation_repair", "diff_recheck"] = "default",
+    repair_mode: SynthesisMode = "default",
     strip_memory: bool = False,
     resolved_queries: list[str] | None = None,
 ) -> list[dict[str, Any]]:

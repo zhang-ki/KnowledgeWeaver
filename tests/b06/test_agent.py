@@ -569,7 +569,8 @@ async def test_conflicts_require_both_sides_in_native_tool_answer() -> None:
     )
 
     class ConflictToolProvider:
-        def __init__(self, *, include_opposition: bool) -> None:
+        def __init__(self, *, include_opposition: bool, initial: str = "") -> None:
+            self.initial = initial
             self.include_opposition = include_opposition
             self.turn = 0
 
@@ -625,6 +626,13 @@ async def test_conflicts_require_both_sides_in_native_tool_answer() -> None:
                 ],
                 "unanswered": [],
             }
+            if self.turn == 2 and self.initial == "split":
+                final["claims"] = [
+                    {"text": ev.quote, "evidence_ids": [ev.id], "relation_ids": []}
+                    for ev in (support_evidence, opposing_evidence)
+                ]
+            if self.turn == 2 and self.initial == "gap":
+                final = {"status": "insufficient", "claims": [], "unanswered": ["政策冲突"]}
             return ToolChatResult(
                 tool_calls=[],
                 content=json.dumps(final),
@@ -646,6 +654,13 @@ async def test_conflicts_require_both_sides_in_native_tool_answer() -> None:
     assert answer.status is AnswerStatus.conflicted
     assert set(answer.claims[0].evidence_ids) == {support_evidence.id, opposing_evidence.id}
 
+    for initial in ("split", "gap"):
+        provider = ConflictToolProvider(include_opposition=True, initial=initial)
+        repaired = await AgentServiceImpl(store, retrievers, provider).investigate(request)
+        assert repaired.status is AnswerStatus.conflicted
+        assert provider.turn == 3
+        assert set(repaired.claims[0].evidence_ids) == {support_evidence.id, opposing_evidence.id}
+
     refusing_service = AgentServiceImpl(
         store, retrievers, ConflictToolProvider(include_opposition=False)
     )
@@ -665,3 +680,20 @@ async def test_legacy_fixed_and_rule_policies_are_rejected() -> None:
         with pytest.raises(KnowledgeWeaverError) as exc_info:
             await service.investigate(_request(context, policy=legacy))
         assert exc_info.value.code is ErrorCode.INVALID_INPUT
+
+def test_conflict_deadlines_must_match_their_own_citations() -> None:
+    from knowledge_weaver.agent.evidence import EvidenceEntry, EvidenceLedger
+    from knowledge_weaver.agent.service import _grounded_conflict
+    from knowledge_weaver.models import Claim
+
+    ledger = EvidenceLedger()
+    for quote in ("退款期为14天", "退款期为60天"):
+        chunk, ev = make_chunk_evidence(text=quote)
+        ledger.entries[ev.id] = EvidenceEntry(ev, chunk, chunk.id)
+    refs = list(ledger.entries)
+    good = Claim(text="Conflict: 14 days vs 60 days", evidence_ids=refs, relation_ids=[])
+    assert _grounded_conflict([good], ledger)
+    for text in ("冲突：14天（15天以内）和60天", "冲突：14个工作日和60天"):
+        assert not _grounded_conflict([good.model_copy(update={"text": text})], ledger)
+    wrong_side = good.model_copy(update={"text": "60天", "evidence_ids": refs[:1]})
+    assert not _grounded_conflict([good, wrong_side], ledger)

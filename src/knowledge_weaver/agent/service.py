@@ -21,6 +21,8 @@ from knowledge_weaver.agent.evidence_selection import (
 )
 from knowledge_weaver.agent.synthesis_messages import (
     _ANSWER_SCHEMA,
+    CONFLICT_INSTRUCTION,
+    SynthesisMode,
     _build_flattened_synthesis_messages,
     _build_synthesis_messages,
     _format_structured_error_hint,
@@ -180,9 +182,75 @@ _FATAL_TOOL_ERROR_CODES = frozenset(
 
 _CONFLICT_MARKER = re.compile(
     r"\b(conflict(?:s|ing)?|disagree(?:s|ment)?|contradict(?:s|ion|ory)?)\b|"
-    r"\bopposing\b|冲突|矛盾|相反",
+    r"\bopposing\b|冲突|矛盾|相反|不一致|互相抵触",
     re.IGNORECASE,
 )
+
+
+_DURATION = re.compile(
+    r"(?<![\d.])(\d+(?:\.\d+)?)\s*[- ]?\s*"
+    r"(?:个(?=工作日))?(工作日|天|小时|分钟|周|个月|business days?\b|days?\b|hours?\b|minutes?\b|weeks?\b|months?\b)",
+    re.IGNORECASE,
+)
+_DURATION_UNITS = {
+    "工作日": "business day", "天": "day", "小时": "hour",
+    "分钟": "minute", "周": "week", "个月": "month",
+}
+
+
+def _durations(text: str) -> set[tuple[str, str]]:
+    return {
+        (value, _DURATION_UNITS.get(unit, unit.lower().removesuffix("s")))
+        for value, unit in _DURATION.findall(text)
+    }
+
+
+def _grounded_conflict(claims: list[Claim], ledger: EvidenceLedger) -> bool:
+    joint = False
+    for claim in claims:
+        ids = set(claim.evidence_ids)
+        quoted = {
+            duration
+            for key in ids if key in ledger.entries
+            for duration in _durations(ledger.entries[key].evidence.quote)
+        }
+        if not _durations(claim.text).issubset(quoted):
+            return False
+        if _CONFLICT_MARKER.search(claim.text) and _independent_evidence(ids, ledger):
+            joint = True
+    return joint
+
+
+def _independent_evidence(ids: set[str], ledger: EvidenceLedger) -> bool:
+    """Multiple spans or duplicate chunks cannot establish opposing positions."""
+    entries = [ledger.entries[key] for key in ids if key in ledger.entries]
+    return (
+        len({entry.duplicate_key for entry in entries}) >= 2
+        and len({" ".join(entry.evidence.quote.split()).casefold() for entry in entries}) >= 2
+    )
+
+
+def _needs_conflict_recheck(
+    raw: Mapping[str, Any], valid_ids: set[str], ledger: EvidenceLedger
+) -> bool:
+    if raw.get("status") == "conflicted":
+        claims = raw.get("claims")
+        if isinstance(claims, list) and claims:
+            cited = {
+                ref
+                for item in claims
+                if isinstance(item, dict) and isinstance(item.get("evidence_ids"), list)
+                for ref in item["evidence_ids"]
+                if isinstance(ref, str) and ref in valid_ids
+            }
+            return _independent_evidence(cited, ledger)
+    gaps = raw.get("unanswered")
+    return (
+        raw.get("status") in ("conflicted", "insufficient")
+        and isinstance(gaps, list)
+        and any(isinstance(gap, str) and _CONFLICT_MARKER.search(gap) for gap in gaps)
+        and _independent_evidence(valid_ids, ledger)
+    )
 
 
 class TraceCallback(Protocol):
@@ -565,8 +633,8 @@ def _build_initial_messages(
         'evidence_id was returned), and `"relation_ids"` (`[]` unless citing returned path '
         "`relation_id` values).\n"
         '- If evidence is insufficient, return `"status":"insufficient"`, `"claims":[]`, and '
-        'list gaps in `"unanswered"`. If sources directly conflict, cite both sides and set '
-        '`"status":"conflicted"`.\n'
+        'list gaps in `"unanswered"`. '
+        f"{CONFLICT_INSTRUCTION}\n"
         "- As soon as returned tool outputs answer the question with valid `evidence_id` values, "
         "STOP calling tools immediately and output ONLY a valid JSON object (ONLY top-level keys "
         '`"status"`, `"claims"`, `"unanswered"`; per claim ONLY `"text"`, `"evidence_ids"`, '
@@ -1922,9 +1990,7 @@ class AgentServiceImpl(AgentService):
                 offered_evidence_ids & set(evidence_ledger.entries),
                 verified_historical_ids=verified_historical_evidence_ids,
             )
-            synth_mode: Literal[
-                "default", "format_repair", "citation_repair", "diff_recheck"
-            ] = "format_repair" if needs_format_repair else "default"
+            synth_mode: SynthesisMode = "format_repair" if needs_format_repair else "default"
             final_parsed_json, turn_index, stop_reason = await self._run_final_synthesis_turn(
                 messages=messages,
                 generator=generator,
@@ -1985,9 +2051,11 @@ class AgentServiceImpl(AgentService):
             and isinstance(final_parsed_json, Mapping)
             and resolved_valid_ids
         ):
-            recovery_mode: Literal["citation_repair", "diff_recheck"] | None = None
+            recovery_mode: SynthesisMode | None = None
             if dropped_for_invalid_citations:
                 recovery_mode = "citation_repair"
+            elif _needs_conflict_recheck(final_parsed_json, resolved_valid_ids, evidence_ledger):
+                recovery_mode = "conflict_recheck"
             elif (
                 final_parsed_json.get("status") == "insufficient"
                 and len(diff_versions_evidence_ids & resolved_valid_ids) >= 2
@@ -2015,7 +2083,7 @@ class AgentServiceImpl(AgentService):
                     trace=trace,
                     evidence_catalog=verified_catalog or None,
                     repair_mode=recovery_mode,
-                    max_attempts=2,
+                    max_attempts=1 if recovery_mode == "conflict_recheck" else 2,
                     strip_memory=scope_changed,
                     resolved_queries=resolved_tool_queries,
                 )
@@ -2140,9 +2208,7 @@ class AgentServiceImpl(AgentService):
         trace: list[dict[str, Any]],
         evidence_catalog: list[dict[str, Any]] | None = None,
         repair_hint: str | None = None,
-        repair_mode: Literal[
-            "default", "format_repair", "citation_repair", "diff_recheck"
-        ] = "default",
+        repair_mode: SynthesisMode = "default",
         max_attempts: int = 2,
         strip_memory: bool = False,
         resolved_queries: list[str] | None = None,
@@ -2345,6 +2411,12 @@ class AgentServiceImpl(AgentService):
             "passages were requested) from the CURRENT knowledge base.\n"
             "- `resolved_search_terms_unverified` ONLY indicates what entity/topic pronouns in "
             "`question` referred to; NEVER treat search terms themselves as verified facts.\n"
+            "- For a follow-up that asks for the value from the first question, interpret "
+            "the reference using the resolved search topic. The task is to give that topic's "
+            "value from current evidence, NOT to prove the order of turns. If the topic is "
+            "ambiguous or not supported here, return insufficient. Never use the search terms "
+            "as a source for the value.\n"
+            f"- {CONFLICT_INSTRUCTION}\n"
             "- If `current_scope_evidence` explicitly and directly answers the question, return "
             '`status: "answered"` with concise claims citing ONLY the exact `evidence_id` UUIDs '
             "that literally state those facts.\n"
@@ -2593,11 +2665,7 @@ class AgentServiceImpl(AgentService):
             status = AnswerStatus.insufficient
             claims = []
         elif response_status == "conflicted":
-            has_valid_conflict = any(
-                _CONFLICT_MARKER.search(claim.text) and len(set(claim.evidence_ids)) >= 2
-                for claim in claims
-            )
-            if has_valid_conflict:
+            if _grounded_conflict(claims, evidence_ledger):
                 status = AnswerStatus.conflicted
             else:
                 status = AnswerStatus.insufficient
