@@ -367,3 +367,18 @@ def test_ui_client_revision_filters_and_historical_grep_call_graph() -> None:
     assert 'key="ver_since"' in ui_source
     assert 'key="ver_until"' in ui_source
     assert 'key="ver_offset"' in ui_source
+
+
+def test_switching_inspection_scope_clears_previous_source_and_results() -> None:
+    from knowledge_weaver.ui.app import _reset_inspection_scope
+
+    state: dict[str, Any] = {"unrelated": "kept"}
+    _reset_inspection_scope(state, "local", None)
+    state.update(last_ctx="private", last_diff_result={}, ver_src="old", grep_rev="r1")
+    _reset_inspection_scope(state, "local", None)
+    assert state["last_ctx"] == "private"
+    _reset_inspection_scope(state, "local", "team")
+    assert state == {"unrelated": "kept", "inspection_scope": ("local", "team")}
+    state["last_outline"] = "team"
+    _reset_inspection_scope(state, "local", None)
+    assert "last_outline" not in state

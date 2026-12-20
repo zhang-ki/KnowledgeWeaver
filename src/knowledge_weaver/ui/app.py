@@ -8,7 +8,7 @@ import os
 import time
 from typing import Any, cast
 from urllib.parse import urlsplit
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import httpx
 
@@ -806,6 +806,340 @@ def main() -> None:
         client.close()
 
 
+def _render_inspection(
+    st: Any,
+    client: KwApiClient,
+    source_options: dict[str, str],
+    tab_versions: Any,
+    tab_explore: Any,
+    corpus_id: str | None,
+) -> None:
+    with tab_versions:
+        st.subheader("Source Revision History & Version Diff")
+        if not source_options:
+            st.info("Register and ingest a source first to inspect revisions and version diffs.")
+        else:
+            ver_src_label = st.selectbox(
+                "Select Source", options=list(source_options.keys()), key="ver_src"
+            )
+            ver_src_id = source_options[ver_src_label]
+            vf1, vf2, vf3, vf4 = st.columns([1.5, 1.5, 1, 1])
+            ver_since = vf1.text_input(
+                "Since (YYYY-MM-DD / ISO)", key="ver_since", placeholder="2026-12-01"
+            )
+            ver_until = vf2.text_input(
+                "Until (YYYY-MM-DD / ISO)", key="ver_until", placeholder="2026-12-09"
+            )
+            ver_offset = int(vf3.number_input("Offset", min_value=0, value=0, key="ver_offset"))
+            ver_limit = int(
+                vf4.number_input("Limit", min_value=1, max_value=100, value=20, key="ver_limit")
+            )
+            try:
+                rev_data = client.list_revisions(
+                    corpus_id=corpus_id,
+                    source_id=ver_src_id,
+                    since=ver_since.strip() or None,
+                    until=ver_until.strip() or None,
+                    offset=ver_offset,
+                    limit=ver_limit,
+                )
+                revs = rev_data.get("revisions", [])
+            except ApiError as exc:
+                st.error(str(exc))
+                rev_data = {}
+                revs = []
+
+            if not revs:
+                st.info("No revisions recorded yet for this source (or matching filters).")
+            else:
+                total_revs = int(rev_data.get("total_revisions", len(revs)))
+                has_more = bool(rev_data.get("has_more", False))
+                next_off = rev_data.get("next_offset")
+                st.markdown("#### Revision List")
+                st.caption(
+                    f"Showing {ver_offset + 1}-{ver_offset + len(revs)} of {total_revs} revisions"
+                    + (f" (next_offset={next_off})" if has_more else "")
+                )
+                rev_rows = [
+                    {
+                        "revision_id": r["revision_id"],
+                        "commit_sha": (r.get("commit_sha") or "-")[:12],
+                        "branch": r.get("branch") or r.get("tag") or "-",
+                        "imported_at": r.get("imported_at"),
+                        "files": r.get("file_count", 0),
+                        "current": r.get("is_current", False),
+                        "generations": ", ".join(g[:8] for g in r.get("generation_ids", [])),
+                    }
+                    for r in revs
+                ]
+                st.dataframe(sanitize_dataframe_rows(rev_rows), use_container_width=True)
+
+                rev_labels = {
+                    (
+                        f"{(r.get('commit_sha') or r['revision_id'])[:10]} "
+                        f"[{r['revision_id'][:8]}] | "
+                        f"{str(r.get('imported_at', ''))[:19]}"
+                        f"{' [CURRENT]' if r.get('is_current') else ''}"
+                    ): r["revision_id"]
+                    for r in revs
+                }
+                label_list = list(rev_labels.keys())
+                dc1, dc2, dc3 = st.columns([2, 2, 1])
+                from_lbl = dc1.selectbox(
+                    "From Revision (Older)",
+                    options=label_list,
+                    index=min(1, len(label_list) - 1),
+                    key="diff_from",
+                )
+                to_lbl = dc2.selectbox(
+                    "To Revision (Newer)",
+                    options=label_list,
+                    index=0,
+                    key="diff_to",
+                )
+                detail_lvl = dc3.selectbox(
+                    "Detail", options=["standard", "summary", "full"], key="diff_detail"
+                )
+                diff_opt_a, diff_opt_b = st.columns([2, 1])
+                diff_path_filter = diff_opt_a.text_input("Path filter (optional)", key="diff_path")
+                llm_sum = diff_opt_b.checkbox(
+                    "Generate LLM semantic summary", value=False, key="diff_llm"
+                )
+
+                if st.button("Compare Revisions", key="run_diff_btn"):
+                    try:
+                        diff_res = client.diff_versions(
+                            corpus_id=corpus_id,
+                            source_id=ver_src_id,
+                            from_revision_id=rev_labels[from_lbl],
+                            to_revision_id=rev_labels[to_lbl],
+                            detail_level=detail_lvl,
+                            path=diff_path_filter or None,
+                            include_impact=True,
+                            use_llm_summary=llm_sum,
+                        )
+                        st.session_state["last_diff_result"] = diff_res
+                    except ApiError as exc:
+                        st.error(str(exc))
+
+                diff_data = st.session_state.get("last_diff_result")
+                if diff_data:
+                    sem = diff_data.get("semantic_summary") or {}
+                    st.markdown("### Version Change Summary")
+                    st.info(sem.get("narrative") or "No changes detected.")
+                    m1, m2, m3, m4 = st.columns(4)
+                    m1.metric("Added Files", diff_data.get("files_added", 0))
+                    m2.metric("Modified Files", diff_data.get("files_modified", 0))
+                    m3.metric("Deleted Files", diff_data.get("files_deleted", 0))
+                    m4.metric("Renamed Files", diff_data.get("files_renamed", 0))
+
+                    if diff_data.get("file_diffs"):
+                        st.markdown("#### File Differences")
+                        st.dataframe(
+                            sanitize_dataframe_rows(diff_data["file_diffs"]),
+                            use_container_width=True,
+                        )
+
+                    if diff_data.get("code_changes"):
+                        st.markdown("#### Code Structure Changes")
+                        st.dataframe(
+                            sanitize_dataframe_rows(diff_data["code_changes"]),
+                            use_container_width=True,
+                        )
+
+                    if diff_data.get("call_changes"):
+                        st.markdown("#### Call-Graph Changes")
+                        st.dataframe(
+                            sanitize_dataframe_rows(diff_data["call_changes"]),
+                            use_container_width=True,
+                        )
+
+                    impact = diff_data.get("impact_analysis")
+                    if isinstance(impact, dict):
+                        st.markdown("#### Change Impact Analysis")
+                        st.write(impact.get("summary", ""))
+                        if impact.get("direct_callers"):
+                            st.dataframe(
+                                sanitize_dataframe_rows(impact["direct_callers"]),
+                                use_container_width=True,
+                            )
+
+                    if diff_data.get("text_hunks"):
+                        st.markdown("#### Unified File Diff")
+                        for idx, hunk in enumerate(diff_data["text_hunks"], start=1):
+                            hunk_title = (
+                                f"#{idx} {hunk['path']} "
+                                f"(old L{hunk['old_start']} -> new L{hunk['new_start']})"
+                            )
+                            with st.expander(hunk_title):
+                                st.code("\n".join(hunk.get("lines", [])), language="diff")
+
+    with tab_explore:
+        st.subheader("Document Outline, Read Context, Exact Grep & Call Graph")
+        exp_c1, exp_c2 = st.columns(2)
+        with exp_c1:
+            st.markdown("#### Document Outline")
+            out_src = st.selectbox(
+                "Source (optional)",
+                options=["(All)", *list(source_options.keys())],
+                key="out_src",
+            )
+            out_path = st.text_input("Path filter (optional)", key="out_path")
+            out_rev = st.text_input("Revision ID (optional)", key="out_rev")
+            if st.button("Load Outline", key="load_outline_btn"):
+                try:
+                    st.session_state["last_outline"] = client.get_outline(
+                        corpus_id=corpus_id,
+                        source_id=None if out_src == "(All)" else source_options[out_src],
+                        path=out_path or None,
+                        revision_id=out_rev.strip() or None,
+                    )
+                except ApiError as exc:
+                    st.error(str(exc))
+            if st.session_state.get("last_outline"):
+                st.json(st.session_state["last_outline"])
+
+        with exp_c2:
+            st.markdown("#### Exact Grep Search")
+            grep_pat = st.text_input(
+                "Pattern (e.g. WINOGRAD_MIN_INPUT_SHAPE, KW_MULTI_CORPUS)", key="grep_pat"
+            )
+            grep_src = st.selectbox(
+                "Grep Source (optional)",
+                options=["(All)", *list(source_options.keys())],
+                key="grep_src",
+            )
+            grep_glob = st.text_input("Path glob (optional, e.g. *.py)", key="grep_glob")
+            grep_rev = st.text_input("Revision ID (optional)", key="grep_rev")
+            gc_a, gc_b = st.columns(2)
+            grep_rx = gc_a.checkbox("Regex", key="grep_rx")
+            grep_cs = gc_b.checkbox("Case sensitive", value=True, key="grep_cs")
+            if st.button("Run Grep", key="run_grep_btn") and grep_pat.strip():
+                try:
+                    st.session_state["last_grep"] = client.grep_text(
+                        corpus_id=corpus_id,
+                        pattern=grep_pat.strip(),
+                        regex=grep_rx,
+                        case_sensitive=grep_cs,
+                        source_id=None if grep_src == "(All)" else source_options[grep_src],
+                        path_glob=grep_glob or None,
+                        revision_id=grep_rev.strip() or None,
+                    )
+                except ApiError as exc:
+                    st.error(str(exc))
+            if st.session_state.get("last_grep"):
+                st.json(st.session_state["last_grep"])
+
+        st.markdown("#### Context Reader")
+        st.caption(
+            "In range mode, specify Line Start / Line End for code & Markdown, "
+            "or Page Start / Page End for PDF documents (0 = unset)."
+        )
+        rc1, rc2, rc3 = st.columns([1.2, 2, 2])
+        ctx_mode = rc1.selectbox(
+            "Mode",
+            options=["surrounding", "parent", "range"],
+            key="ctx_mode",
+        )
+        ctx_src = rc2.selectbox(
+            "Context Source (optional)",
+            options=["(All)", *list(source_options.keys())],
+            key="ctx_src",
+        )
+        ctx_ev = rc3.text_input("Evidence ID (parent / surrounding)", key="ctx_ev")
+        rc4, rc5, rc6, rc7 = st.columns([2, 1, 1, 1.5])
+        ctx_path = rc4.text_input("Path (range mode)", key="ctx_path")
+        ctx_line_start = rc5.number_input("Line Start", min_value=0, value=0, key="ctx_ls")
+        ctx_line_end = rc6.number_input("Line End", min_value=0, value=0, key="ctx_le")
+        ctx_rev = rc7.text_input("Revision ID (optional)", key="ctx_rev")
+        rc8, rc9, rc10, rc11 = st.columns([1, 1, 1, 1.5])
+        ctx_page_start = rc8.number_input("Page Start (PDF)", min_value=0, value=0, key="ctx_ps")
+        ctx_page_end = rc9.number_input("Page End (PDF)", min_value=0, value=0, key="ctx_pe")
+        ctx_window = rc10.number_input(
+            "Window",
+            min_value=1,
+            max_value=5,
+            value=2,
+            key="ctx_win",
+        )
+        ctx_max_chars = rc11.number_input(
+            "Max Chars",
+            min_value=200,
+            max_value=16000,
+            value=6000,
+            step=500,
+            key="ctx_mc",
+        )
+        if st.button("Read Context", key="run_ctx_btn"):
+            try:
+                read_kwargs = build_read_context_kwargs(
+                    mode=ctx_mode,
+                    evidence_id=ctx_ev,
+                    source_id=None if ctx_src == "(All)" else source_options[ctx_src],
+                    path=ctx_path,
+                    revision_id=ctx_rev,
+                    line_start=int(ctx_line_start),
+                    line_end=int(ctx_line_end),
+                    page_start=int(ctx_page_start),
+                    page_end=int(ctx_page_end),
+                    window=int(ctx_window),
+                    max_chars=int(ctx_max_chars),
+                )
+                st.session_state["last_ctx"] = client.read_context(
+                    corpus_id=corpus_id, **read_kwargs
+                )
+            except ApiError as exc:
+                st.error(str(exc))
+        if st.session_state.get("last_ctx"):
+            ctx_res = st.session_state["last_ctx"]
+            for passage in ctx_res.get("passages") or []:
+                st.caption(
+                    f"{passage.get('relative_path') or ''} | "
+                    f"evidence `{passage.get('evidence_id')}`"
+                )
+                st.code(passage.get("text") or "", language="text")
+            with st.expander("Raw Context Payload"):
+                st.json(ctx_res)
+
+        st.markdown("#### Python Call-Graph Tracer")
+        cg_c1, cg_c2, cg_c3, cg_c4, cg_c5 = st.columns([2.2, 1.3, 0.9, 1.8, 1.5])
+        cg_sym = cg_c1.text_input("Symbol (e.g. Conv2d.forward)", key="cg_sym")
+        cg_dir = cg_c2.selectbox("Direction", options=["both", "callers", "callees"], key="cg_dir")
+        cg_depth = cg_c3.number_input("Depth", min_value=1, max_value=4, value=2, key="cg_depth")
+        cg_src = cg_c4.selectbox(
+            "Call-Graph Source (optional)",
+            options=["(All)", *list(source_options.keys())],
+            key="cg_src",
+        )
+        cg_rev = cg_c5.text_input("Revision ID (optional)", key="cg_rev")
+        if st.button("Trace Call Graph", key="run_cg_btn") and cg_sym.strip():
+            try:
+                st.session_state["last_cg"] = client.trace_call_graph(
+                    corpus_id=corpus_id,
+                    symbol=cg_sym.strip(),
+                    direction=cg_dir,
+                    max_depth=int(cg_depth),
+                    source_id=None if cg_src == "(All)" else source_options[cg_src],
+                    revision_id=cg_rev.strip() or None,
+                )
+            except ApiError as exc:
+                st.error(str(exc))
+        if st.session_state.get("last_cg"):
+            cg_dot = build_call_graph_dot(st.session_state["last_cg"])
+            if cg_dot:
+                st.graphviz_chart(cg_dot)
+            st.json(st.session_state["last_cg"])
+
+
+def _reset_inspection_scope(state: Any, api_url: str, corpus_id: str | None) -> None:
+    scope = (api_url, corpus_id)
+    if state.get("inspection_scope") != scope:
+        for key in list(state):
+            if key.startswith(("last_", "ctx_", "grep_", "out_", "cg_", "ver_", "diff_")):
+                del state[key]
+        state["inspection_scope"] = scope
+
+
 def _render_streamlit_app(st: Any, client: KwApiClient) -> None:
 
     with st.sidebar:
@@ -826,14 +1160,32 @@ def _render_streamlit_app(st: Any, client: KwApiClient) -> None:
         except ApiError as exc:
             st.error(str(exc))
 
+    raw_corpus = st.sidebar.text_input(
+        "Inspect corpus UUID (optional)", help="Leave blank for the default workspace."
+    ).strip()
     try:
-        sources = client.list_sources()
-    except ApiError:
+        corpus_id = str(UUID(raw_corpus)) if raw_corpus else None
+    except ValueError:
+        st.error("Enter a valid corpus UUID.")
+        return
+    _reset_inspection_scope(st.session_state, client.base_url, corpus_id)
+    try:
+        sources = client.list_sources(corpus_id=corpus_id)
+    except ApiError as exc:
+        st.error(str(exc))
+        if corpus_id:
+            return
         sources = []
 
     source_options = {
         f"{s['display_name']} ({s['kind']}) [{s['id'][:8]}]": s["id"] for s in sources
     }
+
+    if corpus_id:
+        st.caption(f"Inspecting corpus {corpus_id} · source management disabled")
+        versions, explore = st.tabs(["Versions & Diff", "Outline, Grep & Calls"])
+        _render_inspection(st, client, source_options, versions, explore, corpus_id)
+        return
 
     (
         tab_sources,
@@ -963,314 +1315,7 @@ def _render_streamlit_app(st: Any, client: KwApiClient) -> None:
             except ApiError as exc:
                 st.error(str(exc))
 
-    with tab_versions:
-        st.subheader("Source Revision History & Version Diff")
-        if not source_options:
-            st.info("Register and ingest a source first to inspect revisions and version diffs.")
-        else:
-            ver_src_label = st.selectbox(
-                "Select Source", options=list(source_options.keys()), key="ver_src"
-            )
-            ver_src_id = source_options[ver_src_label]
-            vf1, vf2, vf3, vf4 = st.columns([1.5, 1.5, 1, 1])
-            ver_since = vf1.text_input(
-                "Since (YYYY-MM-DD / ISO)", key="ver_since", placeholder="2026-12-01"
-            )
-            ver_until = vf2.text_input(
-                "Until (YYYY-MM-DD / ISO)", key="ver_until", placeholder="2026-12-09"
-            )
-            ver_offset = int(vf3.number_input("Offset", min_value=0, value=0, key="ver_offset"))
-            ver_limit = int(
-                vf4.number_input("Limit", min_value=1, max_value=100, value=20, key="ver_limit")
-            )
-            try:
-                rev_data = client.list_revisions(
-                    source_id=ver_src_id,
-                    since=ver_since.strip() or None,
-                    until=ver_until.strip() or None,
-                    offset=ver_offset,
-                    limit=ver_limit,
-                )
-                revs = rev_data.get("revisions", [])
-            except ApiError as exc:
-                st.error(str(exc))
-                rev_data = {}
-                revs = []
-
-            if not revs:
-                st.info("No revisions recorded yet for this source (or matching filters).")
-            else:
-                total_revs = int(rev_data.get("total_revisions", len(revs)))
-                has_more = bool(rev_data.get("has_more", False))
-                next_off = rev_data.get("next_offset")
-                st.markdown("#### Revision List")
-                st.caption(
-                    f"Showing {ver_offset + 1}-{ver_offset + len(revs)} of {total_revs} revisions"
-                    + (f" (next_offset={next_off})" if has_more else "")
-                )
-                rev_rows = [
-                    {
-                        "revision_id": r["revision_id"],
-                        "commit_sha": (r.get("commit_sha") or "-")[:12],
-                        "branch": r.get("branch") or r.get("tag") or "-",
-                        "imported_at": r.get("imported_at"),
-                        "files": r.get("file_count", 0),
-                        "current": r.get("is_current", False),
-                        "generations": ", ".join(g[:8] for g in r.get("generation_ids", [])),
-                    }
-                    for r in revs
-                ]
-                st.dataframe(sanitize_dataframe_rows(rev_rows), use_container_width=True)
-
-                rev_labels = {
-                    (
-                        f"{(r.get('commit_sha') or r['revision_id'])[:10]} "
-                        f"[{r['revision_id'][:8]}] | "
-                        f"{str(r.get('imported_at', ''))[:19]}"
-                        f"{' [CURRENT]' if r.get('is_current') else ''}"
-                    ): r["revision_id"]
-                    for r in revs
-                }
-                label_list = list(rev_labels.keys())
-                dc1, dc2, dc3 = st.columns([2, 2, 1])
-                from_lbl = dc1.selectbox(
-                    "From Revision (Older)",
-                    options=label_list,
-                    index=min(1, len(label_list) - 1),
-                    key="diff_from",
-                )
-                to_lbl = dc2.selectbox(
-                    "To Revision (Newer)",
-                    options=label_list,
-                    index=0,
-                    key="diff_to",
-                )
-                detail_lvl = dc3.selectbox(
-                    "Detail", options=["standard", "summary", "full"], key="diff_detail"
-                )
-                diff_opt_a, diff_opt_b = st.columns([2, 1])
-                diff_path_filter = diff_opt_a.text_input("Path filter (optional)", key="diff_path")
-                llm_sum = diff_opt_b.checkbox(
-                    "Generate LLM semantic summary", value=False, key="diff_llm"
-                )
-
-                if st.button("Compare Revisions", key="run_diff_btn"):
-                    try:
-                        diff_res = client.diff_versions(
-                            source_id=ver_src_id,
-                            from_revision_id=rev_labels[from_lbl],
-                            to_revision_id=rev_labels[to_lbl],
-                            detail_level=detail_lvl,
-                            path=diff_path_filter or None,
-                            include_impact=True,
-                            use_llm_summary=llm_sum,
-                        )
-                        st.session_state["last_diff_result"] = diff_res
-                    except ApiError as exc:
-                        st.error(str(exc))
-
-                diff_data = st.session_state.get("last_diff_result")
-                if diff_data:
-                    sem = diff_data.get("semantic_summary") or {}
-                    st.markdown("### Version Change Summary")
-                    st.info(sem.get("narrative") or "No changes detected.")
-                    m1, m2, m3, m4 = st.columns(4)
-                    m1.metric("Added Files", diff_data.get("files_added", 0))
-                    m2.metric("Modified Files", diff_data.get("files_modified", 0))
-                    m3.metric("Deleted Files", diff_data.get("files_deleted", 0))
-                    m4.metric("Renamed Files", diff_data.get("files_renamed", 0))
-
-                    if diff_data.get("file_diffs"):
-                        st.markdown("#### File Differences")
-                        st.dataframe(
-                            sanitize_dataframe_rows(diff_data["file_diffs"]),
-                            use_container_width=True,
-                        )
-
-                    if diff_data.get("code_changes"):
-                        st.markdown("#### Code Structure Changes")
-                        st.dataframe(
-                            sanitize_dataframe_rows(diff_data["code_changes"]),
-                            use_container_width=True,
-                        )
-
-                    if diff_data.get("call_changes"):
-                        st.markdown("#### Call-Graph Changes")
-                        st.dataframe(
-                            sanitize_dataframe_rows(diff_data["call_changes"]),
-                            use_container_width=True,
-                        )
-
-                    impact = diff_data.get("impact_analysis")
-                    if isinstance(impact, dict):
-                        st.markdown("#### Change Impact Analysis")
-                        st.write(impact.get("summary", ""))
-                        if impact.get("direct_callers"):
-                            st.dataframe(
-                                sanitize_dataframe_rows(impact["direct_callers"]),
-                                use_container_width=True,
-                            )
-
-                    if diff_data.get("text_hunks"):
-                        st.markdown("#### Unified File Diff")
-                        for idx, hunk in enumerate(diff_data["text_hunks"], start=1):
-                            hunk_title = (
-                                f"#{idx} {hunk['path']} "
-                                f"(old L{hunk['old_start']} -> new L{hunk['new_start']})"
-                            )
-                            with st.expander(hunk_title):
-                                st.code("\n".join(hunk.get("lines", [])), language="diff")
-
-    with tab_explore:
-        st.subheader("Document Outline, Read Context, Exact Grep & Call Graph")
-        exp_c1, exp_c2 = st.columns(2)
-        with exp_c1:
-            st.markdown("#### Document Outline")
-            out_src = st.selectbox(
-                "Source (optional)",
-                options=["(All)", *list(source_options.keys())],
-                key="out_src",
-            )
-            out_path = st.text_input("Path filter (optional)", key="out_path")
-            out_rev = st.text_input("Revision ID (optional)", key="out_rev")
-            if st.button("Load Outline", key="load_outline_btn"):
-                try:
-                    st.session_state["last_outline"] = client.get_outline(
-                        source_id=None if out_src == "(All)" else source_options[out_src],
-                        path=out_path or None,
-                        revision_id=out_rev.strip() or None,
-                    )
-                except ApiError as exc:
-                    st.error(str(exc))
-            if st.session_state.get("last_outline"):
-                st.json(st.session_state["last_outline"])
-
-        with exp_c2:
-            st.markdown("#### Exact Grep Search")
-            grep_pat = st.text_input(
-                "Pattern (e.g. WINOGRAD_MIN_INPUT_SHAPE, KW_MULTI_CORPUS)", key="grep_pat"
-            )
-            grep_src = st.selectbox(
-                "Grep Source (optional)",
-                options=["(All)", *list(source_options.keys())],
-                key="grep_src",
-            )
-            grep_glob = st.text_input("Path glob (optional, e.g. *.py)", key="grep_glob")
-            grep_rev = st.text_input("Revision ID (optional)", key="grep_rev")
-            gc_a, gc_b = st.columns(2)
-            grep_rx = gc_a.checkbox("Regex", key="grep_rx")
-            grep_cs = gc_b.checkbox("Case sensitive", value=True, key="grep_cs")
-            if st.button("Run Grep", key="run_grep_btn") and grep_pat.strip():
-                try:
-                    st.session_state["last_grep"] = client.grep_text(
-                        pattern=grep_pat.strip(),
-                        regex=grep_rx,
-                        case_sensitive=grep_cs,
-                        source_id=None if grep_src == "(All)" else source_options[grep_src],
-                        path_glob=grep_glob or None,
-                        revision_id=grep_rev.strip() or None,
-                    )
-                except ApiError as exc:
-                    st.error(str(exc))
-            if st.session_state.get("last_grep"):
-                st.json(st.session_state["last_grep"])
-
-        st.markdown("#### Context Reader")
-        st.caption(
-            "In range mode, specify Line Start / Line End for code & Markdown, "
-            "or Page Start / Page End for PDF documents (0 = unset)."
-        )
-        rc1, rc2, rc3 = st.columns([1.2, 2, 2])
-        ctx_mode = rc1.selectbox(
-            "Mode",
-            options=["surrounding", "parent", "range"],
-            key="ctx_mode",
-        )
-        ctx_src = rc2.selectbox(
-            "Context Source (optional)",
-            options=["(All)", *list(source_options.keys())],
-            key="ctx_src",
-        )
-        ctx_ev = rc3.text_input("Evidence ID (parent / surrounding)", key="ctx_ev")
-        rc4, rc5, rc6, rc7 = st.columns([2, 1, 1, 1.5])
-        ctx_path = rc4.text_input("Path (range mode)", key="ctx_path")
-        ctx_line_start = rc5.number_input("Line Start", min_value=0, value=0, key="ctx_ls")
-        ctx_line_end = rc6.number_input("Line End", min_value=0, value=0, key="ctx_le")
-        ctx_rev = rc7.text_input("Revision ID (optional)", key="ctx_rev")
-        rc8, rc9, rc10, rc11 = st.columns([1, 1, 1, 1.5])
-        ctx_page_start = rc8.number_input("Page Start (PDF)", min_value=0, value=0, key="ctx_ps")
-        ctx_page_end = rc9.number_input("Page End (PDF)", min_value=0, value=0, key="ctx_pe")
-        ctx_window = rc10.number_input(
-            "Window",
-            min_value=1,
-            max_value=5,
-            value=2,
-            key="ctx_win",
-        )
-        ctx_max_chars = rc11.number_input(
-            "Max Chars",
-            min_value=200,
-            max_value=16000,
-            value=6000,
-            step=500,
-            key="ctx_mc",
-        )
-        if st.button("Read Context", key="run_ctx_btn"):
-            try:
-                read_kwargs = build_read_context_kwargs(
-                    mode=ctx_mode,
-                    evidence_id=ctx_ev,
-                    source_id=None if ctx_src == "(All)" else source_options[ctx_src],
-                    path=ctx_path,
-                    revision_id=ctx_rev,
-                    line_start=int(ctx_line_start),
-                    line_end=int(ctx_line_end),
-                    page_start=int(ctx_page_start),
-                    page_end=int(ctx_page_end),
-                    window=int(ctx_window),
-                    max_chars=int(ctx_max_chars),
-                )
-                st.session_state["last_ctx"] = client.read_context(**read_kwargs)
-            except ApiError as exc:
-                st.error(str(exc))
-        if st.session_state.get("last_ctx"):
-            ctx_res = st.session_state["last_ctx"]
-            for passage in ctx_res.get("passages") or []:
-                st.caption(
-                    f"{passage.get('relative_path') or ''} | "
-                    f"evidence `{passage.get('evidence_id')}`"
-                )
-                st.code(passage.get("text") or "", language="text")
-            with st.expander("Raw Context Payload"):
-                st.json(ctx_res)
-
-        st.markdown("#### Python Call-Graph Tracer")
-        cg_c1, cg_c2, cg_c3, cg_c4, cg_c5 = st.columns([2.2, 1.3, 0.9, 1.8, 1.5])
-        cg_sym = cg_c1.text_input("Symbol (e.g. Conv2d.forward)", key="cg_sym")
-        cg_dir = cg_c2.selectbox("Direction", options=["both", "callers", "callees"], key="cg_dir")
-        cg_depth = cg_c3.number_input("Depth", min_value=1, max_value=4, value=2, key="cg_depth")
-        cg_src = cg_c4.selectbox(
-            "Call-Graph Source (optional)",
-            options=["(All)", *list(source_options.keys())],
-            key="cg_src",
-        )
-        cg_rev = cg_c5.text_input("Revision ID (optional)", key="cg_rev")
-        if st.button("Trace Call Graph", key="run_cg_btn") and cg_sym.strip():
-            try:
-                st.session_state["last_cg"] = client.trace_call_graph(
-                    symbol=cg_sym.strip(),
-                    direction=cg_dir,
-                    max_depth=int(cg_depth),
-                    source_id=None if cg_src == "(All)" else source_options[cg_src],
-                    revision_id=cg_rev.strip() or None,
-                )
-            except ApiError as exc:
-                st.error(str(exc))
-        if st.session_state.get("last_cg"):
-            cg_dot = build_call_graph_dot(st.session_state["last_cg"])
-            if cg_dot:
-                st.graphviz_chart(cg_dot)
-            st.json(st.session_state["last_cg"])
+    _render_inspection(st, client, source_options, tab_versions, tab_explore, None)
 
     with tab_search:
         st.subheader("Multi-Channel Retrieval")
