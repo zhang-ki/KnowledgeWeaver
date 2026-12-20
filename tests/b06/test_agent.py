@@ -631,6 +631,15 @@ async def test_conflicts_require_both_sides_in_native_tool_answer() -> None:
                     {"text": ev.quote, "evidence_ids": [ev.id], "relation_ids": []}
                     for ev in (support_evidence, opposing_evidence)
                 ]
+            if self.turn == 2 and self.initial in {"mislabeled", "joint"}:
+                final["status"] = "answered"
+                if self.initial == "joint":
+                    final["claims"][0]["text"] = "冲突：两项缓存状态不一致。"
+                else:
+                    final["claims"] = [
+                        {"text": "Conflict: " + ev.quote, "evidence_ids": [ev.id]}
+                        for ev in (support_evidence, opposing_evidence)
+                    ]
             if self.turn == 2 and self.initial == "gap":
                 final = {"status": "insufficient", "claims": [], "unanswered": ["政策冲突"]}
             return ToolChatResult(
@@ -654,11 +663,11 @@ async def test_conflicts_require_both_sides_in_native_tool_answer() -> None:
     assert answer.status is AnswerStatus.conflicted
     assert set(answer.claims[0].evidence_ids) == {support_evidence.id, opposing_evidence.id}
 
-    for initial in ("split", "gap"):
+    for initial in ("split", "gap", "mislabeled", "joint"):
         provider = ConflictToolProvider(include_opposition=True, initial=initial)
         repaired = await AgentServiceImpl(store, retrievers, provider).investigate(request)
         assert repaired.status is AnswerStatus.conflicted
-        assert provider.turn == 3
+        assert provider.turn == (2 if initial == "joint" else 3)
         assert set(repaired.claims[0].evidence_ids) == {support_evidence.id, opposing_evidence.id}
 
     refusing_service = AgentServiceImpl(
@@ -697,3 +706,10 @@ def test_conflict_deadlines_must_match_their_own_citations() -> None:
         assert not _grounded_conflict([good.model_copy(update={"text": text})], ledger)
     wrong_side = good.model_copy(update={"text": "60天", "evidence_ids": refs[:1]})
     assert not _grounded_conflict([good, wrong_side], ledger)
+
+
+@pytest.mark.parametrize("text", ["No conflict: both agree.", "未发现冲突：条件不同", "比较冲突案例"])
+def test_mentioning_conflict_is_not_a_positive_verdict(text: str) -> None:
+    from knowledge_weaver.agent.service import _declares_conflict
+
+    assert not _declares_conflict({"status": "answered", "claims": [{"text": text}]})

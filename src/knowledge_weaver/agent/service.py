@@ -187,6 +187,25 @@ _CONFLICT_MARKER = re.compile(
 )
 
 
+# A labelled verdict can contradict the model's JSON status. Do not match a
+# mere discussion of conflicts or an explicit negative verdict.
+_CONFLICT_LABEL = re.compile(
+    r"^\s*(?:\*\*)?(?:conflict|冲突|存在冲突)(?:\*\*)?\s*[:：]",
+    re.IGNORECASE,
+)
+
+
+def _declares_conflict(raw: Mapping[str, Any]) -> bool:
+    if raw.get("status") == "conflicted":
+        return True
+    claims = raw.get("claims")
+    return raw.get("status") == "answered" and isinstance(claims, list) and any(
+        isinstance(item, dict) and isinstance(item.get("text"), str)
+        and _CONFLICT_LABEL.match(item["text"])
+        for item in claims
+    )
+
+
 _DURATION = re.compile(
     r"(?<![\d.])(\d+(?:\.\d+)?)\s*[- ]?\s*"
     r"(?:个(?=工作日))?(工作日|天|小时|分钟|周|个月|business days?\b|days?\b|hours?\b|minutes?\b|weeks?\b|months?\b)",
@@ -233,7 +252,7 @@ def _independent_evidence(ids: set[str], ledger: EvidenceLedger) -> bool:
 def _needs_conflict_recheck(
     raw: Mapping[str, Any], valid_ids: set[str], ledger: EvidenceLedger
 ) -> bool:
-    if raw.get("status") == "conflicted":
+    if _declares_conflict(raw):
         claims = raw.get("claims")
         if isinstance(claims, list) and claims:
             cited = {
@@ -2664,7 +2683,7 @@ class AgentServiceImpl(AgentService):
         if not claims or response_status == "insufficient":
             status = AnswerStatus.insufficient
             claims = []
-        elif response_status == "conflicted":
+        elif _declares_conflict(raw_answer):
             if _grounded_conflict(claims, evidence_ledger):
                 status = AnswerStatus.conflicted
             else:
