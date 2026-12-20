@@ -3060,3 +3060,35 @@ def test_failed_single_file_swap_restores_previous_version(
         stage_single_file(live, "new.md", b"second version")
     assert (live / "old.md").read_bytes() == b"first version"
     assert not (live / "new.md").exists()
+
+
+@pytest.mark.parametrize("during_connect", [False, True])
+def test_reconnect_gets_a_fresh_shutdown_signal(during_connect: bool) -> None:
+    from unittest.mock import MagicMock, patch
+
+    from knowledge_weaver.api import mq_bridge
+
+    pika = pytest.importorskip("pika")
+    failure = pika.exceptions.AMQPConnectionError("disconnected")
+    first, second = MagicMock(), MagicMock()
+    first.channel.return_value.start_consuming.side_effect = failure
+    attempts = [failure if during_connect else first, second]
+    bridges: list[KnowledgeWeaverMqBridge] = []
+
+    def capture(*, bridge: KnowledgeWeaverMqBridge, **_kwargs: Any) -> MagicMock:
+        assert not bridge.is_shutting_down
+        if bridges:
+            assert bridges[-1].is_shutting_down
+        bridges.append(bridge)
+        return MagicMock()
+
+    with (
+        patch.object(pika, "BlockingConnection", side_effect=attempts),
+        patch.object(mq_bridge, "_CommandDispatcher", side_effect=capture),
+        patch.object(mq_bridge.time, "sleep"),
+    ):
+        mq_bridge.run_mq_bridge(mq_bridge.MqBridgeConfig(amqp_url="amqp://localhost"))
+
+    assert len(bridges) == (1 if during_connect else 2)
+    assert all(bridge.is_shutting_down for bridge in bridges)
+    second.channel.return_value.start_consuming.assert_called_once()

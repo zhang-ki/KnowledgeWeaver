@@ -1901,15 +1901,6 @@ def run_mq_bridge(config: MqBridgeConfig) -> None:
         )
 
     api_client = KwApiClient(base_url=config.api_url, timeout=120.0)
-    bridge = KnowledgeWeaverMqBridge(
-        api_client,
-        poll_timeout_seconds=config.poll_timeout_seconds,
-        mutation_poll_timeout_seconds=config.mutation_poll_timeout_seconds,
-        ks_internal_api_url=config.ks_internal_api_url,
-        ks_internal_sync_token=config.ks_internal_sync_token,
-        sync_staging_root=config.sync_staging_root,
-        source_map_path=config.source_map_path,
-    )
 
     def _build_props(evt: dict[str, Any]) -> Any:
         return pika.BasicProperties(
@@ -1920,6 +1911,16 @@ def run_mq_bridge(config: MqBridgeConfig) -> None:
         )
 
     def _consume_once() -> None:
+        # A disconnected worker must stay stopped when its replacement starts.
+        bridge = KnowledgeWeaverMqBridge(
+            api_client,
+            poll_timeout_seconds=config.poll_timeout_seconds,
+            mutation_poll_timeout_seconds=config.mutation_poll_timeout_seconds,
+            ks_internal_api_url=config.ks_internal_api_url,
+            ks_internal_sync_token=config.ks_internal_sync_token,
+            sync_staging_root=config.sync_staging_root,
+            source_map_path=config.source_map_path,
+        )
         connection: Any = None
         dispatcher: _CommandDispatcher | None = None
         try:
