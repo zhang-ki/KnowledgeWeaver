@@ -10,6 +10,7 @@ KnowledgeWeaver 本地产品由以下组件组成（均仅绑定 `127.0.0.1` 回
 - **FastAPI 本地服务 (`kw serve`)**：默认监听 `http://127.0.0.1:8000`（支持 `--port` / `-ApiPort` 指定，如联调验收端口 `18082`），提供 `/healthz`、`/readyz` 及 `/v1/*` 能力。联合运行默认启用 `KW_MULTI_CORPUS=true` 多空间严格隔离（不存在的 `corpus_id` 返回 `404 MISSING_REFERENCE`，绝不回退默认库）。
 - **Streamlit 本地 UI (`kw ui`)** 与 **CLI (`kw`)**：均通过 `KW_API_URL` 调用 FastAPI `/v1/*` 接口（UI 来源导入按钮为 `Ingest` / `Check Job`）。
 - **RabbitMQ 联调桥接 (`kw mq-bridge`)**：与 KnowSphere 通过 `kw-external-v1` 契约联动，处理受控文件同步（`RESOURCE_UPLOADED` → 回传 `RESOURCE_SYNCED`）、GitHub 仓库同步与刷新（`GIT_REPOSITORY_SYNC` / `GIT_REPOSITORY_REFRESH` → 回传 `RESOURCE_SYNCED` / `RESOURCE_SYNC_FAILED`）、资源删除（`RESOURCE_DELETED`）以及 fail-closed 知识库范围问答（`PLATFORM_TASK_SUBMITTED` / `TASK_DISPATCHED`，支持 `kwSourceIds` 合并、13 工具 `toolTraces`、历史版本引用解析与目录类问答）。
+  - 2026-12-18 范围校验更新。为防止旧来源重新进入检索，`activeResourceIds` 同时约束本地映射、`kwSourceIds` 和 `sourceIds`。仅通过 HTTP 同步、没有本地映射的来源需要提供对应的 `sourceMetadataByKwId`。空活跃范围返回依据不足。强制要求范围却缺少该字段时，任务返回可重试的 `SCOPE_UNAVAILABLE`。
 
 > [!NOTE]
 > 当前问答链路统一采用 OpenAI 兼容 Chat Completions 原生 Function Calling（`tools` → `tool_calls` → `role: "tool"`），由模型自主选择检索工具，已移除旧版 `fixed` / `rule` 与 `action_id` JSON 路由；未加载训练后的 SEGR 权重。默认通过云端 API（`deepseek-v4.1-flash`）执行对话与工具调用，向量检索默认使用本地 `Qwen3-Embedding-0.6B`。正式 Gold G3 与研究 Benchmark 评测状态仍为 `DEFERRED` / `BLOCKED`，产品交付状态为 `PRODUCT_READY_WITH_G3_DEFERRED`。

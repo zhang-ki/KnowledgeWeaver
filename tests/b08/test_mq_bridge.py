@@ -2382,13 +2382,21 @@ def test_mq_bridge_excludes_archived_resources_from_source_map_and_restores_clea
     )
     assert submitted_scopes[-1] == ["kw-src-active"]
 
+    # Stale additional IDs cannot reintroduce an archived resource.
+    _run_query(
+        "msg-stale-extra",
+        active_resource_ids=[res_active_uuid],
+        kw_source_ids=["kw-src-active", "kw-src-archived", "unmapped"],
+    )
+    assert submitted_scopes[-1] == ["kw-src-active"]
+
     # 3. All archived in selected KB: empty allowlist short-circuits to INSUFFICIENT without calling KW API.
     evts_all_archived = _run_query(
         "msg-all-archived",
         active_resource_ids=[],
         kw_source_ids=[],
     )
-    assert len(submitted_scopes) == 2
+    assert len(submitted_scopes) == 3
     assert evts_all_archived[1][1]["resultDraft"]["statusDetail"] == "INSUFFICIENT"
     assert evts_all_archived[1][1]["resultDraft"]["references"] == []
 
@@ -2463,6 +2471,46 @@ def test_mq_bridge_refuses_source_map_fallback_when_require_active_scope_missing
     assert events[0][0] == "kw.event.task.failed"
     assert events[0][1]["errorCode"] == "SCOPE_UNAVAILABLE"
     assert events[0][1]["retryable"] is True
+
+    # Neither form of source hint overrides the required active resource boundary.
+    for hints in ({"sourceIds": ["kw-src-cached"]}, {"kwSourceIds": ["kw-src-cached"]}):
+        payload = {
+            "question": "Check policy",
+            "knowledgeBaseIds": [kb_uuid],
+            "requireActiveResourceScope": True,
+            **hints,
+        }
+        command = {
+            "messageId": "msg-source-hints",
+            "taskId": "44444444-4444-4444-8444-444444444492",
+            "spaceId": space_uuid,
+            "logicalType": "PLATFORM_TASK_SUBMITTED",
+            "traceId": "trc-source-hints",
+            "opaquePayloadJson": json.dumps(payload),
+        }
+        missing = bridge.process_command(json.dumps(command))
+        assert submitted_calls == []
+        assert missing[-1][1]["errorCode"] == "SCOPE_UNAVAILABLE"
+        command["opaquePayloadJson"] = json.dumps({**payload, "activeResourceIds": []})
+        empty = bridge.process_command(json.dumps(command))
+        assert submitted_calls == []
+        assert empty[-1][0] == "kw.event.task.completed"
+
+    # HTTP ingestion can supply a valid source without a local mapping.
+    resource_id = "33333333-3333-4333-8333-333333333399"
+    command["opaquePayloadJson"] = json.dumps({
+        "question": "Check policy",
+        "knowledgeBaseIds": [kb_uuid],
+        "requireActiveResourceScope": True,
+        "activeResourceIds": [resource_id],
+        "sourceIds": ["http", "wrong-kb", "unknown"],
+        "sourceMetadataByKwId": {
+            "http": {"knowledgeBaseId": kb_uuid, "resourceId": resource_id},
+            "wrong-kb": {"knowledgeBaseId": space_uuid, "resourceId": resource_id},
+        },
+    })
+    bridge.process_command(json.dumps(command))
+    assert submitted_calls.pop()["source_ids"] == ["http"]
 
     # Forwarding scopeChanged=true passes scope_changed=True to KW API
     events_ok = bridge.process_command(

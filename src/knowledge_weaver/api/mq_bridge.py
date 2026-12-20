@@ -299,6 +299,65 @@ def _extract_source_metadata_by_kw_id(payload: dict[str, Any]) -> dict[str, dict
     return result
 
 
+def _resolve_task_sources(
+    payload: dict[str, Any],
+    corpus_id: str,
+    source_map: KsSourceMappingStore,
+    metadata: dict[str, dict[str, Any]],
+) -> list[str] | None:
+    """None signals missing required scope. An empty list means no eligible sources."""
+    active_keys = ("activeResourceIds", "active_resource_ids")
+    has_scope = any(payload.get(key) is not None for key in active_keys)
+    if not has_scope and (
+        payload.get("requireActiveResourceScope") or payload.get("require_active_resource_scope")
+    ):
+        return None
+
+    direct = _extract_optional_string_list(payload, "sourceIds", "source_ids")
+    if not direct and any(payload.get(key) is not None for key in ("sourceIds", "source_ids")):
+        raise ValueError("sourceIds must be a non-empty list of strings when provided")
+    hints = set(_extract_optional_string_list(payload, "kwSourceIds", "kw_source_ids"))
+    hints.update(direct)
+    if direct and not has_scope:
+        return sorted(hints)  # Legacy direct-source commands do not require a KB.
+
+    kb_ids = extract_knowledge_base_ids(payload, require_present=not direct)
+    allowed = None
+    if has_scope:
+        allowed = {
+            rid for item in _extract_optional_string_list(payload, *active_keys)
+            if (rid := normalize_optional_uuid(item))
+        }
+        if not allowed:
+            return []
+
+    mapped: set[str] = set()
+    if not direct and kb_ids:
+        mapped = set(source_map.source_ids_for_kbs(
+            corpus_id=corpus_id, knowledge_base_ids=kb_ids, allowed_resource_ids=allowed
+        ))
+    if allowed is None:
+        return sorted(mapped | hints)
+
+    # The KS metadata also supports HTTP-synced sources absent from the local map.
+    # Never let a raw ID or stale local mapping override a narrower resource scope.
+    verified = mapped - metadata.keys()
+    candidates = (hints | mapped) - verified
+    local = source_map.lookup_many(candidates - metadata.keys())
+    for source_id in candidates:
+        entry = metadata.get(source_id)
+        if entry is None:
+            entry = local.get(source_id)
+            if entry is None or entry.get("corpus_id") != corpus_id:
+                continue
+        if entry.get("resource_id") not in allowed:
+            continue
+        if kb_ids and entry.get("knowledge_base_id") not in kb_ids:
+            continue
+        verified.add(source_id)
+    return sorted(verified)
+
+
 @dataclass(frozen=True)
 class MqBridgeConfig:
     amqp_url: str
@@ -1252,82 +1311,37 @@ class KnowledgeWeaverMqBridge:
             )
             return events
 
-        explicit_source_ids = (
-            payload.get("sourceIds") if "sourceIds" in payload else payload.get("source_ids")
-        )
-        extra_kw_source_ids = _extract_optional_string_list(payload, "kwSourceIds", "kw_source_ids")
         payload_source_meta = _extract_source_metadata_by_kw_id(payload)
-        source_ids: list[str] | None = None
-        if explicit_source_ids is not None:
-            if (
-                not isinstance(explicit_source_ids, list)
-                or not explicit_source_ids
-                or not all(isinstance(s, str) and s.strip() for s in explicit_source_ids)
-            ):
-                raise ValueError("sourceIds must be a non-empty list of strings when provided")
-            source_ids = sorted({*(s.strip() for s in explicit_source_ids), *extra_kw_source_ids})
+        source_ids = _resolve_task_sources(
+            payload, cmd["corpus_id"], self.source_map, payload_source_meta
+        )
         if source_ids is None:
-            requested_kb_ids = extract_knowledge_base_ids(payload, require_present=True)
-            if requested_kb_ids:
-                has_active_resource_scope = (
-                    payload.get("activeResourceIds") is not None
-                    or payload.get("active_resource_ids") is not None
-                )
-                require_active_scope = bool(
-                    payload.get("requireActiveResourceScope")
-                    or payload.get("require_active_resource_scope")
-                )
-                if require_active_scope and not has_active_resource_scope:
-                    _emit(
-                        "kw.event.task.failed",
-                        build_failed_event(
-                            task_id=cmd["task_id"],
-                            trace_id=cmd["trace_id"],
-                            command_message_id=cmd["message_id"],
-                            error_code="SCOPE_UNAVAILABLE",
-                            error_message=(
-                                "Active resource scope was not provided for this task; "
-                                "refusing to fall back to cached source mappings."
-                            ),
-                            retryable=True,
-                        ),
-                    )
-                    return events
-                allowed_resource_ids: set[str] | None = None
-                if has_active_resource_scope:
-                    raw_active_resources = _extract_optional_string_list(
-                        payload, "activeResourceIds", "active_resource_ids"
-                    )
-                    allowed_resource_ids = {
-                        rid
-                        for rid in (
-                            normalize_optional_uuid(item) for item in raw_active_resources
-                        )
-                        if rid
-                    }
-                mapped_source_ids = self.source_map.source_ids_for_kbs(
-                    corpus_id=cmd["corpus_id"],
-                    knowledge_base_ids=requested_kb_ids,
-                    allowed_resource_ids=allowed_resource_ids,
-                )
-                combined_source_ids = sorted({*mapped_source_ids, *extra_kw_source_ids})
-                if not combined_source_ids:
-                    _emit("kw.event.task.running", running_event)
-                    _emit(
-                        "kw.event.task.completed",
-                        build_completed_event(
-                            task_id=cmd["task_id"],
-                            trace_id=cmd["trace_id"],
-                            command_message_id=cmd["message_id"],
-                            investigation={"answer": {"status": "insufficient", "unanswered": [query]}},
-                            evidences={},
-                            empty_summary=(
-                                "No indexed sources are synced for the selected knowledge base(s)."
-                            ),
-                        ),
-                    )
-                    return events
-                source_ids = combined_source_ids
+            _emit(
+                "kw.event.task.failed",
+                build_failed_event(
+                    task_id=cmd["task_id"],
+                    trace_id=cmd["trace_id"],
+                    command_message_id=cmd["message_id"],
+                    error_code="SCOPE_UNAVAILABLE",
+                    error_message="Active resource scope was not provided for this task.",
+                    retryable=True,
+                ),
+            )
+            return events
+        if not source_ids:
+            _emit("kw.event.task.running", running_event)
+            _emit(
+                "kw.event.task.completed",
+                build_completed_event(
+                    task_id=cmd["task_id"],
+                    trace_id=cmd["trace_id"],
+                    command_message_id=cmd["message_id"],
+                    investigation={"answer": {"status": "insufficient", "unanswered": [query]}},
+                    evidences={},
+                    empty_summary="No indexed sources are synced for the selected knowledge base(s).",
+                ),
+            )
+            return events
 
         max_steps = int(payload.get("maxSteps") or payload.get("max_steps") or 6)
         conversation_history = extract_conversation_history(payload)
