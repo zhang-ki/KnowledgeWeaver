@@ -190,7 +190,15 @@ _CONFLICT_MARKER = re.compile(
 # A labelled verdict can contradict the model's JSON status. Do not match a
 # mere discussion of conflicts or an explicit negative verdict.
 _CONFLICT_LABEL = re.compile(
-    r"^\s*(?:\*\*)?(?:conflict|冲突|存在冲突)(?:\*\*)?\s*[:：]",
+    r"^\s*(?:\*\*)?(?:"
+    r"(?:conflict|冲突|存在冲突)(?:\*\*)?\s*[:：]|"
+    r"(?:(?:the|these|both)\s+)?(?:two\s+)?(?:returns?\s+)?"
+    r"(?:policies|documents|sources|deadlines|rules|statements|requirements)\s+"
+    r"(?:(?:directly|clearly|explicitly)\s+)?"
+    r"(?:conflict|disagree|contradict each other|are (?:in conflict|contradictory))"
+    r"(?:\*\*)?(?=\s*[:：,.;]|\s+(?:on|about|regarding|over)\b|\s*$)|"
+    r"(?:这|上述)?(?:两份|两个|双方|两项|两条)?(?:政策|规定|资料|文档|来源|条款|说法)"
+    r"(?:之间)?(?:存在|互相|相互|直接)?(?:冲突|矛盾|不一致)(?=[：:，。；]|\s*$))",
     re.IGNORECASE,
 )
 

@@ -708,8 +708,32 @@ def test_conflict_deadlines_must_match_their_own_citations() -> None:
     assert not _grounded_conflict([good, wrong_side], ledger)
 
 
-@pytest.mark.parametrize("text", ["No conflict: both agree.", "未发现冲突：条件不同", "比较冲突案例"])
+@pytest.mark.parametrize("text", ["No conflict: both agree.", "未发现冲突：条件不同", "比较冲突案例",
+    "The two policies do not conflict.", "If the policies conflict: check the dates.",
+    "The policies conflict only if the plans are identical.", "两份政策并不矛盾。"])
 def test_mentioning_conflict_is_not_a_positive_verdict(text: str) -> None:
     from knowledge_weaver.agent.service import _declares_conflict
 
     assert not _declares_conflict({"status": "answered", "claims": [{"text": text}]})
+
+
+@pytest.mark.parametrize("text", [
+    "The two policies conflict: 14 days vs 60 days.",
+    "The two returns policies conflict: 14 days vs 60 days.",
+    "The policies disagree on the deadline.",
+    "两份政策存在冲突：14天与60天。",
+])
+def test_natural_conflict_verdict_requires_independent_support(text: str) -> None:
+    from knowledge_weaver.agent.evidence import EvidenceEntry, EvidenceLedger
+    from knowledge_weaver.agent.service import _declares_conflict, _grounded_conflict
+    from knowledge_weaver.models import Claim
+
+    assert _declares_conflict({"status": "answered", "claims": [{"text": text}]})
+    ledger = EvidenceLedger()
+    for quote in ("Returns within 14 days", "Returns within 60 days"):
+        chunk, ev = make_chunk_evidence(text=quote)
+        ledger.entries[ev.id] = EvidenceEntry(ev, chunk, chunk.id)
+    refs = list(ledger.entries)
+    claim = Claim(text=text, evidence_ids=refs, relation_ids=[])
+    assert _grounded_conflict([claim], ledger)
+    assert not _grounded_conflict([claim.model_copy(update={"evidence_ids": refs[:1]})], ledger)
