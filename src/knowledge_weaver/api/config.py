@@ -99,6 +99,9 @@ class AppConfig:
     runtime_settings: RuntimeSettings = field(default_factory=RuntimeSettings)
     remote_chat_profile: OpenAIChatProfile | None = None
     multi_corpus: bool = False
+    enable_intent_recognition: bool = True
+    intent_timeout_seconds: float = 8.0
+    intent_max_output_tokens: int = 384
 
     @classmethod
     def from_environment(cls, values: dict[str, str] | None = None) -> AppConfig:
@@ -143,6 +146,19 @@ class AppConfig:
             raise ValueError("KW_DATA_DIR must be an absolute local path")
         data_dir = data_dir.resolve(strict=False)
 
+        raw_intent_enabled = env.get("KW_INTENT_RECOGNITION_ENABLED", "true").strip().lower()
+        enable_intent_recognition = raw_intent_enabled not in {"0", "false", "no", "off"}
+        try:
+            raw_intent_timeout = float(env.get("KW_INTENT_TIMEOUT_SECONDS", "8.0").strip())
+        except ValueError:
+            raw_intent_timeout = 8.0
+        intent_timeout_seconds = max(1.0, min(30.0, raw_intent_timeout))
+        try:
+            raw_intent_tokens = int(env.get("KW_INTENT_MAX_OUTPUT_TOKENS", "384").strip())
+        except ValueError:
+            raw_intent_tokens = 384
+        intent_max_output_tokens = max(128, min(1024, raw_intent_tokens))
+
         return cls(
             database_url=database_url,
             corpus_id=_corpus_id(env.get("KW_CORPUS_ID")),
@@ -157,4 +173,7 @@ class AppConfig:
             remote_chat_profile=remote_chat_profile,
             multi_corpus=env.get("KW_MULTI_CORPUS", "").strip().lower()
             in {"1", "true", "yes", "on"},
+            enable_intent_recognition=enable_intent_recognition,
+            intent_timeout_seconds=intent_timeout_seconds,
+            intent_max_output_tokens=intent_max_output_tokens,
         )

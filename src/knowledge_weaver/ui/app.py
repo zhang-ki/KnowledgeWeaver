@@ -217,6 +217,11 @@ class KwApiClient:
         query: str,
         source_ids: list[str] | None = None,
         max_steps: int = 6,
+        max_tool_calls: int | None = None,
+        max_llm_calls: int | None = None,
+        max_total_tokens: int | None = None,
+        operation: str | None = None,
+        enable_intent_recognition: bool | None = None,
         idempotency_key: str | None = None,
         corpus_id: str | None = None,
         conversation_history: list[dict[str, str]] | None = None,
@@ -230,6 +235,16 @@ class KwApiClient:
             "max_steps": max_steps,
             "idempotency_key": idempotency_key or f"ui-inv-{uuid4()}",
         }
+        if max_tool_calls is not None:
+            payload["max_tool_calls"] = max_tool_calls
+        if max_llm_calls is not None:
+            payload["max_llm_calls"] = max_llm_calls
+        if max_total_tokens is not None:
+            payload["max_total_tokens"] = max_total_tokens
+        if operation is not None:
+            payload["operation"] = operation
+        if enable_intent_recognition is not None:
+            payload["enable_intent_recognition"] = enable_intent_recognition
         if corpus_id and corpus_id.strip():
             payload["corpus_id"] = corpus_id.strip()
         if source_ids is not None:

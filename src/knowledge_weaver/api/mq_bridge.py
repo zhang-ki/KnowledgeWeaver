@@ -22,6 +22,7 @@ from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 import httpx
 
+from knowledge_weaver.agent.intent import default_budget_limits_for_mode, normalize_task_mode
 from knowledge_weaver.api.bridge_events import (
     CONTRACT_VERSION,  # noqa: F401 - preserve existing bridge imports
     build_completed_event,
@@ -30,6 +31,7 @@ from knowledge_weaver.api.bridge_events import (
     build_resource_synced_event,
     build_resource_syncing_event,
     build_running_event,
+    extract_intent_trace,  # noqa: F401 - preserve existing bridge imports
     extract_tool_traces,  # noqa: F401 - preserve existing bridge imports
 )
 from knowledge_weaver.api.source_mapping import KsSourceMappingStore, normalize_optional_uuid
@@ -1343,7 +1345,16 @@ class KnowledgeWeaverMqBridge:
             )
             return events
 
-        max_steps = int(payload.get("maxSteps") or payload.get("max_steps") or 6)
+        task_mode = normalize_task_mode(payload.get("operation"))
+        mode_defaults = default_budget_limits_for_mode(task_mode)
+        raw_max_steps = payload.get("maxSteps") or payload.get("max_steps")
+        if raw_max_steps is not None:
+            try:
+                max_steps = max(1, min(12, int(raw_max_steps)))
+            except (TypeError, ValueError):
+                max_steps = mode_defaults["max_steps"]
+        else:
+            max_steps = mode_defaults["max_steps"]
         conversation_history = extract_conversation_history(payload)
         conversation_summary = _extract_optional_text(
             payload, "conversationSummary", "conversation_summary", max_chars=2500
@@ -1371,13 +1382,21 @@ class KnowledgeWeaverMqBridge:
             "query": query,
             "corpus_id": cmd["corpus_id"],
             "source_ids": source_ids,
-            "max_steps": max(1, min(6, max_steps)),
+            "max_steps": max_steps,
             "idempotency_key": f"mq:{cmd['message_id']}",
             "conversation_history": conversation_history,
             "conversation_summary": conversation_summary,
             "previous_conversation_summary": previous_conversation_summary,
             "turns_to_compress": turns_to_compress,
         }
+        if _supports_kwarg(self.api.submit_investigation, "operation"):
+            submit_kwargs["operation"] = task_mode.value
+        if _supports_kwarg(self.api.submit_investigation, "max_tool_calls"):
+            submit_kwargs["max_tool_calls"] = mode_defaults["max_tool_calls"]
+        if _supports_kwarg(self.api.submit_investigation, "max_llm_calls"):
+            submit_kwargs["max_llm_calls"] = mode_defaults["max_llm_calls"]
+        if _supports_kwarg(self.api.submit_investigation, "max_total_tokens"):
+            submit_kwargs["max_total_tokens"] = mode_defaults["max_total_tokens"]
         if scope_changed:
             submit_kwargs["scope_changed"] = True
         try:

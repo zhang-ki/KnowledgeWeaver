@@ -232,6 +232,115 @@ def extract_tool_traces(trace: Any) -> list[dict[str, Any]]:
     return items
 
 
+def _clean_str_list(raw: Any, *, max_items: int, max_len: int) -> list[str]:
+    if not isinstance(raw, list):
+        return []
+    cleaned: list[str] = []
+    for item in raw:
+        if isinstance(item, str) and item.strip():
+            cleaned.append(item.strip()[:max_len])
+            if len(cleaned) >= max_items:
+                break
+    return cleaned
+
+
+def _optional_trimmed_str(raw: Any, *, max_len: int) -> str | None:
+    if isinstance(raw, str) and raw.strip():
+        return raw.strip()[:max_len]
+    return None
+
+
+def _optional_nonneg_int(raw: Any) -> int | None:
+    if isinstance(raw, int) and not isinstance(raw, bool) and raw >= 0:
+        return raw
+    return None
+
+
+def extract_intent_trace(trace: Any) -> dict[str, Any] | None:
+    """Convert raw KW intent_recognition trace entry into compact kw-external-v1 intentTrace."""
+    if not isinstance(trace, list):
+        return None
+    for entry in trace:
+        if not isinstance(entry, dict):
+            continue
+        if entry.get("stage") != "intent_recognition":
+            continue
+        raw_intent = entry.get("intent")
+        if not isinstance(raw_intent, dict):
+            continue
+        primary = _optional_trimmed_str(raw_intent.get("primary_intent"), max_len=64)
+        if not primary:
+            continue
+        raw_budget = raw_intent.get("budget")
+        budget_out: dict[str, int] | None = None
+        if isinstance(raw_budget, dict):
+            b: dict[str, int] = {}
+            for src_key, dst_key in (
+                ("max_steps", "maxSteps"),
+                ("max_tool_calls", "maxToolCalls"),
+                ("max_llm_calls", "maxLlmCalls"),
+                ("max_total_tokens", "maxTotalTokens"),
+            ):
+                val = _optional_nonneg_int(raw_budget.get(src_key))
+                if val is not None:
+                    b[dst_key] = val
+            if b:
+                budget_out = b
+
+        return {
+            "primaryIntent": primary,
+            "secondaryIntents": _clean_str_list(
+                raw_intent.get("secondary_intents"), max_items=3, max_len=64
+            ),
+            "entities": _clean_str_list(raw_intent.get("entities"), max_items=12, max_len=120),
+            "originalQuery": _optional_trimmed_str(raw_intent.get("original_query"), max_len=500),
+            "rewrittenQuery": _optional_trimmed_str(raw_intent.get("rewritten_query"), max_len=500),
+            "requiresContext": (
+                bool(raw_intent["requires_context"])
+                if isinstance(raw_intent.get("requires_context"), bool)
+                else None
+            ),
+            "requiresRetrieval": (
+                bool(raw_intent["requires_retrieval"])
+                if isinstance(raw_intent.get("requires_retrieval"), bool)
+                else None
+            ),
+            "complexity": _optional_trimmed_str(raw_intent.get("complexity"), max_len=32),
+            "executionTier": _optional_trimmed_str(raw_intent.get("execution_tier"), max_len=32),
+            "taskMode": _optional_trimmed_str(raw_intent.get("task_mode"), max_len=32),
+            "bypassRetrieval": (
+                bool(raw_intent["bypass_retrieval"])
+                if isinstance(raw_intent.get("bypass_retrieval"), bool)
+                else None
+            ),
+            "useConversationMemory": (
+                bool(raw_intent["use_conversation_memory"])
+                if isinstance(raw_intent.get("use_conversation_memory"), bool)
+                else None
+            ),
+            "suggestedTools": _clean_str_list(
+                raw_intent.get("suggested_tools"), max_items=6, max_len=64
+            ),
+            "actualTools": _clean_str_list(
+                raw_intent.get("actual_tools"), max_items=13, max_len=64
+            ),
+            "fallbackTriggered": (
+                bool(raw_intent["fallback_triggered"])
+                if isinstance(raw_intent.get("fallback_triggered"), bool)
+                else None
+            ),
+            "fallbackReason": _optional_trimmed_str(
+                raw_intent.get("fallback_reason"), max_len=120
+            ),
+            "elapsedMs": _optional_nonneg_int(raw_intent.get("elapsed_ms")),
+            "inputTokens": _optional_nonneg_int(raw_intent.get("input_tokens")),
+            "outputTokens": _optional_nonneg_int(raw_intent.get("output_tokens")),
+            "model": _optional_trimmed_str(raw_intent.get("model"), max_len=120),
+            "budget": budget_out,
+        }
+    return None
+
+
 def build_completed_event(
     *,
     task_id: str,
@@ -312,26 +421,30 @@ def build_completed_event(
             )
 
     tool_traces = extract_tool_traces(investigation.get("trace"))
+    intent_trace = extract_intent_trace(investigation.get("trace"))
+    result_draft: dict[str, Any] = {
+        "id": str(uuid5(NAMESPACE_URL, f"kw:result:{task_id}:{command_message_id}")),
+        "resultType": "ANSWER_SUMMARY",
+        "title": "KnowledgeWeaver Investigation",
+        "summary": summary,
+        "statusDetail": _status_detail(answer.get("status")),
+        "unansweredItems": list(answer.get("unanswered") or []),
+        "references": references,
+        "toolTraces": tool_traces,
+        "storageRef": None,
+        "executionMode": "KNOWLEDGEWEAVER",
+        "isMockResult": False,
+        "agentContractVersion": CONTRACT_VERSION,
+        "createdAt": _utc_now_iso(),
+    }
+    if intent_trace is not None:
+        result_draft["intentTrace"] = intent_trace
     return {
         "messageId": f"kw-evt:{command_message_id}:completed",
         "taskId": task_id,
         "kind": "COMPLETED",
         "traceId": trace_id,
-        "resultDraft": {
-            "id": str(uuid5(NAMESPACE_URL, f"kw:result:{task_id}:{command_message_id}")),
-            "resultType": "ANSWER_SUMMARY",
-            "title": "KnowledgeWeaver Investigation",
-            "summary": summary,
-            "statusDetail": _status_detail(answer.get("status")),
-            "unansweredItems": list(answer.get("unanswered") or []),
-            "references": references,
-            "toolTraces": tool_traces,
-            "storageRef": None,
-            "executionMode": "KNOWLEDGEWEAVER",
-            "isMockResult": False,
-            "agentContractVersion": CONTRACT_VERSION,
-            "createdAt": _utc_now_iso(),
-        },
+        "resultDraft": result_draft,
         "errorCode": None,
         "errorMessage": None,
         "retryable": False,

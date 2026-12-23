@@ -17,7 +17,8 @@ import httpx
 from sqlalchemy import select, text
 from sqlalchemy.exc import SQLAlchemyError
 
-from knowledge_weaver.agent import AgentServiceImpl
+from knowledge_weaver.agent import AgentServiceImpl, IntentRecognizerConfig, TaskMode
+from knowledge_weaver.agent.intent import default_budget_limits_for_mode, normalize_task_mode
 from knowledge_weaver.api.job_execution import INVESTIGATION_CAPACITY, execute_job, track_job
 from knowledge_weaver.core.budget import BudgetLedger
 from knowledge_weaver.core.config import RemoteUseApproval
@@ -401,6 +402,11 @@ class LocalProduct:
             self._agent_retrievers,
             self._generation_provider,
             extended_tools=lambda _ledger: build_default_extended_tools(self.workspace_reader),
+            enable_intent_recognition=config.enable_intent_recognition,
+            intent_recognizer_config=IntentRecognizerConfig(
+                timeout_seconds=config.intent_timeout_seconds,
+                max_output_tokens=config.intent_max_output_tokens,
+            ),
         )
 
     @classmethod
@@ -612,6 +618,9 @@ class LocalProduct:
                 "enabled" if self.config.remote_chat_profile is not None else "disabled"
             ),
             "routing": "native_function_calling",
+            "intent_recognition": (
+                "enabled" if self.config.enable_intent_recognition else "disabled"
+            ),
         }
         healthy = database_status == "healthy"
         fully_configured = (
@@ -1590,15 +1599,40 @@ class LocalProduct:
                 )
             ],
         )
+        task_mode = normalize_task_mode(body.operation)
+        mode_defaults = default_budget_limits_for_mode(task_mode)
+        fields_set = body.model_fields_set
+        eff_max_steps = (
+            body.max_steps
+            if "max_steps" in fields_set or task_mode is TaskMode.QNA
+            else mode_defaults["max_steps"]
+        )
+        eff_max_tool_calls = (
+            body.max_tool_calls
+            if "max_tool_calls" in fields_set or task_mode is TaskMode.QNA
+            else mode_defaults["max_tool_calls"]
+        )
+        eff_max_llm_calls = (
+            body.max_llm_calls
+            if "max_llm_calls" in fields_set or task_mode is TaskMode.QNA
+            else mode_defaults["max_llm_calls"]
+        )
+        eff_max_total_tokens = (
+            body.max_total_tokens
+            if "max_total_tokens" in fields_set or task_mode is TaskMode.QNA
+            else mode_defaults["max_total_tokens"]
+        )
         budget = Budget(
             deadline_utc=context.deadline_utc,
-            max_steps=body.max_steps,
-            max_tool_calls=body.max_tool_calls,
-            max_llm_calls=body.max_llm_calls,
-            max_total_tokens=body.max_total_tokens,
+            max_steps=eff_max_steps,
+            max_tool_calls=eff_max_tool_calls,
+            max_llm_calls=eff_max_llm_calls,
+            max_total_tokens=eff_max_total_tokens,
             max_graph_edges=body.max_graph_edges,
         )
-        features: dict[str, Any] = {}
+        features: dict[str, Any] = {"task_mode": task_mode.value}
+        if body.enable_intent_recognition is not None:
+            features["enable_intent_recognition"] = body.enable_intent_recognition
         if history_payload:
             features["conversation_history"] = history_payload
         fallback_summary = (body.conversation_summary or "").strip() or None
@@ -1788,6 +1822,9 @@ class LocalProduct:
                 "answer": answer.model_dump(mode="json"),
                 "trace": trace,
                 "routing": "native_function_calling",
+            "intent_recognition": (
+                "enabled" if self.config.enable_intent_recognition else "disabled"
+            ),
             }
             if compressed_summary:
                 result_payload["conversation_summary"] = compressed_summary
