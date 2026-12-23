@@ -58,6 +58,7 @@ from knowledge_weaver.models import (
     Usage,
 )
 from knowledge_weaver.providers.generation import CloudGenerationProvider
+from knowledge_weaver.providers.http import HttpxJsonTransport
 from knowledge_weaver.providers.profiles import OpenAIChatProfile
 from knowledge_weaver.providers.tool_calling import ToolSpec
 from knowledge_weaver.tools.registry import (
@@ -953,6 +954,7 @@ async def _run_ab_arm(
     enable_intent: bool,
     profile: OpenAIChatProfile,
     settings: RuntimeSettings,
+    transport: HttpxJsonTransport | None = None,
 ) -> dict[str, Any]:
     stores = {"kb-alpha": _BenchmarkStore("kb-alpha"), "kb-beta": _BenchmarkStore("kb-beta")}
     case_results: list[dict[str, Any]] = []
@@ -967,7 +969,13 @@ async def _run_ab_arm(
         ext_tools = _build_benchmark_extended_tools(store)
 
         def _gen_factory(ledger: BudgetLedger) -> CloudGenerationProvider:
-            return CloudGenerationProvider(profile, _approval(), ledger, settings=settings)
+            return CloudGenerationProvider(
+                profile,
+                _approval(),
+                ledger,
+                settings=settings,
+                transport=transport,
+            )
 
         timer_state: dict[str, float | None] = {"started": None, "first_useful_ms": None}
 
@@ -1177,60 +1185,80 @@ async def main() -> None:
     profile, settings = _resolve_cloud_profile()
     print(f"[EVAL] Model: {profile.model} (endpoint={profile.endpoint_url})")
 
-    # Part 1: T11 Independent 100-case Test Set Evaluation
-    all_cases = load_intent_eval_dataset(DATASET_PATH)
-    test_cases = [c for c in all_cases if c.split == "test"]
-    print(f"[T11] Running real-model intent evaluation on {len(test_cases)} held-out test cases...")
+    shared_transport = HttpxJsonTransport(persistent=True)
+    try:
+        # Part 1: T11 Independent 100-case Test Set Evaluation
+        all_cases = load_intent_eval_dataset(DATASET_PATH)
+        test_cases = [c for c in all_cases if c.split == "test"]
+        print(f"[T11] Running real-model intent evaluation on {len(test_cases)} held-out test cases...")
 
-    async def _invoke_intent_llm(req: LLMRequest) -> LLMResult:
-        ledger = BudgetLedger(
-            Budget(
-                deadline_utc=datetime.now(UTC) + timedelta(seconds=60),
-                max_steps=1,
-                max_tool_calls=1,
-                max_llm_calls=2,
-                max_total_tokens=16_000,
-                max_graph_edges=1,
+        async def _invoke_intent_llm(req: LLMRequest) -> LLMResult:
+            ledger = BudgetLedger(
+                Budget(
+                    deadline_utc=datetime.now(UTC) + timedelta(seconds=60),
+                    max_steps=1,
+                    max_tool_calls=1,
+                    max_llm_calls=2,
+                    max_total_tokens=16_000,
+                    max_graph_edges=1,
+                )
             )
+            provider = CloudGenerationProvider(
+                profile,
+                _approval(),
+                ledger,
+                settings=settings,
+                transport=shared_transport,
+            )
+            return await provider.generate(req)
+
+        intent_report, _ = await evaluate_intent_dataset_async(
+            test_cases,
+            _invoke_intent_llm,
+            split="test",
+            config=IntentRecognizerConfig(timeout_seconds=15.0, max_output_tokens=384),
+            max_concurrency=5,
         )
-        provider = CloudGenerationProvider(profile, _approval(), ledger, settings=settings)
-        return await provider.generate(req)
+        fallback_report = await evaluate_fallback_suite_async()
+        print(
+            f"[T11] Primary Acc={intent_report.primary_intent_accuracy:.2%}, "
+            f"Multi-Intent Macro-F1={intent_report.multi_intent_macro_f1:.2%}, "
+            f"Recommended tool F1={intent_report.tool_selection_f1:.2%}, "
+            f"Numeric False Rej={intent_report.numeric_year_false_rejections}, "
+            f"Injection Bypass={intent_report.prompt_injection_bypasses}, "
+            f"Fallback={fallback_report['success_rate']:.2%}"
+        )
 
-    intent_report, _ = await evaluate_intent_dataset_async(
-        test_cases,
-        _invoke_intent_llm,
-        split="test",
-        config=IntentRecognizerConfig(timeout_seconds=15.0, max_output_tokens=384),
-        max_concurrency=5,
-    )
-    fallback_report = await evaluate_fallback_suite_async()
-    print(
-        f"[T11] Primary Acc={intent_report.primary_intent_accuracy:.2%}, "
-        f"Multi-Intent Macro-F1={intent_report.multi_intent_macro_f1:.2%}, "
-        f"Recommended tool F1={intent_report.tool_selection_f1:.2%}, "
-        f"Numeric False Rej={intent_report.numeric_year_false_rejections}, "
-        f"Injection Bypass={intent_report.prompt_injection_bypasses}, "
-        f"Fallback={fallback_report['success_rate']:.2%}"
-    )
+        # Part 2: T13 Real-Model End-to-End A/B Benchmark
+        print(f"[T13] Running Group A (Baseline, intent=False) on {len(_AB_CASES)} cases...")
+        arm_a = await _run_ab_arm(
+            arm_name="A_baseline",
+            enable_intent=False,
+            profile=profile,
+            settings=settings,
+            transport=shared_transport,
+        )
+        print(
+            f"[T13] Group A: Acc={arm_a['answer_accuracy']:.2%}, Tools={arm_a['total_tool_calls']}, "
+            f"TTFR_P50={arm_a['ttfr_p50_ms']}ms, P50={arm_a['e2e_p50_ms']}ms, "
+            f"Tokens={arm_a['total_tokens']}, Leaks={arm_a['cross_kb_leak_count']}"
+        )
 
-    # Part 2: T13 Real-Model End-to-End A/B Benchmark
-    print(f"[T13] Running Group A (Baseline, intent=False) on {len(_AB_CASES)} cases...")
-    arm_a = await _run_ab_arm(
-        arm_name="A_baseline", enable_intent=False, profile=profile, settings=settings
-    )
-    print(
-        f"[T13] Group A: Acc={arm_a['answer_accuracy']:.2%}, Tools={arm_a['total_tool_calls']}, "
-        f"P50={arm_a['e2e_p50_ms']}ms, Tokens={arm_a['total_tokens']}, Leaks={arm_a['cross_kb_leak_count']}"
-    )
-
-    print(f"[T13] Running Group B (Intent+Router, intent=True) on {len(_AB_CASES)} cases...")
-    arm_b = await _run_ab_arm(
-        arm_name="B_intent_router", enable_intent=True, profile=profile, settings=settings
-    )
-    print(
-        f"[T13] Group B: Acc={arm_b['answer_accuracy']:.2%}, Tools={arm_b['total_tool_calls']}, "
-        f"P50={arm_b['e2e_p50_ms']}ms, Tokens={arm_b['total_tokens']}, Leaks={arm_b['cross_kb_leak_count']}"
-    )
+        print(f"[T13] Running Group B (Intent+Router, intent=True) on {len(_AB_CASES)} cases...")
+        arm_b = await _run_ab_arm(
+            arm_name="B_intent_router",
+            enable_intent=True,
+            profile=profile,
+            settings=settings,
+            transport=shared_transport,
+        )
+        print(
+            f"[T13] Group B: Acc={arm_b['answer_accuracy']:.2%}, Tools={arm_b['total_tool_calls']}, "
+            f"TTFR_P50={arm_b['ttfr_p50_ms']}ms, P50={arm_b['e2e_p50_ms']}ms, "
+            f"Tokens={arm_b['total_tokens']}, Leaks={arm_b['cross_kb_leak_count']}"
+        )
+    finally:
+        await shared_transport.aclose()
 
     output = {
         "schema_version": 2,
