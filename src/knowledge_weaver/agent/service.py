@@ -99,6 +99,7 @@ from .intent import (
     IntentRecognizerConfig,
     IntentRouteDecision,
     IntentRouter,
+    IntentType,
     LLMIntentRecognizer,
     TaskMode,
     build_fallback_intent,
@@ -205,17 +206,24 @@ _CONFLICT_MARKER = re.compile(
 
 
 # A labelled verdict can contradict the model's JSON status. Do not match a
-# mere discussion of conflicts or an explicit negative verdict.
+# mere discussion of conflicts or an explicit negative/conditional verdict.
 _CONFLICT_LABEL = re.compile(
     r"^\s*(?:\*\*)?(?:"
     r"(?:conflict|冲突|存在冲突)(?:\*\*)?\s*[:：]|"
+    r"(?:(?:regarding|on|about)\s+[^,.;:]{1,40},\s*)?"
     r"(?:(?:the|these|both)\s+)?(?:two\s+)?(?:returns?\s+)?"
     r"(?:policies|documents|sources|deadlines|rules|statements|requirements)\s+"
+    r"(?:(?:on|about|regarding|for)\s+(?:(?!\b(?:not|no|never|if|only|whether|cannot|don't|do\s+not|does\s+not)\b)[^,.;:])+?\s+)?"
     r"(?:(?:directly|clearly|explicitly)\s+)?"
     r"(?:conflict|disagree|contradict each other|are (?:in conflict|contradictory))"
     r"(?:\*\*)?(?=\s*[:：,.;]|\s+(?:on|about|regarding|over)\b|\s*$)|"
-    r"(?:这|上述)?(?:两份|两个|双方|两项|两条)?(?:政策|规定|资料|文档|来源|条款|说法)"
-    r"(?:之间)?(?:存在|互相|相互|直接)?(?:冲突|矛盾|不一致)(?=[：:，。；]|\s*$))",
+    r"(?:(?:关于|针对)[^，。；：:不无未没非若如仅]{1,24}[，,])?"
+    r"(?:这|上述)?(?:两份|两个|双方|两项|两条)?(?:[^，。；：:不无未没非若如仅]{0,6})?"
+    r"(?:政策|规定|资料|文档|来源|条款|说法)"
+    r"(?:(?:之间)?(?:(?:对|关于|就|在)[^，。；：:不无未没非若如仅]{1,30})?(?:之间)?)?"
+    r"(?:确实|明显|直接|明确)?"
+    r"(?:存在|互相|相互|直接|构成)(?:明显|直接)?(?:冲突|矛盾|不一致)"
+    r"(?=[：:，。；]|\s*$))",
     re.IGNORECASE,
 )
 
@@ -616,6 +624,17 @@ def _build_initial_messages(
             "and optional rewritten_query); adapt tool calls freely based on actual tool results "
             "and never treat `intent_guidance` as evidence."
         )
+        if (
+            route_decision.intent.primary_intent is IntentType.CONFLICT_ANALYSIS
+            or IntentType.CONFLICT_ANALYSIS in route_decision.intent.secondary_intents
+        ):
+            intent_guidance_note += (
+                "\n- For conflict analysis across documents: run `dense` (cross-lingual semantic "
+                "search) alongside `list_sources` on Turn 1, then read candidate sources in "
+                "parallel with `read_context(mode='range', source_id=..., line_start=1, "
+                "line_end=80)` directly (skip `get_document_outline` for short Markdown/text "
+                "policy files to avoid exhausting steps)."
+            )
     if cleaned_summary:
         user_payload["conversation_summary"] = cleaned_summary
     if cleaned_history:
@@ -663,7 +682,7 @@ def _build_initial_messages(
             "- Use `get_document_outline` then `read_context` (parent/surrounding/range) to "
             "inspect chapters, functions, or PDF page ranges.\n"
             "- Use `grep_text` for exact constants, env vars, config keys, or regex matches "
-            "(supports optional `revision_id`).\n"
+            "(set `regex=true` when using `|` or regex syntax; supports optional `revision_id`).\n"
             "- For version history, multi-version trends, or cross-version impact/evolution: "
             "call `list_source_revisions` (supports `branch`, `commit_prefix`, `since`/`until`, "
             "`offset`/`limit`), then `diff_versions` (and `trace_call_graph` / `read_context` "
@@ -683,8 +702,8 @@ def _build_initial_messages(
         "- Use `symbol` for named classes/functions/methods (e.g. `ClassName`, "
         "`ClassName.__init__`, `ClassName.forward`, `ClassName.backward`); cover init, "
         "forward, and backward when explaining a class.\n"
-        "- Use `bm25` for technical keywords, `dense` for conceptual summaries, and "
-        "`entity`/`graph` for multi-hop entity relations."
+        "- Use `bm25` for technical keywords, `dense` for semantic or cross-lingual queries "
+        "(e.g. Chinese query on English docs), and `entity`/`graph` for multi-hop entity relations."
         f"{extended_guidelines}\n"
         "- Never attach prior topics to meaningless noise or gibberish inputs."
         f"{intent_guidance_note}{memory_note}\n\n"

@@ -1330,3 +1330,54 @@ def test_compact_intent_schema_accepts_omitted_optional_fields_and_null_rewrite(
     assert decision.suggested_tools == ["grep_text", "bm25"]
 
 
+def test_long_session_chitchat_prompt_and_conflict_planner_guidance() -> None:
+    from knowledge_weaver.agent.intent.prompts import (
+        build_intent_system_prompt,
+        build_planner_intent_guidance,
+    )
+
+    sys_prompt = build_intent_system_prompt(["bm25", "dense", "read_context"], language=Language.zh)
+    assert "current question" in sys_prompt.casefold()
+    assert "standalone greeting" in sys_prompt.casefold()
+
+    pre = preprocess_input("两份政策对于标准购买的退货期限是否冲突？")
+    conflict_intent = IntentResult(
+        primary_intent=IntentType.CONFLICT_ANALYSIS,
+        original_query=pre.original_query,
+        rewritten_query=pre.original_query,
+        complexity=QueryComplexity.HIGH,
+    )
+    decision = IntentRouter().route(
+        preprocessed=pre,
+        outcome=IntentRecognitionOutcome(intent=conflict_intent),
+        task_mode=TaskMode.QNA,
+        caller_budget=_make_budget(_make_context()),
+        available_tools=["bm25", "dense", "read_context", "list_sources"],
+    )
+    guidance = build_planner_intent_guidance(decision)
+    assert "dense" in guidance["note"]
+    assert "read_context" in guidance["note"]
+    assert "conflicted" in guidance["note"]
+
+    from knowledge_weaver.agent.service import _build_initial_messages
+
+    ctx = _make_context()
+    msgs = _build_initial_messages(
+        InvestigationRequest(
+            query=_make_query(ctx, pre.original_query),
+            context=ctx,
+            budget=_make_budget(ctx),
+            policy=PolicyKind.llm,
+            language=Language.zh,
+        ),
+        _make_query(ctx, pre.original_query),
+        _make_budget(ctx),
+        available_tool_names=["bm25", "dense", "read_context", "list_sources", "grep_text"],
+        route_decision=decision,
+    )
+    sys_msg = msgs[0]["content"]
+    assert "cross-lingual" in sys_msg
+    assert "regex=true" in sys_msg
+    assert "skip `get_document_outline` for short Markdown/text" in sys_msg
+
+

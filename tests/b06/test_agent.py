@@ -710,7 +710,11 @@ def test_conflict_deadlines_must_match_their_own_citations() -> None:
 
 @pytest.mark.parametrize("text", ["No conflict: both agree.", "未发现冲突：条件不同", "比较冲突案例",
     "The two policies do not conflict.", "If the policies conflict: check the dates.",
-    "The policies conflict only if the plans are identical.", "两份政策并不矛盾。"])
+    "The policies conflict only if the plans are identical.", "两份政策并不矛盾。",
+    "两份政策对标准购买的退货期限规定不存在冲突。",
+    "两份政策对不同会员等级的规定不构成冲突：普通会员 14 天，VIP 60 天。",
+    "两份政策的适用范围不同，无法确认存在冲突。",
+    "The two policies regarding standard purchases do not conflict."])
 def test_mentioning_conflict_is_not_a_positive_verdict(text: str) -> None:
     from knowledge_weaver.agent.service import _declares_conflict
 
@@ -720,8 +724,11 @@ def test_mentioning_conflict_is_not_a_positive_verdict(text: str) -> None:
 @pytest.mark.parametrize("text", [
     "The two policies conflict: 14 days vs 60 days.",
     "The two returns policies conflict: 14 days vs 60 days.",
+    "The two policies regarding standard purchases clearly conflict: 14 days vs 60 days.",
     "The policies disagree on the deadline.",
     "两份政策存在冲突：14天与60天。",
+    "两份政策对标准购买的退货期限规定确实存在冲突：14 days 与 60 days。",
+    "关于标准商品退货期限，两份退货政策存在冲突：14 days 与 60 days。",
 ])
 def test_natural_conflict_verdict_requires_independent_support(text: str) -> None:
     from knowledge_weaver.agent.evidence import EvidenceEntry, EvidenceLedger
@@ -737,3 +744,29 @@ def test_natural_conflict_verdict_requires_independent_support(text: str) -> Non
     claim = Claim(text=text, evidence_ids=refs, relation_ids=[])
     assert _grounded_conflict([claim], ledger)
     assert not _grounded_conflict([claim.model_copy(update={"evidence_ids": refs[:1]})], ledger)
+
+
+def test_split_claim_conflict_with_modifier_triggers_conflict_recheck() -> None:
+    from knowledge_weaver.agent.evidence import EvidenceEntry, EvidenceLedger
+    from knowledge_weaver.agent.service import _needs_conflict_recheck
+
+    ledger = EvidenceLedger()
+    for quote in ("Returns are allowed within 14 days for standard purchases.",
+                  "Returns are allowed within 60 days for standard purchases."):
+        chunk, ev = make_chunk_evidence(text=quote)
+        ledger.entries[ev.id] = EvidenceEntry(ev, chunk, chunk.id)
+    ev_a, ev_b = list(ledger.entries)
+    raw = {
+        "status": "answered",
+        "claims": [
+            {
+                "text": "两份政策对标准购买的退货期限规定确实存在冲突：policy-a.md 写着 14 days。",
+                "evidence_ids": [ev_a],
+            },
+            {
+                "text": "而 policy-b.md 写着 60 days。",
+                "evidence_ids": [ev_b],
+            },
+        ],
+    }
+    assert _needs_conflict_recheck(raw, {ev_a, ev_b}, ledger)
