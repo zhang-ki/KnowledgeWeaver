@@ -1272,3 +1272,61 @@ def test_bridge_events_extracts_optional_intent_trace_and_preserves_legacy_compa
     assert "intentTrace" not in legacy_evt["resultDraft"]
 
 
+@pytest.mark.asyncio
+async def test_persistent_http_transport_reuses_client_and_closes_cleanly() -> None:
+    from knowledge_weaver.providers.http import HttpxJsonTransport
+
+    transport = HttpxJsonTransport(persistent=True)
+    try:
+        first = transport._acquire_persistent_client()
+        second = transport._acquire_persistent_client()
+        assert first is second
+        assert not first.is_closed
+    finally:
+        await transport.aclose()
+
+    assert first.is_closed
+    assert transport._owned_client is None
+
+
+def test_compact_intent_schema_accepts_omitted_optional_fields_and_null_rewrite() -> None:
+    from knowledge_weaver.agent.intent.prompts import INTENT_RESPONSE_SCHEMA
+    from knowledge_weaver.providers._common import validate_json_response
+
+    minimal = {
+        "primary_intent": "FACT_QA",
+        "complexity": "LOW",
+        "requires_context": False,
+        "requires_retrieval": True,
+    }
+    validated = validate_json_response(minimal, INTENT_RESPONSE_SCHEMA)
+    assert validated["primary_intent"] == "FACT_QA"
+
+    with_null_rewrite = {
+        "primary_intent": "EXACT_LOOKUP",
+        "complexity": "LOW",
+        "requires_context": False,
+        "requires_retrieval": True,
+        "rewritten_query": None,
+        "entities": ["PORT-762"],
+    }
+    validated_null = validate_json_response(with_null_rewrite, INTENT_RESPONSE_SCHEMA)
+    pre = preprocess_input("查找 PORT-762")
+    intent, rejected = parse_intent_payload(validated_null, preprocessed=pre)
+    assert intent.primary_intent is IntentType.EXACT_LOOKUP
+    assert intent.rewritten_query == "查找 PORT-762"
+    assert intent.entities == ["PORT-762"]
+    assert intent.suggested_tools == []
+    assert rejected == []
+
+    # Curated tool preferences still populate even when model omits suggested_tools
+    decision = IntentRouter().route(
+        preprocessed=pre,
+        outcome=IntentRecognitionOutcome(intent=intent),
+        task_mode=TaskMode.QNA,
+        caller_budget=_make_budget(_make_context()),
+        available_tools=["grep_text", "bm25", "dense"],
+    )
+    assert decision.suggested_tools == ["grep_text", "bm25"]
+
+

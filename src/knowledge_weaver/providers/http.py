@@ -1,11 +1,19 @@
 from __future__ import annotations
 
 import asyncio
+import importlib.util
 from typing import Any, Protocol
 
 import httpx
 
 from knowledge_weaver.core.errors import ProviderUnavailable
+
+_H2_AVAILABLE = importlib.util.find_spec("h2") is not None
+_DEFAULT_POOL_LIMITS = httpx.Limits(
+    max_connections=32,
+    max_keepalive_connections=16,
+    keepalive_expiry=60.0,
+)
 
 _TOOL_REJECTION_CUES = (
     "tool",
@@ -57,8 +65,42 @@ class JsonTransport(Protocol):
 
 
 class HttpxJsonTransport:
-    def __init__(self, client: httpx.AsyncClient | None = None) -> None:
+    def __init__(
+        self,
+        client: httpx.AsyncClient | None = None,
+        *,
+        persistent: bool = False,
+        limits: httpx.Limits | None = None,
+    ) -> None:
         self._client = client
+        self._persistent = persistent and client is None
+        self._limits = limits or _DEFAULT_POOL_LIMITS
+        self._owned_client: httpx.AsyncClient | None = None
+        self._owned_loop: asyncio.AbstractEventLoop | None = None
+
+    def _acquire_persistent_client(self) -> httpx.AsyncClient:
+        loop = asyncio.get_running_loop()
+        if (
+            self._owned_client is not None
+            and not self._owned_client.is_closed
+            and self._owned_loop is loop
+        ):
+            return self._owned_client
+        self._owned_client = httpx.AsyncClient(
+            trust_env=False,
+            follow_redirects=False,
+            limits=self._limits,
+            http2=_H2_AVAILABLE,
+        )
+        self._owned_loop = loop
+        return self._owned_client
+
+    async def aclose(self) -> None:
+        client = self._owned_client
+        self._owned_client = None
+        self._owned_loop = None
+        if client is not None and not client.is_closed:
+            await client.aclose()
 
     async def post_json(
         self,
@@ -70,12 +112,17 @@ class HttpxJsonTransport:
         local_only: bool = False,
     ) -> dict[str, Any]:
         del local_only
-        owned_client = self._client is None
-        client = self._client or httpx.AsyncClient(
-            trust_env=False,
-            follow_redirects=False,
-            timeout=timeout_seconds,
-        )
+        ephemeral_client = self._client is None and not self._persistent
+        if self._client is not None:
+            client = self._client
+        elif self._persistent:
+            client = self._acquire_persistent_client()
+        else:
+            client = httpx.AsyncClient(
+                trust_env=False,
+                follow_redirects=False,
+                timeout=timeout_seconds,
+            )
         try:
             response = await client.post(
                 endpoint_url,
@@ -111,7 +158,7 @@ class HttpxJsonTransport:
                 retryable=True,
             ) from None
         finally:
-            if owned_client:
+            if ephemeral_client:
                 await client.aclose()
 
         status = response.status_code

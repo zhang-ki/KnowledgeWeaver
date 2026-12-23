@@ -369,6 +369,9 @@ class LocalProduct:
     def __init__(self, config: AppConfig) -> None:
         self.config = config
         self.database = Database(config.database_url)
+        self._remote_chat_transport = HttpxJsonTransport(persistent=True)
+        self._local_chat_transport = _NoThinkLocalJsonTransport(persistent=True)
+        self._embedding_transport = HttpxJsonTransport(persistent=True)
         embedding_provider = self._new_embedding_provider(
             self._new_budget(max_steps=1, max_tool_calls=40, max_llm_calls=20)
         )
@@ -441,7 +444,11 @@ class LocalProduct:
             return None
         if profile.timeout_seconds < 60.0:
             profile = profile.model_copy(update={"timeout_seconds": 60.0})
-        return LocalQwenEmbeddingProvider(profile, ledger)
+        return LocalQwenEmbeddingProvider(
+            profile,
+            ledger,
+            transport=self._embedding_transport,
+        )
 
     def _generation_provider(self, ledger: BudgetLedger) -> GenerationProvider:
         if self.config.remote_chat_profile is not None:
@@ -456,6 +463,7 @@ class LocalProduct:
                 approval,
                 ledger,
                 settings=self.config.runtime_settings,
+                transport=self._remote_chat_transport,
             )
         if self.config.local_chat_endpoint is None or self.config.local_chat_model is None:
             return _UnavailableGenerationProvider()
@@ -467,7 +475,7 @@ class LocalProduct:
         return DevLocalOpenAICompatibleGenerationProvider(
             profile,
             ledger,
-            transport=_NoThinkLocalJsonTransport(),
+            transport=self._local_chat_transport,
         )
 
     def _scoped_dense_index(self, provider: EmbeddingProvider) -> CandidateIndex:
@@ -565,6 +573,9 @@ class LocalProduct:
             await asyncio.gather(*tasks, return_exceptions=True)
         if self.pipeline.dense is not None:
             await self.pipeline.dense.close()
+        await self._remote_chat_transport.aclose()
+        await self._local_chat_transport.aclose()
+        await self._embedding_transport.aclose()
         await self.database.dispose()
         self._started = False
 
