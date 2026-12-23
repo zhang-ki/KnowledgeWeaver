@@ -5,6 +5,7 @@ Multi-source Knowledge Intelligence, Agentic Retrieval, and Knowledge Evolution 
 ## 核心能力
 
 - **多源结构化入库与仓库联合索引**：支持本地目录与 GitHub 仓库（branch / tag / commit）、PDF、DOCX、Markdown/TXT/HTML；`python_repo` 知识源默认联合索引 Python 代码（`.py` AST 与符号/调用图）及同仓库 README、Markdown/TXT/HTML 设计文档，支持跨 Generation 复用未变更块向量。
+- **显式意图识别与动态路由（`agent/intent/`）**：在 13 工具原生 Function Calling 前新增单次结构化意图识别与动态路由层，支持 10 类主/次意图、实体大小写保护、多轮指代消解/独立话题去噪、`QNA` vs `INVESTIGATION` 差异化执行预算（`NON_KNOWLEDGE=0` / `LIGHT=3` / `STANDARD=6` / `DEEP=12` 工具上限）、异常 fail-open 降级与 `intentTrace` 可观测轨迹；可通过 `KW_INTENT_RECOGNITION_ENABLED`（默认 `true`）、`KW_INTENT_TIMEOUT_SECONDS`、`KW_INTENT_MAX_OUTPUT_TOKENS` 配置。
 - **13 工具原生 Function Calling Agent**：
   - 6 个多通道检索工具：`bm25`、`dense`、`symbol`、`entity`、`graph`、`hybrid`
   - 4 个知识发现与精读工具：`list_sources`、`get_document_outline`、`read_context`（`parent`/`surrounding`/`range`，支持代码行号与 PDF 页码）、`grep_text`（字面与正则，支持历史版本）
@@ -14,6 +15,9 @@ Multi-source Knowledge Intelligence, Agentic Retrieval, and Knowledge Evolution 
 
 ## 入口与文档
 
+- **显式意图识别架构与评测报告**：
+  - [docs/implementation/INTENT_ROUTING_ARCHITECTURE.md](docs/implementation/INTENT_ROUTING_ARCHITECTURE.md)
+  - [docs/implementation/INTENT_EVAL_REPORT_2026-12-23.md](docs/implementation/INTENT_EVAL_REPORT_2026-12-23.md)（150 题 dev/test 独立测试集实测 + 真实模型 A/B 评测）
 - **Agent 工具与知识演化指南**：[docs/user/AGENT_TOOLS_AND_EVOLUTION.md](docs/user/AGENT_TOOLS_AND_EVOLUTION.md)
 - **本地部署与日常使用**：[docs/user/LOCAL_USAGE.md](docs/user/LOCAL_USAGE.md)
 - **阶段交付与独立验收记录**：
