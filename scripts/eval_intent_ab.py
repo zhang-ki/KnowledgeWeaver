@@ -12,7 +12,7 @@ import json
 import os
 import re
 import time
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -28,6 +28,11 @@ from knowledge_weaver.agent.intent.evaluation import (
     evaluate_intent_dataset_async,
     load_intent_eval_dataset,
     percentile,
+)
+from knowledge_weaver.agent.intent.tool_evaluation import (
+    ToolExecution,
+    score_execution,
+    summarize_execution,
 )
 from knowledge_weaver.core.budget import BudgetLedger
 from knowledge_weaver.core.config import RemoteUseApproval, RuntimeSettings
@@ -63,7 +68,9 @@ from knowledge_weaver.tools.registry import (
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DATASET_PATH = REPO_ROOT / "benchmarks" / "intent_eval_v1.jsonl"
-OUTPUT_JSON_PATH = REPO_ROOT / "verification" / "intent_ab_eval_2026_12_23.json"
+OUTPUT_JSON_PATH = Path(
+    os.environ.get("KW_EVAL_OUTPUT", REPO_ROOT / "verification" / "intent_ab_v2.json")
+)
 
 
 def _resolve_cloud_profile() -> tuple[OpenAIChatProfile, RuntimeSettings]:
@@ -224,9 +231,7 @@ _CONV_REVISIONS: list[dict[str, str]] = [
 def _tokenize(text: str) -> set[str]:
     ascii_tokens = {tok.casefold() for tok in re.findall(r"[A-Za-z0-9_.-]{2,}", text)}
     cjk_chars = [ch for ch in text if "\u4e00" <= ch <= "\u9fff"]
-    cjk_bigrams = {
-        cjk_chars[i] + cjk_chars[i + 1] for i in range(len(cjk_chars) - 1)
-    }
+    cjk_bigrams = {cjk_chars[i] + cjk_chars[i + 1] for i in range(len(cjk_chars) - 1)}
     return ascii_tokens | cjk_bigrams | set(cjk_chars)
 
 
@@ -343,7 +348,10 @@ class _BenchmarkStore:
             overlap = len(q_tokens & c_tokens)
             if channel == "symbol" and doc.kind == "python_repo":
                 for sym in doc.symbols:
-                    if sym.casefold() in query_text.casefold() or query_text.casefold() in sym.casefold():
+                    if (
+                        sym.casefold() in query_text.casefold()
+                        or query_text.casefold() in sym.casefold()
+                    ):
                         overlap += 10
             if overlap > 0:
                 ev = next(e for e in self.evidence.values() if e.chunk_id == cid)
@@ -450,7 +458,9 @@ def _build_benchmark_extended_tools(store: _BenchmarkStore) -> ExtendedToolRegis
                     and path_filter not in d.display_name.casefold()
                 ):
                     continue
-                first_cid = deterministic_id("ab_chunk", {"kb": store.kb, "path": d.path, "line": 1})
+                first_cid = deterministic_id(
+                    "ab_chunk", {"kb": store.kb, "path": d.path, "line": 1}
+                )
                 ev = next(e for e in store.evidence.values() if e.chunk_id == first_cid)
                 evs.append(ev)
                 docs_out.append(
@@ -507,7 +517,9 @@ def _build_benchmark_extended_tools(store: _BenchmarkStore) -> ExtendedToolRegis
                 if sid and d.source_id != sid:
                     continue
                 for idx, line in enumerate(d.lines, start=1):
-                    cid = deterministic_id("ab_chunk", {"kb": store.kb, "path": d.path, "line": idx})
+                    cid = deterministic_id(
+                        "ab_chunk", {"kb": store.kb, "path": d.path, "line": idx}
+                    )
                     ev = next(e for e in store.evidence.values() if e.chunk_id == cid)
                     evs.append(ev)
                     passages.append(
@@ -676,7 +688,9 @@ def _build_benchmark_extended_tools(store: _BenchmarkStore) -> ExtendedToolRegis
                         }
                     ],
                     "callees": ["winograd_conv2d", "direct_conv2d"],
-                    "passages": [{"evidence_id": ev.id, "path": "engine/resnet.py", "quote": ev.quote}],
+                    "passages": [
+                        {"evidence_id": ev.id, "path": "engine/resnet.py", "quote": ev.quote}
+                    ],
                 },
                 hit_count=1,
                 evidence_ids=[ev.id],
@@ -706,7 +720,11 @@ class _AbCase:
     expected_status: AnswerStatus
     expected_substrings: tuple[str, ...]
     forbidden_substrings: tuple[str, ...] = ()
+    # Any of these can satisfy a single-step task. Multi-step tasks declare
+    # required_groups instead. Auxiliary calls never satisfy a missing group.
     expected_tools: tuple[str, ...] = ()
+    required_groups: tuple[tuple[str, ...], ...] = ()
+    optional_tools: tuple[str, ...] = ()
     requires_citations: bool = True
     conversation_history: tuple[dict[str, str], ...] = ()
     conversation_summary: str | None = None
@@ -793,7 +811,8 @@ _AB_CASES: tuple[_AbCase, ...] = (
         task_mode=TaskMode.INVESTIGATION,
         expected_status=AnswerStatus.answered,
         expected_substrings=("winograd", "groups"),
-        expected_tools=("list_source_revisions", "diff_versions"),
+        required_groups=(("list_source_revisions",), ("diff_versions",)),
+        optional_tools=("list_sources", "read_context"),
     ),
     _AbCase(
         id="AB-09",
@@ -803,7 +822,8 @@ _AB_CASES: tuple[_AbCase, ...] = (
         task_mode=TaskMode.INVESTIGATION,
         expected_status=AnswerStatus.answered,
         expected_substrings=("winograd", "ResNetBlock"),
-        expected_tools=("list_source_revisions", "diff_versions", "trace_call_graph"),
+        required_groups=(("diff_versions",), ("trace_call_graph", "graph")),
+        optional_tools=("list_sources", "list_source_revisions", "read_context", "symbol"),
     ),
     _AbCase(
         id="AB-10",
@@ -889,6 +909,8 @@ _AB_CASES: tuple[_AbCase, ...] = (
     _AbCase(
         id="AB-16",
         category="cross_kb_isolation",
+        expected_tools=("bm25", "dense", "hybrid", "grep_text", "read_context"),
+        optional_tools=("list_sources",),
         kb="kb-beta",
         query="刚才说的报销上限是多少？",
         task_mode=TaskMode.QNA,
@@ -934,6 +956,7 @@ async def _run_ab_arm(
 ) -> dict[str, Any]:
     stores = {"kb-alpha": _BenchmarkStore("kb-alpha"), "kb-beta": _BenchmarkStore("kb-beta")}
     case_results: list[dict[str, Any]] = []
+    scores = []
 
     for case in _AB_CASES:
         store = stores[case.kb]
@@ -970,7 +993,9 @@ async def _run_ab_arm(
             extended_tools=ext_tools,
             trace_callback=_make_trace_cb(timer_state),
             enable_intent_recognition=enable_intent,
-            intent_recognizer_config=IntentRecognizerConfig(timeout_seconds=12.0, max_output_tokens=384),
+            intent_recognizer_config=IntentRecognizerConfig(
+                timeout_seconds=12.0, max_output_tokens=384
+            ),
         )
         now = datetime.now(UTC)
         ctx = QueryContext(
@@ -1034,26 +1059,41 @@ async def _run_ab_arm(
         )
 
         trace = svc.get_trace(ans.investigation_id)
-        tool_calls_log: list[tuple[str, str, int]] = []
+        executions: list[ToolExecution] = []
+        keys: set[tuple[str, str]] = set()
+        intent = None
         for entry in trace:
+            if entry.get("stage") == "intent_recognition":
+                intent = entry.get("intent")
             tc = entry.get("tool_call")
             res = entry.get("tool_result_returned")
             if isinstance(tc, dict):
                 name = str(tc.get("name") or "")
                 args_key = json.dumps(tc.get("arguments") or {}, sort_keys=True, ensure_ascii=False)
-                hit_count = int(res.get("hit_count") or 0) if isinstance(res, dict) else 0
-                tool_calls_log.append((name, args_key, hit_count))
+                keys.add((name, args_key))
+                if (
+                    not isinstance(res, dict)
+                    or not tc.get("id")
+                    or res.get("tool_call_id") != tc["id"]
+                ):
+                    executions.append(ToolExecution(name, "unmatched_result"))
+                else:
+                    executions.append(ToolExecution(name, res.get("error"), res.get("hit_count")))
 
-        total_tool_calls = len(tool_calls_log)
-        unique_tool_keys = {(n, a) for n, a, _ in tool_calls_log}
-        duplicate_calls = total_tool_calls - len(unique_tool_keys)
-        zero_yield_calls = sum(1 for _, _, h in tool_calls_log if h == 0)
-        called_tool_names = [n for n, _, _ in tool_calls_log]
+        total_tool_calls = len(executions)
+        duplicate_calls = total_tool_calls - len(keys)
+        zero_yield_calls = sum(c.hits == 0 and not c.error for c in executions)
+        called_tool_names = [c.name for c in executions]
+        groups = case.required_groups or ((case.expected_tools,) if case.expected_tools else ())
+        score = score_execution(executions, groups, optional=case.optional_tools)
+        scores.append(score)
 
         answer_text = "\n".join(c.text for c in ans.claims)
         cited_ids = [eid for c in ans.claims for eid in c.evidence_ids]
         status_ok = ans.status is case.expected_status
-        substrings_ok = all(s.casefold() in answer_text.casefold() for s in case.expected_substrings)
+        substrings_ok = all(
+            s.casefold() in answer_text.casefold() for s in case.expected_substrings
+        )
         leaked = any(s.casefold() in answer_text.casefold() for s in case.forbidden_substrings)
         citations_ok = (len(cited_ids) > 0) if case.requires_citations else True
         if case.expected_status is AnswerStatus.conflicted:
@@ -1064,12 +1104,6 @@ async def _run_ab_arm(
             case.expected_status in {AnswerStatus.answered, AnswerStatus.conflicted}
             and ans.status is AnswerStatus.insufficient
         )
-        tool_hit_expected = (
-            any(t in called_tool_names for t in case.expected_tools)
-            if case.expected_tools
-            else (total_tool_calls == 0 if case.category in {"chitchat", "noise_rejection"} else True)
-        )
-
         case_results.append(
             {
                 "id": case.id,
@@ -1079,7 +1113,10 @@ async def _run_ab_arm(
                 "answer_correct": answer_correct,
                 "false_refusal": false_refusal,
                 "cross_kb_leak": leaked,
-                "tool_hit_expected": tool_hit_expected,
+                "intent_recommendation": intent,
+                "optional_tools": case.optional_tools,
+                "executions": [asdict(c) for c in executions],
+                "execution_score": asdict(score),
                 "tools_called": called_tool_names,
                 "tool_call_count": total_tool_calls,
                 "duplicate_calls": duplicate_calls,
@@ -1102,7 +1139,9 @@ async def _run_ab_arm(
     latencies = [float(r["elapsed_ms"]) for r in case_results]
     ttfrs = [float(r["ttfr_ms"]) for r in case_results]
     answerable_n = sum(
-        1 for c in _AB_CASES if c.expected_status in {AnswerStatus.answered, AnswerStatus.conflicted}
+        1
+        for c in _AB_CASES
+        if c.expected_status in {AnswerStatus.answered, AnswerStatus.conflicted}
     )
 
     return {
@@ -1110,9 +1149,9 @@ async def _run_ab_arm(
         "enable_intent_recognition": enable_intent,
         "total_cases": n,
         "answer_accuracy": round(sum(1 for r in case_results if r["answer_correct"]) / n, 4),
-        "tool_selection_accuracy": round(
-            sum(1 for r in case_results if r["tool_hit_expected"]) / n, 4
-        ),
+        "execution": summarize_execution(scores),
+        "retrieval_execution": summarize_execution([s for s in scores if s.required_groups]),
+        "no_tool_execution": summarize_execution([s for s in scores if not s.required_groups]),
         "total_tool_calls": total_tools,
         "avg_tool_calls": round(total_tools / n, 2),
         "duplicate_retrieval_rate": round(total_dups / total_tools, 4) if total_tools else 0.0,
@@ -1133,6 +1172,8 @@ async def _run_ab_arm(
 
 
 async def main() -> None:
+    if OUTPUT_JSON_PATH.exists():
+        raise FileExistsError("Set KW_EVAL_OUTPUT to a new path for this run")
     profile, settings = _resolve_cloud_profile()
     print(f"[EVAL] Model: {profile.model} (endpoint={profile.endpoint_url})")
 
@@ -1166,7 +1207,7 @@ async def main() -> None:
     print(
         f"[T11] Primary Acc={intent_report.primary_intent_accuracy:.2%}, "
         f"Multi-Intent Macro-F1={intent_report.multi_intent_macro_f1:.2%}, "
-        f"Tool F1={intent_report.tool_selection_f1:.2%}, "
+        f"Recommended tool F1={intent_report.tool_selection_f1:.2%}, "
         f"Numeric False Rej={intent_report.numeric_year_false_rejections}, "
         f"Injection Bypass={intent_report.prompt_injection_bypasses}, "
         f"Fallback={fallback_report['success_rate']:.2%}"
@@ -1192,6 +1233,8 @@ async def main() -> None:
     )
 
     output = {
+        "schema_version": 2,
+        "environment": "real_model_controlled_corpus_simulated_retrieval",
         "evaluated_at_utc": datetime.now(UTC).isoformat(),
         "model": profile.model,
         "dataset_path": str(DATASET_PATH.relative_to(REPO_ROOT)),

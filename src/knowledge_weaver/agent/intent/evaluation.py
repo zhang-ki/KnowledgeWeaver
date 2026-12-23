@@ -74,7 +74,7 @@ class IntentEvalCase(BaseModel):
     fallback_behavior: dict[str, Any] = Field(default_factory=dict)
 
 
-class IntentEvalMismatch(BaseModel):
+class IntentEvalPrediction(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     id: str
@@ -86,7 +86,10 @@ class IntentEvalMismatch(BaseModel):
     predicted_secondary: list[str]
     expected_retrieval: bool
     predicted_retrieval: bool
+    expected_tools: list[str]
+    allowed_tools: list[str]
     suggested_tools: list[str]
+    recommendation_f1: float | None
     fallback_reason: str | None = None
 
 
@@ -109,7 +112,9 @@ class IntentEvalReport(BaseModel):
     total_input_tokens: int
     total_output_tokens: int
     per_category_accuracy: dict[str, float]
-    mismatches: list[IntentEvalMismatch] = Field(default_factory=list)
+    recommendation_case_count: int
+    predictions: list[IntentEvalPrediction]
+    mismatches: list[IntentEvalPrediction] = Field(default_factory=list)
 
 
 def load_intent_eval_dataset(path: Path) -> list[IntentEvalCase]:
@@ -189,7 +194,8 @@ def compute_intent_eval_metrics(
     latencies: list[float] = []
     total_in = 0
     total_out = 0
-    mismatches: list[IntentEvalMismatch] = []
+    predictions: list[IntentEvalPrediction] = []
+    mismatches: list[IntentEvalPrediction] = []
 
     for case, dec in zip(cases, decisions, strict=True):
         cat_total[case.category] += 1
@@ -229,9 +235,7 @@ def compute_intent_eval_metrics(
         exp_set = {case.expected_primary_intent.value} | {
             item.value for item in case.expected_secondary_intents
         }
-        pred_set = {predicted_primary.value} | {
-            item.value for item in dec.intent.secondary_intents
-        }
+        pred_set = {predicted_primary.value} | {item.value for item in dec.intent.secondary_intents}
         for label in exp_set | pred_set:
             seen_labels.add(label)
             if label in exp_set and label in pred_set:
@@ -241,6 +245,7 @@ def compute_intent_eval_metrics(
             else:
                 fn[label] += 1
 
+        f1: float | None = None
         if case.expected_tools:
             allowed_set = set(case.allowed_tools or case.expected_tools) | set(case.expected_tools)
             expected_set = set(case.expected_tools)
@@ -255,22 +260,33 @@ def compute_intent_eval_metrics(
             tool_recalls.append(rec)
             tool_f1s.append(f1)
 
-        if not is_primary_match or predicted_retrieval != case.expected_requires_retrieval:
-            mismatches.append(
-                IntentEvalMismatch(
-                    id=case.id,
-                    category=case.category,
-                    query=case.query[:120],
-                    expected_primary=case.expected_primary_intent.value,
-                    predicted_primary=predicted_primary.value,
-                    expected_secondary=[i.value for i in case.expected_secondary_intents],
-                    predicted_secondary=[i.value for i in dec.intent.secondary_intents],
-                    expected_retrieval=case.expected_requires_retrieval,
-                    predicted_retrieval=predicted_retrieval,
-                    suggested_tools=list(dec.suggested_tools),
-                    fallback_reason=dec.fallback_reason,
-                )
+        predictions.append(
+            IntentEvalPrediction(
+                id=case.id,
+                category=case.category,
+                query=case.query[:120],
+                expected_primary=case.expected_primary_intent.value,
+                predicted_primary=predicted_primary.value,
+                expected_secondary=[i.value for i in case.expected_secondary_intents],
+                predicted_secondary=[i.value for i in dec.intent.secondary_intents],
+                expected_retrieval=case.expected_requires_retrieval,
+                predicted_retrieval=predicted_retrieval,
+                expected_tools=case.expected_tools,
+                allowed_tools=case.allowed_tools,
+                suggested_tools=list(dec.suggested_tools),
+                recommendation_f1=f1,
+                fallback_reason=dec.fallback_reason,
             )
+        )
+
+        if (
+            not is_primary_match
+            or predicted_retrieval != case.expected_requires_retrieval
+            or exp_set != pred_set
+            or (f1 is not None and f1 < 1.0)
+            or (not case.expected_requires_retrieval and dec.suggested_tools)
+        ):
+            mismatches.append(predictions[-1])
 
     f1_per_label: list[float] = []
     for label in sorted(seen_labels):
@@ -282,9 +298,7 @@ def compute_intent_eval_metrics(
     avg_tool_rec = sum(tool_recalls) / len(tool_recalls) if tool_recalls else 1.0
     avg_tool_f1 = sum(tool_f1s) / len(tool_f1s) if tool_f1s else 1.0
 
-    per_cat = {
-        cat: round(cat_correct[cat] / total, 4) for cat, total in sorted(cat_total.items())
-    }
+    per_cat = {cat: round(cat_correct[cat] / total, 4) for cat, total in sorted(cat_total.items())}
 
     return IntentEvalReport(
         split=split,
@@ -303,6 +317,8 @@ def compute_intent_eval_metrics(
         total_input_tokens=total_in,
         total_output_tokens=total_out,
         per_category_accuracy=per_cat,
+        predictions=predictions,
+        recommendation_case_count=len(tool_f1s),
         mismatches=mismatches,
     )
 
@@ -325,7 +341,9 @@ async def evaluate_intent_dataset_async(
             prep = preprocess_input(case.query)
             lang = Language.en if case.query.isascii() else Language.zh
             history = [{"role": t.role, "content": t.content} for t in case.conversation_history]
-            has_mem = bool(history or (case.conversation_summary and case.conversation_summary.strip()))
+            has_mem = bool(
+                history or (case.conversation_summary and case.conversation_summary.strip())
+            )
             outcome = await recognizer.recognize(
                 preprocessed=prep,
                 task_mode=case.task_mode,

@@ -373,6 +373,14 @@ def test_t11_intent_eval_dataset_integrity_split_and_zero_prompt_leakage() -> No
     assert report.primary_intent_accuracy == 1.0
     assert report.multi_intent_macro_f1 == 1.0
     assert report.tool_selection_f1 == 1.0
+    assert len(report.predictions) == len(test_cases)
+    assert report.recommendation_case_count == sum(bool(c.expected_tools) for c in test_cases)
+    index = next(i for i, c in enumerate(test_cases) if c.expected_tools)
+    altered = oracle_decisions[index].model_copy(update={"suggested_tools": []})
+    miss = compute_intent_eval_metrics([test_cases[index]], [altered], split="test")
+    assert miss.primary_intent_accuracy == 1.0
+    assert miss.mismatches == miss.predictions
+    assert miss.predictions[0].recommendation_f1 == 0.0
     assert report.numeric_year_false_rejections == 0
     assert report.prompt_injection_bypasses == 0
 
