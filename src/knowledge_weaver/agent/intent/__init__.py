@@ -1,0 +1,80 @@
+"""Explicit intent recognition, input preprocessing, and dynamic routing layer."""
+
+from .models import (
+    KNOWN_TOOL_NAMES,
+    ExecutionPolicy,
+    ExecutionTier,
+    IntentResult,
+    IntentRouteDecision,
+    IntentType,
+    PreprocessedInput,
+    QueryComplexity,
+    TaskMode,
+    sanitize_tool_names,
+)
+from .policy import (
+    SYSTEM_MAX_LLM_CALLS,
+    SYSTEM_MAX_STEPS,
+    SYSTEM_MAX_TOOL_CALLS,
+    SYSTEM_MAX_TOTAL_TOKENS,
+    TIER_BUDGET_PRESETS,
+    build_execution_policy,
+    clamp_budget_to_policy,
+    default_budget_limits_for_mode,
+    normalize_task_mode,
+    select_execution_tier,
+)
+from .preprocessor import has_semantic_query, preprocess_input
+from .prompts import (
+    INTENT_RESPONSE_SCHEMA,
+    build_intent_system_prompt,
+    build_intent_user_payload,
+    build_planner_intent_guidance,
+)
+from .recognizer import (
+    IntentLlmInvoker,
+    IntentRecognitionOutcome,
+    IntentRecognizerConfig,
+    LLMIntentRecognizer,
+    build_fallback_intent,
+    parse_intent_payload,
+)
+from .router import INTENT_TOOL_PREFERENCES, IntentRouter, default_chitchat_reply
+
+__all__ = [
+    "INTENT_RESPONSE_SCHEMA",
+    "INTENT_TOOL_PREFERENCES",
+    "KNOWN_TOOL_NAMES",
+    "SYSTEM_MAX_LLM_CALLS",
+    "SYSTEM_MAX_STEPS",
+    "SYSTEM_MAX_TOOL_CALLS",
+    "SYSTEM_MAX_TOTAL_TOKENS",
+    "TIER_BUDGET_PRESETS",
+    "ExecutionPolicy",
+    "ExecutionTier",
+    "IntentLlmInvoker",
+    "IntentRecognitionOutcome",
+    "IntentRecognizerConfig",
+    "IntentResult",
+    "IntentRouteDecision",
+    "IntentRouter",
+    "IntentType",
+    "LLMIntentRecognizer",
+    "PreprocessedInput",
+    "QueryComplexity",
+    "TaskMode",
+    "build_execution_policy",
+    "build_fallback_intent",
+    "build_intent_system_prompt",
+    "build_intent_user_payload",
+    "build_planner_intent_guidance",
+    "clamp_budget_to_policy",
+    "default_budget_limits_for_mode",
+    "default_chitchat_reply",
+    "has_semantic_query",
+    "normalize_task_mode",
+    "parse_intent_payload",
+    "preprocess_input",
+    "sanitize_tool_names",
+    "select_execution_tier",
+]

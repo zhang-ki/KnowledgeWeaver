@@ -7,6 +7,19 @@ from .execution_profiles import (
     AgentBehaviorProfile,
     agent_behavior_profile,
 )
+from .intent import (
+    ExecutionPolicy,
+    ExecutionTier,
+    IntentRecognizerConfig,
+    IntentResult,
+    IntentRouteDecision,
+    IntentRouter,
+    IntentType,
+    LLMIntentRecognizer,
+    PreprocessedInput,
+    QueryComplexity,
+    TaskMode,
+)
 from .policies import SegrPolicy
 from .service import FEATURE_DEFAULTS, AgentCacheStateManifest, AgentServiceImpl
 from .verifier import StructuredEvidenceVerifier
@@ -22,9 +35,20 @@ __all__ = [
     "AgentServiceImpl",
     "EvidenceEntry",
     "EvidenceLedger",
+    "ExecutionPolicy",
+    "ExecutionTier",
+    "IntentRecognizerConfig",
+    "IntentResult",
+    "IntentRouteDecision",
+    "IntentRouter",
+    "IntentType",
+    "LLMIntentRecognizer",
+    "PreprocessedInput",
+    "QueryComplexity",
     "SegrPolicy",
     "SegrPolicyWeights",
     "StructuredEvidenceVerifier",
+    "TaskMode",
     "agent_behavior_profile",
     "load_policy_weights",
 ]
