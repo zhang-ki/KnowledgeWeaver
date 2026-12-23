@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from datetime import UTC, datetime
 from typing import Any
 from uuid import NAMESPACE_URL, UUID, uuid5
@@ -338,6 +339,11 @@ def test_mq_bridge_syncs_uploaded_resource_to_space_corpus(
         assert failed[0][1]["errorCode"] == "ZIP_INDEXING_FAILED"
         assert (stage_dir / "docs" / "README.md").read_bytes() == plain_text
     else:
+        if os.name == "nt" and staged_name.endswith(".pdf"):
+            # Sibling temporary directory has an eight-character leaf.
+            parent_units = len(str(stage_dir.parent).encode("utf-16-le")) // 2
+            stem_capacity = 259 - parent_units - len("/12345678/.pdf")
+            staged_name = staged_name[:-4][:stem_capacity] + ".pdf"
         assert [file.name for file in stage_dir.iterdir()] == [staged_name]
         assert (stage_dir / staged_name).read_bytes() == doc_bytes
 

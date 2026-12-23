@@ -4087,3 +4087,16 @@ async def test_markdown_outline_section_expansion_and_body_line_citation_prefere
         historical_allowed=set(),
     )
     assert heading_only_claim == [heading_ev_id]
+
+
+def test_long_git_snapshot_root_keeps_sha_and_removes_scratch_files(tmp_path: Path) -> None:
+    git_info = _create_two_version_git_remote(tmp_path)
+    parsed = parse_github_url(str(git_info["remote_dir"]), allow_local_git_url=True)
+    # At roughly 205 UTF-16 units before the leaf, a second SHA in a
+    # temporary file would exceed the legacy Windows path limit.
+    pad = max(1, 155 - len(str(tmp_path).encode("utf-16-le")) // 2)
+    syncer = GitHubRepoSyncer(tmp_path / ("s" * pad))
+    result = syncer.sync(source_id="e8adaa09-04e7-562c-91f4-ecf8945661dc", parsed=parsed)
+    assert result.snapshot_dir.name == git_info["v1_sha"]
+    assert (result.snapshot_dir / "app" / "legacy.py").is_file()
+    assert list(result.snapshot_dir.parent.iterdir()) == [result.snapshot_dir]

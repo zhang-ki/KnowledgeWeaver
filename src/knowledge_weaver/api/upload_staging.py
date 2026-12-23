@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import os
 import re
 import shutil
 import stat
@@ -103,12 +104,26 @@ def sanitize_staged_filename(file_name: str, fallback: str = "document.md") -> s
     return cleaned[:120]
 
 
-def staged_upload_filename(file_name: str) -> str:
+def staged_upload_filename(file_name: str, *, limit: int = 96) -> str:
     # Keep the suffix used by the ingestion manifest even when the stem is empty or long.
     path = Path(file_name.strip())
     suffix = path.suffix
     stem = sanitize_staged_filename(path.stem, "document")
-    return stem[: 96 - len(suffix)].rstrip("._") + suffix
+    available = min(limit, 96) - len(suffix)
+    if available < 1:
+        raise ValueError("staging path too long for file extension")
+    # Truncation can turn an otherwise safe name into a reserved device name.
+    short = stem[:available].rstrip("._") or "x"
+    if PureWindowsPath(short).is_reserved():
+        short = ("_" + short)[:available]
+    return short + suffix
+
+
+def _filename_budget(*directories: Path) -> int:
+    # MAX_PATH includes the terminating NUL. Count UTF-16 code units and
+    # reserve the separator for both the temporary and published snapshots.
+    longest = max(len(str(d.absolute()).encode("utf-16-le")) // 2 for d in directories)
+    return 259 - longest - 1
 
 
 @contextmanager
@@ -134,7 +149,8 @@ def _stage_snapshot(stage_dir: Path) -> Iterator[Path]:
 
 def stage_single_file(stage_dir: Path, file_name: str, content: bytes) -> None:
     with _stage_snapshot(stage_dir) as staged:
-        (staged / staged_upload_filename(file_name)).write_bytes(content)
+        limit = _filename_budget(staged, stage_dir) if os.name == "nt" else 96
+        (staged / staged_upload_filename(file_name, limit=limit)).write_bytes(content)
 
 
 def _stage_zip_upload(

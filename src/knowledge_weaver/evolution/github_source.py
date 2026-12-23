@@ -10,10 +10,10 @@ import socket
 import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.request
-import uuid
 import zipfile
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -842,12 +842,10 @@ class GitHubRepoSyncer:
         if snapshot_dir.exists() and any(snapshot_dir.iterdir()):
             return snapshot_dir
 
-        nonce = uuid.uuid4().hex[:8]
-        tmp_dir = snapshots_root / f".tmp-{commit_sha}-{nonce}"
-        if tmp_dir.exists():
-            _rmtree_force(tmp_dir)
-        tmp_dir.mkdir(parents=True, exist_ok=True)
-        archive_file = snapshots_root / f".archive-{commit_sha}-{nonce}.zip"
+        # Only the published snapshot needs the SHA. Reserve a short, exclusive
+        # sibling for extraction so Windows has room for nested repository files.
+        tmp_dir = Path(tempfile.mkdtemp(prefix=".tmp-", dir=snapshots_root))
+        archive_file = tmp_dir.with_name(tmp_dir.name + ".zip")
         try:
             _run_git(
                 ["archive", "--format=zip", "-o", str(archive_file), commit_sha],
