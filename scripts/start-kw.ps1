@@ -14,6 +14,8 @@ param(
     [int]$UiPort = 8501,
     [int]$LocalChatPort = 56337,
     [ValidateRange(1, 65535)][int]$LocalEmbedPort = 18638,
+    [ValidateRange(0, 65535)][int]$PostgresPort = 0,
+    [ValidateRange(0, 65535)][int]$QdrantPort = 0,
     [string]$CorpusId = "",
     [string]$DatabaseName = "knowledgeweaver",
     [string]$DataDir = "",
@@ -229,17 +231,34 @@ if ($localEnvFile) {
     Write-Host "[KW] 已加载本地扩展配置: $localEnvFile"
 }
 
-# 3. 启动 Docker Desktop 与 KW 数据容器 (Postgres 55432 + Qdrant 56333)
+# 3. 启动 Docker Desktop 与 KW 数据容器 (默认 Postgres 55432 + Qdrant 56333，支持参数或环境变量覆盖)
+$effectivePgPort = if ($PostgresPort -gt 0) {
+    $PostgresPort
+} elseif ($env:KW_POSTGRES_PORT -match '^\d+$' -and [int]$env:KW_POSTGRES_PORT -ge 1 -and [int]$env:KW_POSTGRES_PORT -le 65535) {
+    [int]$env:KW_POSTGRES_PORT
+} else {
+    55432
+}
+$effectiveQdrantPort = if ($QdrantPort -gt 0) {
+    $QdrantPort
+} elseif ($env:KW_QDRANT_PORT -match '^\d+$' -and [int]$env:KW_QDRANT_PORT -ge 1 -and [int]$env:KW_QDRANT_PORT -le 65535) {
+    [int]$env:KW_QDRANT_PORT
+} else {
+    56333
+}
+$env:KW_POSTGRES_PORT = "$effectivePgPort"
+$env:KW_QDRANT_PORT = "$effectiveQdrantPort"
+
 Ensure-DockerReady -TimeoutSec $WaitTimeoutSeconds -SkipLaunch:$SkipDockerLaunch
 
-Write-Host "[KW] 正在启动 KW 数据容器 (postgres:55432, qdrant:56333)..." -ForegroundColor Cyan
+Write-Host "[KW] 正在启动 KW 数据容器 (postgres:$effectivePgPort, qdrant:$effectiveQdrantPort)..." -ForegroundColor Cyan
 & docker compose --env-file $composeEnvFile -f $ComposeFile up -d
 if ($LASTEXITCODE -ne 0) {
     throw "启动 KW Docker 容器失败，退出码: $LASTEXITCODE"
 }
 
 $deadline = (Get-Date).AddSeconds($WaitTimeoutSeconds)
-Write-Host "[KW] 等待 KW PostgreSQL (127.0.0.1:55432) 与 Qdrant (127.0.0.1:56333) 就绪..."
+Write-Host "[KW] 等待 KW PostgreSQL (127.0.0.1:$effectivePgPort) 与 Qdrant (127.0.0.1:$effectiveQdrantPort) 就绪..."
 $dbReady = $false
 $qdrantReady = $false
 while ((Get-Date) -lt $deadline) {
@@ -254,7 +273,7 @@ while ((Get-Date) -lt $deadline) {
         }
     }
     if (-not $qdrantReady) {
-        if (Test-TcpPort -Port 56333) { $qdrantReady = $true }
+        if (Test-TcpPort -Port $effectiveQdrantPort) { $qdrantReady = $true }
     }
     if ($dbReady -and $qdrantReady) { break }
     Start-Sleep -Seconds 2
@@ -273,8 +292,8 @@ foreach ($kv in $localEnv.GetEnumerator()) {
 
 $encodedPgPass = [System.Uri]::EscapeDataString($composeEnv["KW_POSTGRES_PASSWORD"])
 $env:PYTHONPATH = Join-Path $KwSourceDir "src"
-$env:KW_DATABASE_URL = "postgresql://kw:$encodedPgPass@127.0.0.1:55432/$DatabaseName"
-$env:KW_QDRANT_URL = "http://127.0.0.1:56333"
+$env:KW_DATABASE_URL = "postgresql://kw:$encodedPgPass@127.0.0.1:$effectivePgPort/$DatabaseName"
+$env:KW_QDRANT_URL = "http://127.0.0.1:$effectiveQdrantPort"
 $env:KW_QDRANT_API_KEY = $composeEnv["KW_QDRANT_API_KEY"]
 $env:KW_API_URL = "http://127.0.0.1:$ApiPort"
 if ($EmbeddingUrl) { $env:KW_EMBEDDING_BASE_URL = $EmbeddingUrl }
