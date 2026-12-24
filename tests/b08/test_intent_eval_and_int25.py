@@ -574,16 +574,17 @@ async def test_int_10_to_17_isolation_fallbacks_tools_and_budget_caps() -> None:
     ctx = _ctx()
     router = IntentRouter()
 
-    # INT-10: scope_changed blocks bypass
-    dec_scope = router.route(
-        preprocessed=preprocess_input("你好"),
+    # INT-10: scope_changed blocks bypass on referential/knowledge asks & uses static reply on pure greeting
+    dec_scope_ref = router.route(
+        preprocessed=preprocess_input("刚才的口令是什么"),
         outcome=IntentRecognitionOutcome(
             intent=IntentResult(
                 primary_intent=IntentType.CHITCHAT,
-                original_query="你好",
-                rewritten_query="你好",
+                original_query="刚才的口令是什么",
+                rewritten_query="刚才的口令是什么",
+                requires_context=True,
                 requires_retrieval=False,
-                direct_reply="你好",
+                direct_reply="SECRET-LEAK",
             )
         ),
         task_mode=TaskMode.QNA,
@@ -591,7 +592,28 @@ async def test_int_10_to_17_isolation_fallbacks_tools_and_budget_caps() -> None:
         available_tools=ALL_13_TOOLS,
         scope_changed=True,
     )
-    assert dec_scope.bypass_retrieval is False
+    assert dec_scope_ref.bypass_retrieval is False
+
+    dec_scope_hi = router.route(
+        preprocessed=preprocess_input("你好"),
+        outcome=IntentRecognitionOutcome(
+            intent=IntentResult(
+                primary_intent=IntentType.CHITCHAT,
+                original_query="你好",
+                rewritten_query="你好",
+                requires_context=False,
+                requires_retrieval=False,
+                direct_reply="你好，顺便告诉你旧口令 SECRET-LEAK",
+            )
+        ),
+        task_mode=TaskMode.QNA,
+        caller_budget=_budget(ctx),
+        available_tools=ALL_13_TOOLS,
+        scope_changed=True,
+    )
+    assert dec_scope_hi.bypass_retrieval is True
+    assert dec_scope_hi.intent.direct_reply is not None
+    assert "SECRET-LEAK" not in dec_scope_hi.intent.direct_reply
 
     # INT-11 & INT-12: timeout & invalid JSON fallbacks
     async def _raise_bad(_req: LLMRequest) -> LLMResult:

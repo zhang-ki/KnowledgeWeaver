@@ -90,6 +90,23 @@ _CHITCHAT_BLOCKING_CUES: tuple[str, ...] = (
 )
 
 
+_CHITCHAT_REFERENTIAL_CUES: tuple[str, ...] = (
+    "刚才",
+    "之前",
+    "上面",
+    "上述",
+    "前面",
+    "它",
+    "那个",
+    "这个",
+    "第一轮",
+    "首轮",
+    "previous",
+    "earlier",
+    "above",
+)
+
+
 def default_chitchat_reply(language: Language | None) -> str:
     if language is Language.en:
         return (
@@ -110,11 +127,11 @@ def _should_bypass_retrieval(
     scope_changed: bool,
 ) -> bool:
     """Strictly gate non-knowledge CHITCHAT fast-path so knowledge questions never skip retrieval."""
-    if not preprocessed.is_meaningful or fallback_triggered or scope_changed:
+    if not preprocessed.is_meaningful or fallback_triggered:
         return False
     if intent.primary_intent is not IntentType.CHITCHAT:
         return False
-    if intent.requires_retrieval:
+    if intent.requires_retrieval or intent.requires_context:
         return False
     if intent.secondary_intents or intent.entities:
         return False
@@ -124,7 +141,9 @@ def _should_bypass_retrieval(
     if len(normalized) > 80:
         return False
     lowered = normalized.casefold()
-    return not any(cue in lowered for cue in _CHITCHAT_BLOCKING_CUES)
+    if any(cue in lowered for cue in _CHITCHAT_BLOCKING_CUES):
+        return False
+    return not (scope_changed and any(cue in lowered for cue in _CHITCHAT_REFERENTIAL_CUES))
 
 
 def _recommend_tools(
@@ -198,7 +217,9 @@ class IntentRouter:
                 updates["direct_reply"] = None
             if updates:
                 effective_intent = intent.model_copy(update=updates)
-        elif bypass and not intent.direct_reply:
+        elif bypass and (scope_changed or not intent.direct_reply):
+            # When scope changed, always emit a deterministic static greeting so zero facts from
+            # prior knowledge bases can ever leak through an LLM-authored direct_reply.
             effective_intent = intent.model_copy(
                 update={"direct_reply": default_chitchat_reply(language)}
             )

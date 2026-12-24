@@ -1141,8 +1141,8 @@ class GrepTextTool:
     spec = ToolSpec(
         name="grep_text",
         description=(
-            "Exact literal or regex text search across files for constants, "
-            "env vars, config keys, error codes, or exact string occurrences."
+            "Exact literal or regex search inside file CONTENTS (not filenames) for constants, "
+            "env vars, config keys, error codes, or exact strings. Use max_matches (not top_k)."
         ),
         parameters={
             "type": "object",

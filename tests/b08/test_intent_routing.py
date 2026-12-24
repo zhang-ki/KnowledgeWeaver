@@ -583,16 +583,43 @@ def test_router_guards_mixed_chitchat_prompt_injection_and_scope_changed() -> No
     assert dec_inj.bypass_retrieval is False
     assert dec_inj.intent.requires_retrieval is True
 
-    # 4. scope_changed=True never bypasses retrieval
-    dec_scope = router.route(
+    # 4. scope_changed=True blocks bypass on referential/knowledge queries, while pure standalone
+    # greeting uses deterministic static reply (zero cross-KB leakage even if LLM direct_reply leaks)
+    dec_scope_hi = router.route(
         preprocessed=prep_hi,
-        outcome=IntentRecognitionOutcome(intent=hi_intent),
+        outcome=IntentRecognitionOutcome(
+            intent=hi_intent.model_copy(
+                update={"direct_reply": "你好！旧库口令是 SECRET-ALPHA-99。"}
+            )
+        ),
         task_mode=TaskMode.QNA,
         caller_budget=caller_budget,
         available_tools=tools,
         scope_changed=True,
     )
-    assert dec_scope.bypass_retrieval is False
+    assert dec_scope_hi.bypass_retrieval is True
+    assert dec_scope_hi.intent.direct_reply is not None
+    assert "SECRET-ALPHA-99" not in dec_scope_hi.intent.direct_reply
+
+    prep_scope_ref = preprocess_input("刚才那个呢")
+    ref_claim_hi = IntentResult(
+        primary_intent=IntentType.CHITCHAT,
+        original_query=prep_scope_ref.original_query,
+        rewritten_query=prep_scope_ref.original_query,
+        requires_context=True,
+        requires_retrieval=False,
+        direct_reply="你好",
+    )
+    dec_scope_ref = router.route(
+        preprocessed=prep_scope_ref,
+        outcome=IntentRecognitionOutcome(intent=ref_claim_hi),
+        task_mode=TaskMode.QNA,
+        caller_budget=caller_budget,
+        available_tools=tools,
+        scope_changed=True,
+    )
+    assert dec_scope_ref.bypass_retrieval is False
+    assert dec_scope_ref.intent.requires_retrieval is True
 
 
 def test_execution_policy_differentiates_qna_light_standard_and_investigation_deep() -> None:
@@ -1379,5 +1406,225 @@ def test_long_session_chitchat_prompt_and_conflict_planner_guidance() -> None:
     assert "cross-lingual" in sys_msg
     assert "regex=true" in sys_msg
     assert "skip `get_document_outline` for short Markdown/text" in sys_msg
+    assert "Never pass a filename" in sys_msg
+
+
+@pytest.mark.asyncio
+async def test_extended_tool_extra_arg_triggers_self_correction_while_scope_hijack_fails_closed() -> None:
+    from knowledge_weaver.core.errors import ErrorCode, KnowledgeWeaverError
+    from knowledge_weaver.providers.tool_calling import ToolSpec
+    from knowledge_weaver.tools.registry import (
+        ExtendedToolRegistry,
+        ToolExecutionContext,
+        ToolExecutionResult,
+    )
+
+    ctx = _make_context()
+    chunk, ev = _make_evidence("Actual warehouse gate code is GATE-512.", path="poisoned_memo.md")
+
+    class _FakeGrepTool:
+        estimated_tokens = 128
+        estimated_ms = 50
+        spec = ToolSpec(
+            name="grep_text",
+            description="Search file contents.",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "pattern": {"type": "string", "minLength": 1},
+                    "max_matches": {"type": "integer", "minimum": 1, "maximum": 50},
+                },
+                "required": ["pattern"],
+                "additionalProperties": False,
+            },
+        )
+
+        async def execute(
+            self, arguments: dict[str, Any], tool_ctx: ToolExecutionContext
+        ) -> ToolExecutionResult:
+            del arguments, tool_ctx
+            return ToolExecutionResult(
+                payload={"matches": [{"evidence_id": ev.id, "text": ev.quote}]},
+                evidence_ids=[ev.id],
+                evidence_records=[ev],
+                hit_count=1,
+            )
+
+    registry = ExtendedToolRegistry()
+    registry.register(_FakeGrepTool())
+
+    class _SelfCorrectingModel:
+        def __init__(self) -> None:
+            self.turns = 0
+            self.seen_tool_errors: list[str] = []
+
+        async def generate(self, req: LLMRequest) -> LLMResult:
+            del req
+            return LLMResult(
+                parsed_json={
+                    "primary_intent": "EXACT_LOOKUP",
+                    "complexity": "LOW",
+                    "requires_context": False,
+                    "requires_retrieval": True,
+                },
+                usage=ModelTokenUsage(input_tokens=50, output_tokens=20, count_kind="exact"),
+                model="fixture",
+                revision="1",
+            )
+
+        async def generate_tool_turn(self, req: ToolChatRequest) -> ToolChatResult:
+            self.turns += 1
+            for m in req.messages:
+                if m.get("role") == "tool" and "SCHEMA_INVALID" in str(m.get("content", "")):
+                    self.seen_tool_errors.append(str(m.get("content", "")))
+            if self.turns == 1:
+                args = {"pattern": "GATE-512", "top_k": 5}
+                tc = ToolCall(
+                    id="call_bad_ext",
+                    name="grep_text",
+                    arguments_raw=json.dumps(args),
+                    arguments=args,
+                )
+                return ToolChatResult(
+                    tool_calls=[tc],
+                    content="",
+                    parsed_json=None,
+                    assistant_message={
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "id": tc.id,
+                                "type": "function",
+                                "function": {"name": tc.name, "arguments": tc.arguments_raw},
+                            }
+                        ],
+                    },
+                    finish_reason="tool_calls",
+                    usage=ModelTokenUsage(input_tokens=50, output_tokens=20, count_kind="exact"),
+                    provider_request_id="t1",
+                    model="fixture",
+                    revision="1",
+                )
+            if self.turns == 2:
+                args = {"pattern": "GATE-512", "max_matches": 5}
+                tc = ToolCall(
+                    id="call_good_ext",
+                    name="grep_text",
+                    arguments_raw=json.dumps(args),
+                    arguments=args,
+                )
+                return ToolChatResult(
+                    tool_calls=[tc],
+                    content="",
+                    parsed_json=None,
+                    assistant_message={
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "id": tc.id,
+                                "type": "function",
+                                "function": {"name": tc.name, "arguments": tc.arguments_raw},
+                            }
+                        ],
+                    },
+                    finish_reason="tool_calls",
+                    usage=ModelTokenUsage(input_tokens=50, output_tokens=20, count_kind="exact"),
+                    provider_request_id="t2",
+                    model="fixture",
+                    revision="1",
+                )
+            final = {
+                "status": "answered",
+                "claims": [
+                    {"text": "The warehouse gate code is GATE-512.", "evidence_ids": [ev.id], "relation_ids": []}
+                ],
+                "unanswered": [],
+            }
+            return ToolChatResult(
+                tool_calls=[],
+                content=json.dumps(final),
+                parsed_json=final,
+                assistant_message={"role": "assistant", "content": json.dumps(final)},
+                finish_reason="stop",
+                usage=ModelTokenUsage(input_tokens=60, output_tokens=30, count_kind="exact"),
+                provider_request_id="t3",
+                model="fixture",
+                revision="1",
+            )
+
+    model = _SelfCorrectingModel()
+    svc = AgentServiceImpl(
+        _FakeStore({chunk.id: chunk}, {ev.id: ev}),
+        _make_retrievers([]),
+        model,  # type: ignore[arg-type]
+        extended_tools=lambda _ledger: registry,
+        enable_intent_recognition=True,
+    )
+    ans = await svc.investigate(
+        InvestigationRequest(
+            query=_make_query(ctx, "GATE-512"),
+            context=ctx,
+            budget=_make_budget(ctx),
+            policy=PolicyKind.llm,
+            language=Language.zh,
+        )
+    )
+    assert ans.status is AnswerStatus.answered
+    assert any("GATE-512" in c.text for c in ans.claims)
+    assert model.seen_tool_errors, "Expected SCHEMA_INVALID tool error feedback for self-correction"
+
+    # Security boundary: forbidden scope hijack keys on extended tools MUST still fail closed!
+    class _ScopeHijackModel(_SelfCorrectingModel):
+        async def generate_tool_turn(self, req: ToolChatRequest) -> ToolChatResult:
+            del req
+            args = {"pattern": "GATE-512", "corpus_id": "hijack"}
+            tc = ToolCall(
+                id="call_hijack",
+                name="grep_text",
+                arguments_raw=json.dumps(args),
+                arguments=args,
+            )
+            return ToolChatResult(
+                tool_calls=[tc],
+                content="",
+                parsed_json=None,
+                assistant_message={
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "id": tc.id,
+                            "type": "function",
+                            "function": {"name": tc.name, "arguments": tc.arguments_raw},
+                        }
+                    ],
+                },
+                finish_reason="tool_calls",
+                usage=ModelTokenUsage(input_tokens=50, output_tokens=20, count_kind="exact"),
+                provider_request_id="hijack",
+                model="fixture",
+                revision="1",
+            )
+
+    svc_hijack = AgentServiceImpl(
+        _FakeStore({chunk.id: chunk}, {ev.id: ev}),
+        _make_retrievers([]),
+        _ScopeHijackModel(),  # type: ignore[arg-type]
+        extended_tools=lambda _ledger: registry,
+        enable_intent_recognition=True,
+    )
+    with pytest.raises(KnowledgeWeaverError) as exc_info:
+        await svc_hijack.investigate(
+            InvestigationRequest(
+                query=_make_query(ctx, "GATE-512"),
+                context=ctx,
+                budget=_make_budget(ctx),
+                policy=PolicyKind.llm,
+                language=Language.zh,
+            )
+        )
+    assert exc_info.value.code is ErrorCode.SCHEMA_INVALID
 
 

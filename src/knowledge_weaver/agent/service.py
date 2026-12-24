@@ -196,6 +196,9 @@ _FATAL_TOOL_ERROR_CODES = frozenset(
         ErrorCode.GENERATION_CONFLICT,
     }
 )
+_FORBIDDEN_TOOL_SCOPE_KEYS = frozenset(
+    {"corpus_id", "generation_id", "source_ids", "allowed_source_ids"}
+)
 
 
 _CONFLICT_MARKER = re.compile(
@@ -682,7 +685,13 @@ def _build_initial_messages(
             "- Use `get_document_outline` then `read_context` (parent/surrounding/range) to "
             "inspect chapters, functions, or PDF page ranges.\n"
             "- Use `grep_text` for exact constants, env vars, config keys, or regex matches "
-            "(set `regex=true` when using `|` or regex syntax; supports optional `revision_id`).\n"
+            "(set `regex=true` when using `|` or regex syntax; use `max_matches`, not `top_k`; "
+            "supports optional `revision_id`). Never pass a filename (e.g. `foo.md`) as "
+            "`grep_text.pattern` — `grep_text` searches file CONTENTS; to read a named file, "
+            "call `list_sources` for its `source_id` then `read_context(mode='range', "
+            "source_id=..., line_start=1, line_end=80)` directly (skip `get_document_outline` "
+            "for short Markdown/text files) or call `grep_text` with `source_id` and a content "
+            "keyword.\n"
             "- For version history, multi-version trends, or cross-version impact/evolution: "
             "call `list_source_revisions` (supports `branch`, `commit_prefix`, `since`/`until`, "
             "`offset`/`limit`), then `diff_versions` (and `trace_call_graph` / `read_context` "
@@ -1462,6 +1471,7 @@ class AgentServiceImpl(AgentService):
         force_synthesis = False
         executed_calls: set[tuple[str, str]] = set()
         consecutive_zero_progress_turns = 0
+        schema_repair_attempts = 0
         token_calibration_ratio = 1.0
 
         if (deadline - datetime.now(UTC)).total_seconds() <= 0:
@@ -1629,26 +1639,44 @@ class AgentServiceImpl(AgentService):
                     )
                     break
 
-                validated_batch = [
-                    (
-                        tc,
-                        _validate_and_normalize_tool_call(
+                validated_batch: list[
+                    tuple[ToolCall, dict[str, Any] | None, KnowledgeWeaverError | None]
+                ] = []
+                for tc in turn_result.tool_calls:
+                    try:
+                        norm_args = _validate_and_normalize_tool_call(
                             tc,
                             tool_specs,
                             extended_tools=extended_registry,
                             request_id=request.context.request_id,
-                        ),
-                    )
-                    for tc in turn_result.tool_calls
-                ]
-                batch_keys = [
+                        )
+                        validated_batch.append((tc, norm_args, None))
+                    except KnowledgeWeaverError as exc:
+                        is_recoverable_ext_arg_err = (
+                            exc.code is ErrorCode.SCHEMA_INVALID
+                            and extended_registry is not None
+                            and tc.name in extended_registry
+                            and isinstance(tc.arguments, Mapping)
+                            and not (_FORBIDDEN_TOOL_SCOPE_KEYS & set(tc.arguments.keys()))
+                            and schema_repair_attempts < 2
+                            and snapshot.llm_calls < effective_budget.max_llm_calls
+                        )
+                        if not is_recoverable_ext_arg_err:
+                            raise
+                        validated_batch.append((tc, None, exc))
+
+                all_valid = all(err is None and args is not None for _, args, err in validated_batch)
+                batch_keys: list[tuple[str, str] | None] = [
                     (tc.name, json.dumps(norm_args, sort_keys=True, ensure_ascii=False))
-                    for tc, norm_args in validated_batch
+                    if norm_args is not None
+                    else None
+                    for tc, norm_args, _ in validated_batch
                 ]
                 if (
-                    (offered_evidence_ids or metadata_tools_succeeded)
+                    all_valid
+                    and (offered_evidence_ids or metadata_tools_succeeded)
                     and batch_keys
-                    and all(key in executed_calls for key in batch_keys)
+                    and all(key is not None and key in executed_calls for key in batch_keys)
                 ):
                     force_synthesis = True
                     stop_reason = StopReason.actions_exhausted
@@ -1660,10 +1688,53 @@ class AgentServiceImpl(AgentService):
                 turn_new_evidence = 0
                 turn_productive_hits = 0
                 diff_versions_in_batch = sum(
-                    1 for batch_tc, _ in validated_batch if batch_tc.name == "diff_versions"
+                    1
+                    for batch_tc, _, err in validated_batch
+                    if err is None and batch_tc.name == "diff_versions"
                 )
 
-                for (tc, norm_args), call_key in zip(validated_batch, batch_keys, strict=True):
+                for (tc, batch_norm_args, validation_err), call_key in zip(
+                    validated_batch, batch_keys, strict=True
+                ):
+                    if validation_err is not None or batch_norm_args is None or call_key is None:
+                        schema_repair_attempts += 1
+                        err_msg = (
+                            validation_err.envelope.message
+                            if validation_err is not None
+                            else f"invalid arguments for tool '{tc.name}'"
+                        )
+                        raw_arg_dict = (
+                            dict(tc.arguments) if isinstance(tc.arguments, Mapping) else {}
+                        )
+                        invalid_trace = _build_tool_trace_entry(
+                            step=steps,
+                            turn=turn_index,
+                            tools_registered=registered_tool_names,
+                            tool_choice=current_tool_choice,
+                            llm_turn=turn_wire_receipt,
+                            tc=tc,
+                            norm_args=raw_arg_dict,
+                            action={"tool": tc.name, "arguments": raw_arg_dict},
+                            usage=Usage(count_kind=CountKind.exact),
+                            hit_count=0,
+                            offered_evidence_ids=[],
+                            new_evidence_count=0,
+                            error_code=ErrorCode.SCHEMA_INVALID.value,
+                        )
+                        trace.append(invalid_trace)
+                        self._emit_trace(investigation_id, invalid_trace)
+                        messages.append(
+                            _tool_error_message(
+                                tc.id,
+                                tc.name,
+                                ErrorCode.SCHEMA_INVALID.value,
+                                f"{err_msg}. Retry with ONLY schema-allowed arguments for "
+                                f"'{tc.name}'.",
+                            )
+                        )
+                        tool_results_returned_count += 1
+                        continue
+                    norm_args = batch_norm_args
                     snapshot = await ledger.snapshot()
                     if (
                         budget_exhausted_in_turn
