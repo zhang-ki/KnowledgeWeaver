@@ -1628,3 +1628,145 @@ async def test_extended_tool_extra_arg_triggers_self_correction_while_scope_hija
     assert exc_info.value.code is ErrorCode.SCHEMA_INVALID
 
 
+def test_fact_qa_low_complexity_uses_standard_tier_for_cross_lingual_headroom() -> None:
+    ctx = _make_context()
+    generous = _make_budget(
+        ctx, max_steps=12, max_tool_calls=12, max_llm_calls=20, max_total_tokens=128_000
+    )
+    fact_low = IntentResult(
+        primary_intent=IntentType.FACT_QA,
+        original_query="刚才那份 reactor_spec.docx 的紧急代号是什么？",
+        rewritten_query="reactor_spec.docx 的紧急代号是什么？",
+        complexity=QueryComplexity.LOW,
+    )
+    policy = build_execution_policy(
+        intent=fact_low,
+        task_mode=TaskMode.QNA,
+        caller_budget=generous,
+        bypass_retrieval=False,
+        is_meaningful=True,
+    )
+    assert policy.tier is ExecutionTier.STANDARD
+    assert policy.max_tool_calls == 6
+    assert policy.max_steps == 6
+
+
+def test_python_signature_diff_and_line_evidence_prefers_full_signature_over_name_stub() -> None:
+    import hashlib
+
+    from knowledge_weaver.core.ids import new_id
+    from knowledge_weaver.evolution.diff_engine import (
+        _evidence_for_changed_lines,
+        _evidence_for_line,
+    )
+    from knowledge_weaver.models import (
+        Chunk,
+        ChunkSpan,
+        Document,
+        Evidence,
+        PythonLocator,
+    )
+    from knowledge_weaver.tools.discovery_and_reading import _best_evidence_for_line
+    from knowledge_weaver.tools.workspace_reader import DocumentBundle
+
+    src_text = (
+        "def token_validator(token: str, strict: bool = True) -> bool:\n"
+        "    return bool(token)\n\n"
+        "def verify_session(token: str, strict: bool = True) -> bool:\n"
+        "    return token_validator(token, strict=strict)\n"
+    )
+    doc = Document(
+        id=new_id(),
+        source_id=new_id(),
+        relative_path="service_alpha.py",
+        raw_hash="a" * 64,
+        normalized_text=src_text,
+        parser_fingerprint="python-v1",
+    )
+    full_quote = (
+        "def verify_session(token: str, strict: bool = True) -> bool:\n"
+        "    return token_validator(token, strict=strict)"
+    )
+    stub_quote = "def verify_session"
+    chunk_id = new_id()
+    chunk = Chunk(
+        id=chunk_id,
+        document_id=doc.id,
+        is_leaf=True,
+        text=full_quote,
+        text_hash=hashlib.sha256(full_quote.encode("utf-8")).hexdigest(),
+        structure_type="code",
+        chunker_fingerprint="v1",
+        spans=[
+            ChunkSpan(
+                document_start=src_text.index(full_quote),
+                document_end=src_text.index(full_quote) + len(full_quote),
+                chunk_start=0,
+                chunk_end=len(full_quote),
+                locator=PythonLocator(
+                    path="service_alpha.py",
+                    line_start=4,
+                    line_end=5,
+                ),
+            )
+        ],
+    )
+    prov_id = new_id()
+    stub_ev = Evidence(
+        id=new_id(),
+        chunk_id=chunk_id,
+        start=0,
+        end=len(stub_quote),
+        quote=stub_quote,
+        locator=PythonLocator(
+            path="service_alpha.py",
+            line_start=4,
+            line_end=4,
+        ),
+        provenance_id=prov_id,
+    )
+    full_ev = Evidence(
+        id=new_id(),
+        chunk_id=chunk_id,
+        start=0,
+        end=len(full_quote),
+        quote=full_quote,
+        locator=PythonLocator(
+            path="service_alpha.py",
+            line_start=4,
+            line_end=5,
+        ),
+        provenance_id=prov_id,
+    )
+    bundle = DocumentBundle(
+        source_id=doc.source_id,
+        source_name="service_alpha.py",
+        source_kind="python_repo",
+        revision_id=new_id(),
+        is_historical=False,
+        document=doc,
+        chunks=[chunk],
+        evidences=[stub_ev, full_ev],
+    )
+
+    ev_line = _evidence_for_line(bundle, 4)
+    ev_changed = _evidence_for_changed_lines(bundle, [4], 4)
+    ev_tool = _best_evidence_for_line(bundle, 4)
+    assert ev_line is not None and "strict: bool = True" in ev_line.quote
+    assert ev_changed is not None and "strict: bool = True" in ev_changed.quote
+    assert ev_tool is not None and "strict: bool = True" in ev_tool.quote
+
+    # Still gracefully falls back to the stub if no fuller evidence exists
+    stub_only = DocumentBundle(
+        source_id=doc.source_id,
+        source_name="service_alpha.py",
+        source_kind="python_repo",
+        revision_id=bundle.revision_id,
+        is_historical=False,
+        document=doc,
+        chunks=[chunk],
+        evidences=[stub_ev],
+    )
+    assert _evidence_for_line(stub_only, 4) == stub_ev
+    assert _best_evidence_for_line(stub_only, 4) == stub_ev
+

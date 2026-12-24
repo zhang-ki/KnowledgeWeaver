@@ -25,7 +25,6 @@ _LIGHT_CANDIDATE_INTENTS: frozenset[IntentType] = frozenset(
     {
         IntentType.SOURCE_DISCOVERY,
         IntentType.EXACT_LOOKUP,
-        IntentType.FACT_QA,
     }
 )
 _DEEP_INTENTS: frozenset[IntentType] = frozenset(

@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import asyncio
 import difflib
+import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import PurePosixPath
@@ -209,21 +210,37 @@ def analyze_python_file(relative_path: str, source_text: str) -> AstFileAnalysis
     return AstFileAnalysis(module_name=module, symbols=symbols, imports=imports, calls=calls)
 
 
+_TRUNCATED_PY_HEADER_RE = re.compile(
+    r"^\s*(?:async\s+)?(?:def|class)\s+[A-Za-z_][A-Za-z0-9_]*\s*$"
+)
+
+
+def _line_evidence_rank(ev: Evidence) -> tuple[int, int, int]:
+    loc = ev.locator
+    span = loc.line_end - loc.line_start + 1 if isinstance(loc, (PythonLocator, MarkdownLocator)) else 10**6
+    is_stub = (
+        1
+        if isinstance(loc, PythonLocator) and bool(_TRUNCATED_PY_HEADER_RE.match(ev.quote))
+        else 0
+    )
+    return (is_stub, span, -len(ev.quote))
+
+
 def _evidence_for_line(bundle: DocumentBundle | None, line_no: int | None) -> Evidence | None:
     if bundle is None or not bundle.evidences:
         return None
     if line_no is None:
         return bundle.evidences[0]
-    best: tuple[int, Evidence] | None = None
+    best: tuple[tuple[int, int, int], Evidence] | None = None
     for ev in bundle.evidences:
         loc = ev.locator
         if (
             isinstance(loc, (PythonLocator, MarkdownLocator))
             and loc.line_start <= line_no <= loc.line_end
         ):
-            span = loc.line_end - loc.line_start + 1
-            if best is None or span < best[0]:
-                best = (span, ev)
+            rank = _line_evidence_rank(ev)
+            if best is None or rank < best[0]:
+                best = (rank, ev)
     return best[1] if best is not None else bundle.evidences[0]
 
 
@@ -236,16 +253,16 @@ def _evidence_for_changed_lines(
     if bundle is None or not bundle.evidences:
         return None
     for line_no in changed_lines:
-        best: tuple[int, Evidence] | None = None
+        best: tuple[tuple[int, int, int], Evidence] | None = None
         for ev in bundle.evidences:
             loc = ev.locator
             if (
                 isinstance(loc, (PythonLocator, MarkdownLocator))
                 and loc.line_start <= line_no <= loc.line_end
             ):
-                span = loc.line_end - loc.line_start + 1
-                if best is None or span < best[0]:
-                    best = (span, ev)
+                rank = _line_evidence_rank(ev)
+                if best is None or rank < best[0]:
+                    best = (rank, ev)
         if best is not None:
             return best[1]
     return _evidence_for_line(bundle, fallback_line)

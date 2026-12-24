@@ -79,8 +79,13 @@ def _evidence_for_chunk(bundle: DocumentBundle, chunk_id: str) -> Evidence | Non
     return max(matching, key=lambda ev: len(ev.quote))
 
 
+_TRUNCATED_PY_HEADER_RE = re.compile(
+    r"^\s*(?:async\s+)?(?:def|class)\s+[A-Za-z_][A-Za-z0-9_]*\s*$"
+)
+
+
 def _best_evidence_for_line(bundle: DocumentBundle, line_no: int) -> Evidence | None:
-    candidates: list[tuple[int, int, Evidence]] = []
+    candidates: list[tuple[int, int, int, Evidence]] = []
     for ev in bundle.evidences:
         loc = ev.locator
         if (
@@ -88,10 +93,16 @@ def _best_evidence_for_line(bundle: DocumentBundle, line_no: int) -> Evidence | 
             and loc.line_start <= line_no <= loc.line_end
         ):
             span_len = max(1, loc.line_end - loc.line_start + 1)
-            candidates.append((span_len, -len(ev.quote), ev))
+            is_stub = (
+                1
+                if isinstance(loc, PythonLocator)
+                and bool(_TRUNCATED_PY_HEADER_RE.match(ev.quote))
+                else 0
+            )
+            candidates.append((is_stub, span_len, -len(ev.quote), ev))
     if candidates:
-        candidates.sort(key=lambda item: (item[0], item[1]))
-        return candidates[0][2]
+        candidates.sort(key=lambda item: (item[0], item[1], item[2]))
+        return candidates[0][3]
     # Fallback: locate via chunk document span offsets.
     doc_text = bundle.document.normalized_text
     for chunk in bundle.chunks:
