@@ -10,7 +10,7 @@ from knowledge_weaver.models import Language, StopReason
 from knowledge_weaver.providers.tool_calling import ToolChatRequest, estimate_tool_request_tokens
 
 SynthesisMode = Literal[
-    "default", "format_repair", "citation_repair", "diff_recheck", "conflict_recheck"
+    "default", "format_repair", "citation_repair", "diff_recheck", "conflict_recheck", "fact_recheck"
 ]
 
 CONFLICT_INSTRUCTION = (
@@ -282,6 +282,14 @@ def _build_synthesis_instruction(
             "effective dates, units, and applicability before deciding. " + CONFLICT_INSTRUCTION
             + " Cite only verified evidence IDs. If compatible, return answered with citations. "
             "If either position cannot be verified, return insufficient with no claims."
+        )
+    elif repair_mode == "fact_recheck":
+        base = (
+            "Recheck the specific requested fact in verified_evidence_catalog. "
+            "Use the topic to resolve a follow-up, never a value from memory. "
+            "For a question about additional actions inspect every clause of the same "
+            "instruction. Cite exact evidence_id values only. If the subject, condition "
+            "or requested fact is not explicit, return insufficient. Do not guess."
         )
     elif repair_mode == "diff_recheck":
         base = (

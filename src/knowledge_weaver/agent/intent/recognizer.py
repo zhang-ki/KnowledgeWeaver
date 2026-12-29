@@ -18,7 +18,7 @@ from knowledge_weaver.core.errors import (
     KnowledgeWeaverError,
     ProviderUnavailable,
 )
-from knowledge_weaver.models import Language, LLMRequest, LLMResult
+from knowledge_weaver.models import CountKind, Language, LLMRequest, LLMResult, ModelTokenUsage
 from knowledge_weaver.providers._common import StructuredResponseInvalid
 
 from .models import (
@@ -49,6 +49,7 @@ _JSON_FENCE_RE = re.compile(r"^\s*```(?:json)?\s*(.*?)\s*```\s*$", re.DOTALL | r
 class IntentRecognizerConfig:
     timeout_seconds: float = 8.0
     max_output_tokens: int = 384
+    on_demand: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -60,7 +61,18 @@ class IntentRecognitionOutcome:
     elapsed_ms: int = 0
     input_tokens: int = 0
     output_tokens: int = 0
+    usage_reported: bool = False
     model: str | None = None
+
+
+def _is_usage_reported(usage: ModelTokenUsage | None) -> bool:
+    if usage is None:
+        return False
+    return (
+        usage.count_kind is not CountKind.unavailable
+        or usage.input_tokens > 0
+        or usage.output_tokens > 0
+    )
 
 
 def build_fallback_intent(
@@ -158,7 +170,7 @@ def parse_intent_payload(
         if len(secondary_intents) >= MAX_SECONDARY_INTENTS:
             break
 
-    raw_complexity = data.get("complexity", QueryComplexity.MEDIUM.value)
+    raw_complexity = data.get("complexity")
     if not isinstance(raw_complexity, str):
         raise TypeError("complexity must be a string")
     complexity = QueryComplexity(raw_complexity.strip().upper())
@@ -197,8 +209,13 @@ def parse_intent_payload(
         ]
     )
 
-    requires_context = bool(data.get("requires_context", False))
-    requires_retrieval = bool(data.get("requires_retrieval", True))
+    requires_context = data.get("requires_context", False)
+    requires_retrieval = data.get(
+        "requires_retrieval",
+        primary_intent is not IntentType.CHITCHAT,
+    )
+    if not isinstance(requires_context, bool) or not isinstance(requires_retrieval, bool):
+        raise TypeError("intent flags must be booleans")
     direct_reply = data.get("direct_reply")
     if not isinstance(direct_reply, str):
         direct_reply = None
@@ -278,6 +295,7 @@ class LLMIntentRecognizer:
             timeout_seconds=timeout,
         )
 
+        llm_result: LLMResult | None = None
         started = time.monotonic()
         try:
             async with asyncio.timeout(timeout):
@@ -292,6 +310,7 @@ class LLMIntentRecognizer:
                     elapsed_ms=elapsed_ms,
                     input_tokens=llm_result.usage.input_tokens,
                     output_tokens=llm_result.usage.output_tokens,
+                    usage_reported=_is_usage_reported(llm_result.usage),
                     model=llm_result.model,
                 )
             intent, rejected_tools = parse_intent_payload(
@@ -307,55 +326,30 @@ class LLMIntentRecognizer:
                 elapsed_ms=elapsed_ms,
                 input_tokens=llm_result.usage.input_tokens,
                 output_tokens=llm_result.usage.output_tokens,
+                usage_reported=_is_usage_reported(llm_result.usage),
                 model=llm_result.model,
             )
         except asyncio.CancelledError:
             raise
         except (TimeoutError, DeadlineExceeded):
-            elapsed_ms = max(0, int((time.monotonic() - started) * 1000))
-            return IntentRecognitionOutcome(
-                intent=build_fallback_intent(preprocessed, has_conversation_memory=has_memory),
-                fallback_triggered=True,
-                fallback_reason="timeout",
-                elapsed_ms=elapsed_ms,
-            )
+            reason = "timeout"
         except BudgetExceeded:
-            elapsed_ms = max(0, int((time.monotonic() - started) * 1000))
-            return IntentRecognitionOutcome(
-                intent=build_fallback_intent(preprocessed, has_conversation_memory=has_memory),
-                fallback_triggered=True,
-                fallback_reason="budget_exceeded",
-                elapsed_ms=elapsed_ms,
-            )
+            reason = "budget_exceeded"
         except (StructuredResponseInvalid, json.JSONDecodeError):
-            elapsed_ms = max(0, int((time.monotonic() - started) * 1000))
-            return IntentRecognitionOutcome(
-                intent=build_fallback_intent(preprocessed, has_conversation_memory=has_memory),
-                fallback_triggered=True,
-                fallback_reason="invalid_json",
-                elapsed_ms=elapsed_ms,
-            )
+            reason = "invalid_json"
         except ProviderUnavailable as exc:
-            elapsed_ms = max(0, int((time.monotonic() - started) * 1000))
-            return IntentRecognitionOutcome(
-                intent=build_fallback_intent(preprocessed, has_conversation_memory=has_memory),
-                fallback_triggered=True,
-                fallback_reason=f"provider_unavailable:{exc.category}",
-                elapsed_ms=elapsed_ms,
-            )
+            reason = f"provider_unavailable:{exc.category}"
         except (ValidationError, ValueError, TypeError, KeyError, KnowledgeWeaverError) as exc:
-            elapsed_ms = max(0, int((time.monotonic() - started) * 1000))
-            return IntentRecognitionOutcome(
-                intent=build_fallback_intent(preprocessed, has_conversation_memory=has_memory),
-                fallback_triggered=True,
-                fallback_reason=f"invalid_output:{type(exc).__name__}",
-                elapsed_ms=elapsed_ms,
-            )
+            reason = f"invalid_output:{type(exc).__name__}"
         except Exception as exc:  # noqa: BLE001
-            elapsed_ms = max(0, int((time.monotonic() - started) * 1000))
-            return IntentRecognitionOutcome(
-                intent=build_fallback_intent(preprocessed, has_conversation_memory=has_memory),
-                fallback_triggered=True,
-                fallback_reason=f"unexpected_error:{type(exc).__name__}",
-                elapsed_ms=elapsed_ms,
-            )
+            reason = f"unexpected_error:{type(exc).__name__}"
+        return IntentRecognitionOutcome(
+            intent=build_fallback_intent(preprocessed, has_conversation_memory=has_memory),
+            fallback_triggered=True,
+            fallback_reason=reason,
+            elapsed_ms=max(0, int((time.monotonic() - started) * 1000)),
+            input_tokens=llm_result.usage.input_tokens if llm_result else 0,
+            output_tokens=llm_result.usage.output_tokens if llm_result else 0,
+            usage_reported=_is_usage_reported(llm_result.usage) if llm_result else False,
+            model=llm_result.model if llm_result else None,
+        )

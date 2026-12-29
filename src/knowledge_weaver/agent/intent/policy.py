@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 
 from knowledge_weaver.models import Budget
@@ -14,6 +15,7 @@ from .models import (
     QueryComplexity,
     TaskMode,
 )
+from .preprocessor import preprocess_input
 
 # Hard system ceilings: neither the LLM nor dynamic policy may exceed these bounds.
 SYSTEM_MAX_STEPS = 12
@@ -103,6 +105,12 @@ def default_budget_limits_for_mode(task_mode: TaskMode) -> dict[str, int]:
     }
 
 
+_PAGE_OR_FILE_LOOKUP_RE = re.compile(
+    r"第\s*\d+\s*页|\bpage\s*\d+\b|\.(?:pdf|docx|md|markdown|txt|html?|zip)\b",
+    re.IGNORECASE,
+)
+
+
 def select_execution_tier(
     *,
     intent: IntentResult,
@@ -128,12 +136,21 @@ def select_execution_tier(
             return ExecutionTier.STANDARD
         return ExecutionTier.DEEP
 
-    # QNA mode: lightweight for simple single-intent lookup/fact, standard for multi-step QA.
+    # QNA mode: keep pure catalog discovery or explicit literal lookup in LIGHT (3 calls),
+    # while named-file/page lookups or entity-less lookups get STANDARD (6 calls) headroom
+    # for source resolution and cross-lingual fallback without raising global ceilings.
     if (
         intent.complexity is QueryComplexity.LOW
         and not has_compound
         and intent.primary_intent in _LIGHT_CANDIDATE_INTENTS
     ):
+        if intent.primary_intent is IntentType.EXACT_LOOKUP:
+            combined_q = f"{intent.original_query} {intent.rewritten_query}"
+            has_explicit_literal = bool(
+                intent.entities or preprocess_input(combined_q).preserved_tokens
+            )
+            if _PAGE_OR_FILE_LOOKUP_RE.search(combined_q) or not has_explicit_literal:
+                return ExecutionTier.STANDARD
         return ExecutionTier.LIGHT
     return ExecutionTier.STANDARD
 

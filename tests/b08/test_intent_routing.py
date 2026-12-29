@@ -734,7 +734,8 @@ def test_router_merges_multi_intent_candidate_tools() -> None:
 
 
 @pytest.mark.asyncio
-async def test_agent_pure_chitchat_returns_answered_without_retrieval_or_citations() -> None:
+@pytest.mark.parametrize("on_demand", [True, False])
+async def test_agent_pure_chitchat_returns_answered_without_retrieval_or_citations(on_demand: bool) -> None:
     ctx = _make_context()
     chunk, ev = _make_evidence("Secret doc value: 42.")
     hits = [
@@ -758,6 +759,7 @@ async def test_agent_pure_chitchat_returns_answered_without_retrieval_or_citatio
         _FakeStore({chunk.id: chunk}, {ev.id: ev}),
         retrievers,
         provider,
+        intent_recognizer_config=IntentRecognizerConfig(on_demand=on_demand),
         enable_intent_recognition=True,
     )
     answer = await service.investigate(
@@ -772,8 +774,8 @@ async def test_agent_pure_chitchat_returns_answered_without_retrieval_or_citatio
     assert answer.status is AnswerStatus.answered
     assert len(answer.claims) == 1
     assert answer.claims[0].evidence_ids == []
-    assert "知识库助手" in answer.claims[0].text
-    assert len(provider.generate_requests) == 1
+    assert ("KnowledgeWeaver" if on_demand else "知识库助手") in answer.claims[0].text
+    assert len(provider.generate_requests) == int(not on_demand)
     assert len(provider.tool_requests) == 0
     assert all(len(r.calls) == 0 for r in retrievers.values())
 
@@ -872,6 +874,13 @@ async def test_agent_numeric_followup_404_and_independent_question_memory_gating
     trace_num = service_num.get_trace(ans_num.investigation_id)
     intent_trace = next(e for e in trace_num if e.get("stage") == "intent_recognition")["intent"]
     assert intent_trace["actual_tools"] == ["bm25"]
+    info = next(e["routing_diagnostics"] for e in trace_num if "routing_diagnostics" in e)
+    assert info["recognized_intent"] == "FACT_QA"
+    assert info["gate_reason"] == "retrieval_requested"
+    first = next(e["llm_turn"] for e in trace_num if e.get("llm_turn"))
+    assert first["tools_offered"] == ["bm25", "dense"]
+    assert set(first["tools_suggested"]) <= set(first["tools_offered"])
+    assert set(first["tools_offered"]) < set(first["tools_registered"])
 
     # Case 2: Independent question "DHCP 是什么" after BGP -> memory stripped from Planner (INT-09)
     chunk_dhcp, ev_dhcp = _make_evidence("DHCP dynamically assigns IP addresses to hosts.")
@@ -1770,3 +1779,872 @@ def test_python_signature_diff_and_line_evidence_prefers_full_signature_over_nam
     assert _evidence_for_line(stub_only, 4) == stub_ev
     assert _best_evidence_for_line(stub_only, 4) == stub_ev
 
+
+
+@pytest.mark.parametrize(
+    ("kind", "expected"),
+    [
+        (IntentType.FACT_QA, ["bm25", "dense", "read_context"]),
+        (IntentType.CODE_UNDERSTANDING, ["bm25", "dense", "read_context", "symbol"]),
+        (IntentType.CONFLICT_ANALYSIS, ["bm25", "dense", "read_context", "list_sources"]),
+        (IntentType.UNKNOWN, ["bm25", "dense", "read_context", "symbol", "list_sources"]),
+    ],
+)
+def test_planner_catalog_is_scoped_and_reversible(kind: IntentType, expected: list[str]) -> None:
+    from knowledge_weaver.agent.intent.router import planner_tool_names
+
+    available = ["bm25", "dense", "read_context", "symbol", "list_sources"]
+    prep = preprocess_input("What does pricing do?")
+    intent = IntentResult(
+        primary_intent=kind, original_query=prep.original_query, rewritten_query=prep.original_query
+    )
+    route = IntentRouter().route(
+        preprocessed=prep,
+        outcome=IntentRecognitionOutcome(intent=intent),
+        task_mode=TaskMode.QNA,
+        caller_budget=_make_budget(_make_context()),
+        available_tools=available,
+    )
+    assert planner_tool_names(route, available) == expected
+    assert planner_tool_names(route, ["dense"]) == ["dense"]
+    assert planner_tool_names(None, available) == available
+    fallback = route.model_copy(update={"fallback_triggered": True})
+    assert planner_tool_names(fallback, available) == available
+    explicit = route.model_copy(
+        update={"intent": intent.model_copy(update={"original_query": "use list_sources"})}
+    )
+    assert "list_sources" in planner_tool_names(explicit, available)
+
+def test_i01_optional_requires_retrieval_contract_for_chitchat_and_non_chitchat() -> None:
+    from knowledge_weaver.agent.intent.prompts import INTENT_RESPONSE_SCHEMA
+    from knowledge_weaver.agent.intent.recognizer import parse_intent_payload
+    from knowledge_weaver.providers._common import validate_json_response
+
+    # Omitting optional requires_retrieval on CHITCHAT matches explicit false on standalone greetings
+    chitchat_omitted = validate_json_response(
+        {"primary_intent": "CHITCHAT", "complexity": "LOW", "direct_reply": "你好！"},
+        INTENT_RESPONSE_SCHEMA,
+    )
+    chitchat_explicit = validate_json_response(
+        {
+            "primary_intent": "CHITCHAT",
+            "complexity": "LOW",
+            "requires_retrieval": False,
+            "direct_reply": "你好！",
+        },
+        INTENT_RESPONSE_SCHEMA,
+    )
+    prep_hi = preprocess_input("你好")
+    intent_omitted, _ = parse_intent_payload(chitchat_omitted, preprocessed=prep_hi)
+    intent_explicit, _ = parse_intent_payload(chitchat_explicit, preprocessed=prep_hi)
+    assert intent_omitted.requires_retrieval is False
+    assert intent_explicit.requires_retrieval is False
+
+    budget = _make_budget(_make_context())
+    dec_omitted = IntentRouter().route(
+        preprocessed=prep_hi,
+        outcome=IntentRecognitionOutcome(intent=intent_omitted),
+        task_mode=TaskMode.QNA,
+        caller_budget=budget,
+        available_tools=["bm25", "dense"],
+    )
+    dec_explicit = IntentRouter().route(
+        preprocessed=prep_hi,
+        outcome=IntentRecognitionOutcome(intent=intent_explicit),
+        task_mode=TaskMode.QNA,
+        caller_budget=budget,
+        available_tools=["bm25", "dense"],
+    )
+    assert dec_omitted.bypass_retrieval is True
+    assert dec_explicit.bypass_retrieval is True
+
+    # Non-CHITCHAT omitting requires_retrieval ALWAYS defaults to True
+    fact_omitted = validate_json_response(
+        {"primary_intent": "FACT_QA", "complexity": "LOW"},
+        INTENT_RESPONSE_SCHEMA,
+    )
+    intent_fact, _ = parse_intent_payload(fact_omitted, preprocessed=preprocess_input("status code?"))
+    assert intent_fact.requires_retrieval is True and intent_fact.requires_context is False
+
+    # Even if CHITCHAT omits requires_retrieval on a factual query, IntentRouter enforces retrieval
+    prep_q = preprocess_input("status code?")
+    intent_bad_chat, _ = parse_intent_payload(chitchat_omitted, preprocessed=prep_q)
+    dec_guarded = IntentRouter().route(
+        preprocessed=prep_q,
+        outcome=IntentRecognitionOutcome(intent=intent_bad_chat),
+        task_mode=TaskMode.QNA,
+        caller_budget=budget,
+        available_tools=["bm25", "dense"],
+    )
+    assert dec_guarded.bypass_retrieval is False
+    assert dec_guarded.intent.requires_retrieval is True
+    assert dec_guarded.intent.primary_intent is IntentType.FACT_QA
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("patch", [
+    {"requires_context": "false"}, {"requires_retrieval": None},
+    {"requires_retrieval": 0}, {"primary_intent": "BOGUS"}, {"complexity": None},
+])
+async def test_i02_invalid_wire_flags_keep_usage_and_distinguish_usage_reported(
+    patch: dict[str, Any],
+) -> None:
+    from knowledge_weaver.agent.intent.recognizer import LLMIntentRecognizer
+
+    async def invoke(_: LLMRequest) -> LLMResult:
+        payload = {"primary_intent": "CHITCHAT", "complexity": "LOW", **patch}
+        if patch == {"complexity": None}:
+            del payload["complexity"]
+        return LLMResult(
+            parsed_json=payload, model="unit", revision="1",
+            usage=ModelTokenUsage(input_tokens=60, output_tokens=30, count_kind="exact"),
+        )
+
+    outcome = await LLMIntentRecognizer(invoke).recognize(
+        preprocessed=preprocess_input("How many files?"), task_mode=TaskMode.QNA,
+        available_tools=["bm25"],
+    )
+    assert outcome.fallback_triggered and outcome.intent.requires_retrieval
+    assert outcome.usage_reported is True
+    assert (outcome.input_tokens, outcome.output_tokens, outcome.model) == (60, 30, "unit")
+
+
+@pytest.mark.asyncio
+async def test_i02_usage_reported_distinguishes_zero_exact_usage_from_unreported_timeout() -> None:
+    from knowledge_weaver.agent.intent.recognizer import LLMIntentRecognizer
+
+    async def invoke_zero_exact(_: LLMRequest) -> LLMResult:
+        return LLMResult(
+            parsed_json={"primary_intent": "FACT_QA", "complexity": "LOW"},
+            model="unit-zero",
+            revision="1",
+            usage=ModelTokenUsage(input_tokens=0, output_tokens=0, count_kind="exact"),
+        )
+
+    async def invoke_timeout(_: LLMRequest) -> LLMResult:
+        raise TimeoutError("timed out")
+
+    ok_zero = await LLMIntentRecognizer(invoke_zero_exact).recognize(
+        preprocessed=preprocess_input("What is the policy?"),
+        task_mode=TaskMode.QNA,
+        available_tools=["bm25"],
+    )
+    assert ok_zero.fallback_triggered is False
+    assert ok_zero.usage_reported is True
+    assert (ok_zero.input_tokens, ok_zero.output_tokens) == (0, 0)
+
+    timed_out = await LLMIntentRecognizer(invoke_timeout).recognize(
+        preprocessed=preprocess_input("What is the policy?"),
+        task_mode=TaskMode.QNA,
+        available_tools=["bm25"],
+    )
+    assert timed_out.fallback_triggered is True
+    assert timed_out.usage_reported is False
+    assert (timed_out.input_tokens, timed_out.output_tokens) == (0, 0)
+
+
+def test_t01_t02_no_single_tool_turn1_whitelist_and_suggested_subset_of_offered() -> None:
+    from knowledge_weaver.agent.intent.prompts import build_planner_intent_guidance
+    from knowledge_weaver.agent.intent.router import first_search_tools, planner_tool_names
+
+    available = ["bm25", "dense", "grep_text", "list_sources", "read_context", "symbol"]
+    cases = [
+        ("Read guide.pdf page 2", IntentType.FACT_QA, QueryComplexity.LOW, {"list_sources", "read_context", "bm25", "dense"}),
+        ("安全泄压阀的阈值是多少？", IntentType.FACT_QA, QueryComplexity.LOW, {"bm25", "dense", "read_context"}),
+        ("如何实现梯度缩放？", IntentType.CODE_UNDERSTANDING, QueryComplexity.MEDIUM, {"symbol", "bm25", "dense", "read_context"}),
+        ("两份政策是否冲突？", IntentType.CONFLICT_ANALYSIS, QueryComplexity.HIGH, {"list_sources", "bm25", "dense", "read_context", "grep_text"}),
+    ]
+    for text, kind, comp, expected_set in cases:
+        route = IntentRouter().route(
+            preprocessed=preprocess_input(text),
+            outcome=IntentRecognitionOutcome(
+                intent=IntentResult(
+                    original_query=text,
+                    rewritten_query=text,
+                    primary_intent=kind,
+                    complexity=comp,
+                )
+            ),
+            task_mode=TaskMode.QNA,
+            caller_budget=_make_budget(_make_context()),
+            available_tools=available,
+        )
+        focused = planner_tool_names(route, available)
+        turn1 = first_search_tools(route, focused)
+        assert turn1 == focused
+        assert set(turn1) == expected_set
+        guidance = build_planner_intent_guidance(route, offered_tools=turn1)
+        suggested = set(guidance.get("suggested_tools", []))
+        assert suggested <= set(turn1) <= set(available)
+
+
+@pytest.mark.asyncio
+async def test_t03_t04_t05_dynamic_prompt_refreshes_extended_rules_on_expansion_and_emits_telemetry() -> None:
+    from knowledge_weaver.tools.registry import ExtendedToolRegistry, ToolExecutionResult
+
+    ctx = _make_context()
+    chunk, ev = _make_evidence("Emergency valve pressure threshold is 47 kPa.", path="docs/sop.md")
+    store = _FakeStore({chunk.id: chunk}, {ev.id: ev})
+
+    # Turn 1 bm25 returns 0 hits -> triggers catalog expansion to full registered tools on Turn 2
+    # Turn 2 model uses grep_text -> receives exact evidence AND verifies Turn 2 system prompt has
+    # full grep_text rules (max_matches, never pass filename) while Turn 1 did not!
+    class _ExpandingToolsModel:
+        def __init__(self) -> None:
+            self.tool_requests: list[ToolChatRequest] = []
+
+        async def generate(self, request: LLMRequest) -> LLMResult:
+            del request
+            return LLMResult(
+                parsed_json={
+                    "primary_intent": "FACT_QA",
+                    "complexity": "LOW",
+                    "requires_retrieval": True,
+                },
+                model="test-intent",
+                revision="1",
+                usage=ModelTokenUsage(input_tokens=40, output_tokens=15, count_kind="exact"),
+            )
+
+        async def generate_tool_turn(self, request: ToolChatRequest) -> ToolChatResult:
+            self.tool_requests.append(request)
+            idx = len(self.tool_requests)
+            usage = ModelTokenUsage(input_tokens=100, output_tokens=30, count_kind="exact")
+            if idx == 1:
+                tc = ToolCall(
+                    id="tc-1",
+                    name="bm25",
+                    arguments_raw='{"query":"valve"}',
+                    arguments={"query": "valve"},
+                )
+                return ToolChatResult(
+                    tool_calls=[tc],
+                    content=None,
+                    parsed_json=None,
+                    assistant_message={
+                        "role": "assistant",
+                        "content": None,
+                        "tool_calls": [
+                            {
+                                "id": tc.id,
+                                "type": "function",
+                                "function": {"name": tc.name, "arguments": tc.arguments_raw},
+                            }
+                        ],
+                    },
+                    finish_reason="tool_calls",
+                    usage=usage,
+                    provider_request_id=None,
+                    model="test-agent",
+                    revision="1",
+                )
+            if idx == 2:
+                tc = ToolCall(
+                    id="tc-2",
+                    name="grep_text",
+                    arguments_raw='{"pattern":"47 kPa","max_matches":5}',
+                    arguments={"pattern": "47 kPa", "max_matches": 5},
+                )
+                return ToolChatResult(
+                    tool_calls=[tc],
+                    content=None,
+                    parsed_json=None,
+                    assistant_message={
+                        "role": "assistant",
+                        "content": None,
+                        "tool_calls": [
+                            {
+                                "id": tc.id,
+                                "type": "function",
+                                "function": {"name": tc.name, "arguments": tc.arguments_raw},
+                            }
+                        ],
+                    },
+                    finish_reason="tool_calls",
+                    usage=usage,
+                    provider_request_id=None,
+                    model="test-agent",
+                    revision="1",
+                )
+            final = {
+                "status": "answered",
+                "claims": [{"text": "Threshold is 47 kPa.", "evidence_ids": [ev.id], "relation_ids": []}],
+                "unanswered": [],
+            }
+            return ToolChatResult(
+                tool_calls=[],
+                content=json.dumps(final),
+                parsed_json=final,
+                assistant_message={"role": "assistant", "content": json.dumps(final)},
+                finish_reason="stop",
+                usage=usage,
+                provider_request_id=None,
+                model="test-agent",
+                revision="1",
+            )
+
+    from knowledge_weaver.providers.tool_calling import ToolSpec
+
+    class _StubGrepHandler:
+        estimated_tokens = 80
+        estimated_ms = 20
+        spec = ToolSpec(
+            name="grep_text",
+            description="grep",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "pattern": {"type": "string"},
+                    "max_matches": {"type": "integer"},
+                },
+                "required": ["pattern"],
+                "additionalProperties": False,
+            },
+        )
+
+        async def execute(self, args: dict[str, Any], exec_ctx: Any) -> ToolExecutionResult:
+            del args, exec_ctx
+            return ToolExecutionResult(
+                payload={"matches": [{"evidence_id": ev.id, "text": ev.quote}]},
+                evidence_ids=[ev.id],
+                evidence_records=[ev],
+                hit_count=1,
+            )
+
+    class _StubListHandler:
+        estimated_tokens = 40
+        estimated_ms = 10
+        spec = ToolSpec(
+            name="list_sources",
+            description="list",
+            parameters={"type": "object", "properties": {}, "additionalProperties": False},
+        )
+
+        async def execute(self, args: dict[str, Any], exec_ctx: Any) -> ToolExecutionResult:
+            del args, exec_ctx
+            return ToolExecutionResult(payload={"sources": []}, hit_count=0)
+
+    registry = ExtendedToolRegistry()
+    registry.register(_StubGrepHandler())
+    registry.register(_StubListHandler())
+    model = _ExpandingToolsModel()
+    svc = AgentServiceImpl(
+        store,
+        _make_retrievers([]),
+        model,  # type: ignore[arg-type]
+        extended_tools=lambda _ledger: registry,
+        enable_intent_recognition=True,
+    )
+    ans = await svc.investigate(
+        InvestigationRequest(
+            query=_make_query(ctx, "安全泄压阀的阈值是多少？"),
+            context=ctx,
+            budget=_make_budget(ctx),
+            policy=PolicyKind.llm,
+            language=Language.zh,
+        )
+    )
+    assert ans.status is AnswerStatus.answered
+    assert len(model.tool_requests) == 3
+
+    # T01/T02: Turn 1 offers focused palette (bm25 + dense), Turn 1 user payload suggested <= offered
+    turn1_tools = [t.name for t in model.tool_requests[0].tools]
+    assert set(turn1_tools) == {"bm25", "dense"}
+    user_payload = json.loads(model.tool_requests[0].messages[1]["content"])
+    assert set(user_payload["intent_guidance"]["suggested_tools"]) <= set(turn1_tools)
+
+    # T03/T04: Turn 1 system prompt did not mention unoffered grep_text; after 0 hits, Turn 2
+    # progressively expanded to include grep_text + list_sources AND refreshed system prompt with
+    # full grep_text rules (max_matches, Never pass a filename)!
+    turn1_sys = model.tool_requests[0].messages[0]["content"]
+    turn2_sys = model.tool_requests[1].messages[0]["content"]
+    turn2_tools = [t.name for t in model.tool_requests[1].tools]
+    assert "max_matches" not in turn1_sys
+    assert {"bm25", "dense", "grep_text", "list_sources"} <= set(turn2_tools)
+    assert "max_matches" in turn2_sys and "Never pass a filename" in turn2_sys
+
+    # T05: Trace records registered, offered, suggested, actual, new_evidence_count, expansion_reason, stop_reason
+    trace = svc.get_trace(ans.investigation_id)
+    intent_entries = [e for e in trace if e.get("stage") == "intent_recognition"]
+    assert len(intent_entries) == 1
+    diag = intent_entries[0]["routing_diagnostics"]
+    assert {"bm25", "dense", "symbol", "entity", "graph", "grep_text", "list_sources"} <= set(diag["tools_registered"])
+    assert set(diag["tools_offered_initial"]) == {"bm25", "dense"}
+    assert set(diag["tools_suggested_initial"]) <= set(diag["tools_offered_initial"])
+    assert diag["tools_actual"] == ["bm25", "grep_text"]
+    assert diag["expansion_reasons"] == ["zero_new_evidence"]
+    assert diag["stop_reason"] == "sufficient_evidence"
+    turn2_trace = [e for e in trace if e.get("turn") == 2 and e.get("selected_action")]
+    assert len(turn2_trace) == 1
+    assert turn2_trace[0]["llm_turn"]["expansion_reason"] == "zero_new_evidence"
+    assert turn2_trace[0]["observation"]["new_evidence_count"] == 1
+
+
+@pytest.mark.parametrize("scope_changed", [False, True])
+@pytest.mark.parametrize(
+    "question",
+    [
+        "这个参数是什么？",
+        "怎么配置？",
+        "刚才的口令是啥？",
+        "What is the timeout?",
+        "Who wrote this?",
+        "Why did it fail?",
+        "上一轮提到什么？",
+        "上一轮的频道是什么？",
+        "它的默认端口是什么？",
+        "刚才那个怎么设置？",
+        "你好，请问无线电频道是什么？",
+        "What is the emergency radio channel?",
+        "Who maintains the gateway?",
+        "Why did the threshold change?",
+        "Back to the Team Harbor radio channel, which channel is used?",
+        "Hello! When does the west gate open?",
+        "你好，回到前面的问题，退款期有多久？",
+    ],
+)
+def test_i03_factual_questions_cannot_bypass_retrieval_as_chitchat(
+    question: str, scope_changed: bool
+) -> None:
+    intent = IntentResult(
+        primary_intent=IntentType.CHITCHAT,
+        original_query=question,
+        rewritten_query=question,
+        requires_retrieval=False,
+        complexity=QueryComplexity.LOW,
+        direct_reply="Hello!",
+    )
+    decision = IntentRouter().route(
+        preprocessed=preprocess_input(question),
+        outcome=IntentRecognitionOutcome(intent=intent),
+        task_mode=TaskMode.QNA,
+        caller_budget=_make_budget(_make_context()),
+        available_tools=["bm25", "dense"],
+        scope_changed=scope_changed,
+    )
+    assert not decision.bypass_retrieval
+    assert decision.intent.requires_retrieval
+    assert decision.intent.primary_intent is IntentType.FACT_QA
+    assert decision.intent.direct_reply is None
+    assert decision.effective_query == question
+
+
+@pytest.mark.parametrize(
+    "greeting",
+    ["你好", "谢谢！", "你能做什么？", "你好，你是谁？", "How are you?", "Who are you?", "今天天气真不错"],
+)
+def test_i03_standalone_social_greetings_still_bypass_cleanly(greeting: str) -> None:
+    intent = IntentResult(
+        primary_intent=IntentType.CHITCHAT,
+        original_query=greeting,
+        rewritten_query=greeting,
+        requires_retrieval=False,
+        complexity=QueryComplexity.LOW,
+        direct_reply="你好！",
+    )
+    decision = IntentRouter().route(
+        preprocessed=preprocess_input(greeting),
+        outcome=IntentRecognitionOutcome(intent=intent),
+        task_mode=TaskMode.QNA,
+        caller_budget=_make_budget(_make_context()),
+        available_tools=["bm25", "dense"],
+        scope_changed=False,
+    )
+    assert decision.bypass_retrieval is True
+    assert decision.intent.primary_intent is IntentType.CHITCHAT
+
+
+def test_i04_i05_i06_pdf_page_and_cross_lingual_headroom_and_no_prompt_leakage() -> None:
+    from pathlib import Path
+
+    from knowledge_weaver.agent.intent.evaluation import (
+        check_dataset_prompt_leakage,
+        load_intent_eval_dataset,
+    )
+    from knowledge_weaver.agent.intent.prompts import build_intent_system_prompt
+
+    ctx = _make_context()
+    generous = _make_budget(ctx)
+
+    # I04: Named PDF page query keeps STANDARD headroom even if misclassified as EXACT_LOOKUP LOW
+    pdf_q = "multi_page_valves.pdf 第 2 页的审计口令是什么？"
+    pdf_policy = build_execution_policy(
+        intent=IntentResult(
+            primary_intent=IntentType.EXACT_LOOKUP,
+            entities=["multi_page_valves.pdf"],
+            original_query=pdf_q,
+            rewritten_query=pdf_q,
+            complexity=QueryComplexity.LOW,
+        ),
+        task_mode=TaskMode.QNA,
+        caller_budget=generous,
+        bypass_retrieval=False,
+        is_meaningful=True,
+    )
+    assert pdf_policy.tier is ExecutionTier.STANDARD
+    assert pdf_policy.max_tool_calls == 6
+
+    # I05: Cross-lingual entity-less query keeps STANDARD headroom while literal token keeps LIGHT
+    xling_policy = build_execution_policy(
+        intent=IntentResult(
+            primary_intent=IntentType.EXACT_LOOKUP,
+            entities=[],
+            original_query="安全泄压阀的阈值是多少？",
+            rewritten_query="安全泄压阀的阈值是多少？",
+            complexity=QueryComplexity.LOW,
+        ),
+        task_mode=TaskMode.QNA,
+        caller_budget=generous,
+        bypass_retrieval=False,
+        is_meaningful=True,
+    )
+    assert xling_policy.tier is ExecutionTier.STANDARD
+
+    literal_policy = build_execution_policy(
+        intent=IntentResult(
+            primary_intent=IntentType.EXACT_LOOKUP,
+            entities=["ERR_QUOTA_EXCEEDED"],
+            original_query="查找 ERR_QUOTA_EXCEEDED",
+            rewritten_query="查找 ERR_QUOTA_EXCEEDED",
+            complexity=QueryComplexity.LOW,
+        ),
+        task_mode=TaskMode.QNA,
+        caller_budget=generous,
+        bypass_retrieval=False,
+        is_meaningful=True,
+    )
+    assert literal_policy.tier is ExecutionTier.LIGHT
+    assert literal_policy.max_tool_calls == 3
+
+    # I06: System prompt clearly contrasts FACT_QA vs EXACT_LOOKUP and has 0 leakage with test split
+    sys_prompt = build_intent_system_prompt(["bm25", "dense", "grep_text", "read_context"])
+    assert "FACT_QA" in sys_prompt and "EXACT_LOOKUP" in sys_prompt and "page" in sys_prompt
+    dataset_path = Path(__file__).resolve().parents[2] / "benchmarks" / "intent_eval_v1.jsonl"
+    cases = load_intent_eval_dataset(dataset_path)
+    assert check_dataset_prompt_leakage(cases, sys_prompt) == []
+
+
+def test_conceptual_code_query_prioritizes_discovery_and_omits_entity_on_code_relation() -> None:
+    from knowledge_weaver.agent.intent.prompts import build_planner_intent_guidance
+    from knowledge_weaver.agent.intent.router import planner_tool_names
+
+    ctx = _make_context()
+    all_tools = [
+        "bm25",
+        "dense",
+        "symbol",
+        "entity",
+        "graph",
+        "read_context",
+        "trace_call_graph",
+    ]
+    q_concept = "代码里的梯度缩放和快速卷积路径分别是怎么实现的？谁调用了它们？"
+    dec_concept = IntentRouter().route(
+        preprocessed=preprocess_input(q_concept),
+        outcome=IntentRecognitionOutcome(
+            intent=IntentResult(
+                primary_intent=IntentType.CODE_UNDERSTANDING,
+                secondary_intents=[IntentType.RELATION_ANALYSIS],
+                entities=[],
+                original_query=q_concept,
+                rewritten_query=q_concept,
+                complexity=QueryComplexity.MEDIUM,
+            )
+        ),
+        task_mode=TaskMode.QNA,
+        caller_budget=_make_budget(ctx),
+        available_tools=all_tools,
+    )
+    offered = planner_tool_names(dec_concept, all_tools)
+    assert dec_concept.suggested_tools[:2] == ["bm25", "dense"]
+    assert "entity" not in offered
+    hint = build_planner_intent_guidance(dec_concept, offered_tools=offered)
+    assert "entity" not in hint["suggested_tools"]
+    assert set(hint["suggested_tools"]) <= set(offered)
+    assert "bm25 or dense" in hint["note"]
+
+    # Explicit identifier query keeps symbol first
+    q_explicit = "讲解 scale_gradient 的实现和调用关系"
+    dec_explicit = IntentRouter().route(
+        preprocessed=preprocess_input(q_explicit),
+        outcome=IntentRecognitionOutcome(
+            intent=IntentResult(
+                primary_intent=IntentType.CODE_UNDERSTANDING,
+                secondary_intents=[IntentType.RELATION_ANALYSIS],
+                entities=["scale_gradient"],
+                original_query=q_explicit,
+                rewritten_query=q_explicit,
+                complexity=QueryComplexity.MEDIUM,
+            )
+        ),
+        task_mode=TaskMode.QNA,
+        caller_budget=_make_budget(ctx),
+        available_tools=all_tools,
+    )
+    offered_exp = planner_tool_names(dec_explicit, all_tools)
+    hint_exp = build_planner_intent_guidance(dec_explicit, offered_tools=offered_exp)
+    assert dec_explicit.suggested_tools[0] == "symbol"
+    assert "entity" not in offered_exp
+    assert "entity" not in hint_exp["suggested_tools"]
+
+
+@pytest.mark.parametrize("question", [
+    "multi_page_valves.pdf 第 2 页的审计口令是什么？",
+    "比较两个版本的差异是什么？", "它的默认端口是什么？", "上一轮的频道是什么？",
+    "你好，请问无线电频道是什么？", "404", "Conv2d.backward 的作用是什么？",
+    "分析冷链超温告警的原因", "???", "查找用户手册.pdf", "缓存淘汰机制怎么设计的？",
+    "What is its name?", "What is on page 2?", "What is the issue and how to fix it?",
+])
+def test_on_demand_defers_ambiguous_questions(question: str) -> None:
+    from knowledge_weaver.agent.intent.router import local_intent
+
+    assert local_intent(
+        preprocess_input(question), task_mode=TaskMode.QNA, has_memory=False, scope_changed=False
+    ) is None
+
+
+@pytest.mark.parametrize(("question","kind"), [
+    ("差旅住宿每日报销上限是多少元？", IntentType.FACT_QA),
+    ("What is the emergency radio channel?", IntentType.FACT_QA),
+    ("定位PORT-762", IntentType.EXACT_LOOKUP),
+    ("Find ERR_QUOTA_EXCEEDED", IntentType.EXACT_LOOKUP),
+])
+def test_on_demand_preserves_scope_context_and_mode(question: str, kind: IntentType) -> None:
+    from knowledge_weaver.agent.intent.router import local_intent
+
+    prep = preprocess_input(question)
+    result = local_intent(prep, task_mode=TaskMode.QNA, has_memory=False, scope_changed=False)
+    assert result and result.intent.primary_intent == kind
+    assert result.intent.requires_retrieval
+    assert result.intent.original_query == question
+    for mode, memory, changed in (
+        (TaskMode.QNA, True, False), (TaskMode.QNA, False, True),
+        (TaskMode.INVESTIGATION, False, False),
+    ):
+        assert local_intent(prep, task_mode=mode, has_memory=memory, scope_changed=changed) is None
+
+
+@pytest.mark.asyncio
+async def test_local_fact_skips_only_recognizer_and_keeps_citations() -> None:
+    ctx = _make_context()
+    chunk, ev = _make_evidence("海港无线电频道为 VHF-13。")
+    hit = RetrievalHit(chunk_id=chunk.id, evidence_ids=[ev.id], score=1.0, channel="bm25", rank=1)
+    provider = _ScriptedIntentAndToolProvider(
+        intent_response={}, tool_calls=[("bm25", {"query": "无线电频道", "top_k": 5})],
+        answer_text="海港无线电频道为 VHF-13。",
+    )
+    svc = AgentServiceImpl(
+        _FakeStore({chunk.id:chunk},{ev.id:ev}), _make_retrievers([hit]), provider,
+        enable_intent_recognition=True,
+    )
+    answer = await svc.investigate(InvestigationRequest(
+        query=_make_query(ctx,"海港无线电频道是什么？"), context=ctx, budget=_make_budget(ctx),
+        policy=PolicyKind.llm, language=Language.zh,
+    ))
+    assert answer.status is AnswerStatus.answered
+    assert not provider.generate_requests and provider.tool_requests
+    guidance = json.loads(provider.tool_requests[0].messages[1]["content"])["intent_guidance"]
+    assert "equivalents" in guidance["retrieval_hint"]
+    assert ev.id in answer.claims[0].evidence_ids
+    route = next(x for x in svc.get_trace(answer.investigation_id) if x.get("stage")=="intent_recognition")
+    assert route["routing_mode"] == "local"
+    assert route["routing_ms"] >= 0
+
+
+@pytest.mark.parametrize(("question", "kind"), [
+    ("那它的 backward 调了哪个梯度缩放函数？", IntentType.CODE_UNDERSTANDING),
+    ("Which helper function does its backward method call?", IntentType.CODE_UNDERSTANDING),
+    ("谁调用了 Conv2d.forward？", IntentType.RELATION_ANALYSIS),
+    ("分析调用链影响，调用哪个函数？", IntentType.RELATION_ANALYSIS),
+])
+def test_callee_lookup_is_not_an_inbound_dependency_query(
+    question: str, kind: IntentType,
+) -> None:
+    route = IntentRouter().route(
+        preprocessed=preprocess_input(question),
+        outcome=IntentRecognitionOutcome(intent=IntentResult(
+            original_query=question, rewritten_query="Conv2d.backward " + question,
+            primary_intent=IntentType.RELATION_ANALYSIS, entities=["Conv2d.backward"],
+            requires_context=True, requires_retrieval=True, complexity=QueryComplexity.MEDIUM,
+        )),
+        task_mode=TaskMode.QNA, caller_budget=_make_budget(_make_context()),
+        available_tools=["symbol", "trace_call_graph", "read_context", "entity"],
+        has_conversation_memory=True,
+    )
+    assert route.intent.primary_intent is kind
+    if kind is IntentType.CODE_UNDERSTANDING:
+        assert "symbol" in route.suggested_tools
+        assert "read_context" in route.suggested_tools
+    else:
+        assert "trace_call_graph" in route.suggested_tools
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("question", "quote", "changed", "retry"), [
+    ("第一轮的住宿报销标准具体是多少元？", "差旅住宿报销每日上限为4500元", False, True),
+    ("压力超限后除了停泵还需要做什么？", "压力超过阈值立即停泵泄压", False, True),
+    ("第一轮的住宿报销标准具体是多少元？", "住宿报销4500元", True, False),
+    ("第一轮的住宿报销标准具体是多少元？", "港口每周开放", False, False),
+])
+async def test_one_grounded_fact_recheck_without_old_memory(
+    question: str, quote: str, changed: bool, retry: bool,
+) -> None:
+    from dataclasses import replace
+
+    ctx = _make_context()
+    chunk, ev = _make_evidence(quote)
+    hit = RetrievalHit(chunk_id=chunk.id, evidence_ids=[ev.id], score=1.0, channel="bm25", rank=1)
+
+    class PrematureRefusal(_ScriptedIntentAndToolProvider):
+        async def generate_tool_turn(self, request: ToolChatRequest) -> ToolChatResult:
+            response = await super().generate_tool_turn(request)
+            if response.tool_calls:
+                return response
+            payload: dict[str, Any] = {"status":"insufficient", "claims":[], "unanswered":[question]}
+            if len(self.tool_requests) == 3:
+                prompt = json.dumps(request.messages, ensure_ascii=False)
+                assert "MEMORY_SENTINEL" not in prompt
+                assert quote in prompt and ev.id in prompt
+                payload = {"status":"answered", "claims":[
+                    {"text":quote, "evidence_ids":[ev.id], "relation_ids":[]}
+                ], "unanswered":[]}
+            raw = json.dumps(payload)
+            return replace(response, content=raw, parsed_json=payload,
+                           assistant_message={"role":"assistant","content":raw})
+
+    provider = PrematureRefusal(
+        intent_response={"primary_intent":"FACT_QA", "requires_retrieval":True,
+                         "complexity":"LOW", "rewritten_query":question},
+        tool_calls=[("bm25", {"query": question, "top_k": 5})],
+    )
+    svc = AgentServiceImpl(
+        _FakeStore({chunk.id:chunk}, {ev.id:ev}), _make_retrievers([hit]), provider,
+        enable_intent_recognition=True,
+    )
+    answer = await svc.investigate(InvestigationRequest(
+        query=_make_query(ctx, question), context=ctx, budget=_make_budget(ctx),
+        policy=PolicyKind.llm, language=Language.zh,
+        features={"conversation_summary":"MEMORY_SENTINEL", "scope_changed":changed},
+    ))
+    assert len(provider.tool_requests)==2+int(retry)
+    if retry:
+        assert answer.status is AnswerStatus.answered
+        assert answer.claims[0].evidence_ids == [ev.id]
+    else:
+        assert answer.status is AnswerStatus.insufficient
+
+
+@pytest.mark.parametrize(("q", "mixed"), [
+    ("Hi, which emergency radio channel should the harbor use?", True),
+    ("你好，请问港口用哪个应急频道？", True),
+    ("History of the radio station?", False),
+])
+def test_social_prefix_keeps_fact_retrieval(q: str, mixed: bool) -> None:
+    from knowledge_weaver.agent.service import _retrieval_hint
+
+    route = IntentRouter().route(
+        preprocessed=preprocess_input(q),
+        outcome=IntentRecognitionOutcome(intent=IntentResult(
+            original_query=q, rewritten_query=q, primary_intent=IntentType.FACT_QA,
+            requires_retrieval=True, complexity=QueryComplexity.LOW,
+        )),
+        task_mode=TaskMode.QNA, caller_budget=_make_budget(_make_context()),
+        available_tools=["bm25", "dense", "read_context"],
+    )
+    hint = _retrieval_hint(route, False)
+    assert ("Drop the greeting" in hint) is mixed
+    assert not route.bypass_retrieval
+    assert "bm25" in route.suggested_tools
+
+
+@pytest.mark.parametrize("kind", [IntentType.FACT_QA, IntentType.UNKNOWN])
+def test_recall_uses_source_nouns_and_never_treats_summary_as_proof(kind: IntentType) -> None:
+    from knowledge_weaver.agent.service import _retrieval_hint
+
+    q = "前面提到的住宿每天可以报销多少钱？"
+    route = IntentRouter().route(
+        preprocessed=preprocess_input(q),
+        outcome=IntentRecognitionOutcome(intent=IntentResult(
+            original_query=q, rewritten_query=q, primary_intent=kind,
+            requires_retrieval=True, requires_context=True, complexity=QueryComplexity.LOW,
+        )),
+        task_mode=TaskMode.QNA, caller_budget=_make_budget(_make_context()),
+        available_tools=["bm25", "dense", "read_context"], has_conversation_memory=True,
+    )
+    assert "History is not evidence" in _retrieval_hint(route, False)
+    assert "factual recall" not in _retrieval_hint(route, True)
+
+
+@pytest.mark.parametrize(("query", "expected"), [
+    ("第一轮的住宿报销标准具体是多少元？", "住宿报销标准具体是多少元？"),
+    ("前面提到的住宿每天可以报销多少钱？", "住宿每天可以报销多少钱？"),
+    ("之前的冷却水温度是多少？", "冷却水温度是多少？"),
+    ("第一轮的回答是什么？", None),
+    ("上一轮的那个参数是多少？", None),
+    ("第一轮的历史版本限额是多少？", None),
+    ("当前版本的住宿报销上限是多少？", None),
+])
+def test_explicit_fact_question_keeps_ambiguous_or_historical_qualifiers(
+    query: str, expected: str | None,
+) -> None:
+    from knowledge_weaver.agent.service import _standalone_fact_question
+
+    assert _standalone_fact_question(query) == (expected or query)
+
+
+@pytest.mark.parametrize(("summary", "changed", "normalize"), [
+    ("第一轮讨论住宿报销制度。", False, True),
+    ("第一轮讨论住宿报销制度。", True, False),
+    ("第一轮讨论航班。", False, False),
+    ("", False, False),
+])
+def test_recall_when_recognizer_misses_context(summary: str, changed: bool, normalize: bool) -> None:
+    from knowledge_weaver.agent.service import _build_initial_messages
+
+    ctx = _make_context()
+    q = "第一轮的住宿报销标准具体是多少元？"
+    route = IntentRouter().route(
+        preprocessed=preprocess_input(q),
+        outcome=IntentRecognitionOutcome(intent=IntentResult(
+            original_query=q, rewritten_query=q, primary_intent=IntentType.FACT_QA,
+            entities=["第一轮"], requires_retrieval=True, requires_context=False,
+            complexity=QueryComplexity.LOW,
+        )),
+        task_mode=TaskMode.QNA, caller_budget=_make_budget(ctx),
+        available_tools=["bm25", "dense"], has_conversation_memory=bool(summary),
+    )
+    request = InvestigationRequest(
+        query=_make_query(ctx, q), context=ctx, budget=_make_budget(ctx),
+        policy=PolicyKind.llm, language=Language.zh,
+        features={"conversation_summary": summary, "scope_changed": changed},
+    )
+    messages = _build_initial_messages(
+        request, request.query, request.budget, available_tool_names=["bm25", "dense"],
+        route_decision=route, on_demand=True,
+    )
+    user = next(m["content"] for m in messages if m["role"] == "user")
+    assert ("第一轮" not in user) == normalize
+    assert "住宿报销标准" in user and "conversation_summary" not in user
+    assert route.intent.original_query == q
+
+
+def test_implementation_planning_preserves_symbol_window_and_validation() -> None:
+    from knowledge_weaver.agent.service import _implementation_tool
+    from knowledge_weaver.agent.tool_messages import (
+        _build_tool_specs,
+        _validate_and_normalize_tool_call,
+    )
+    from knowledge_weaver.providers.tool_calling import ToolCall
+
+    registry = _build_tool_specs({"symbol": None, "dense": None}, {})
+    offered = _implementation_tool(registry["symbol"])
+    assert "top_k" not in offered.parameters["properties"]
+    assert "top_k" in registry["symbol"].parameters["properties"]
+    assert offered.parameters["additionalProperties"] is False
+    assert _implementation_tool(registry["dense"]) is registry["dense"]
+    args = {"query": "Widget.compute"}
+    call = ToolCall("impl", "symbol", "{}", args)
+    normalized = _validate_and_normalize_tool_call(call, registry)
+    assert normalized["top_k"] == 8
+    assert normalized["symbol"] == "Widget.compute"
+    assert _implementation_tool(offered) is offered

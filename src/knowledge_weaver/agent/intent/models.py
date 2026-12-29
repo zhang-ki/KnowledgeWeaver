@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Sequence
 from enum import StrEnum
 from typing import Any, Literal
@@ -220,6 +221,7 @@ class IntentRouteDecision(_StrictModel):
     elapsed_ms: int = Field(default=0, ge=0)
     input_tokens: int = Field(default=0, ge=0)
     output_tokens: int = Field(default=0, ge=0)
+    usage_reported: bool = False
     model: str | None = Field(default=None, max_length=120)
 
     def to_trace_entry(self, *, actual_tools: Sequence[str] | None = None) -> dict[str, Any]:
@@ -261,3 +263,64 @@ class IntentRouteDecision(_StrictModel):
                 },
             },
         }
+
+
+_EXPLICIT_CODE_IDENTIFIER_RE = re.compile(
+    r"`[^`]+`"
+    r"|\b[A-Za-z_][A-Za-z0-9_]*_[A-Za-z0-9_]+\b"
+    r"|\b[A-Z][a-z0-9]+[A-Z0-9][A-Za-z0-9]*\b"
+    r"|\b[a-z]+[A-Z][A-Za-z0-9]*\b"
+    r"|\b[A-Za-z_][A-Za-z0-9_]*\.[A-Za-z_][A-Za-z0-9_]*\b"
+    r"|\b[A-Za-z_][A-Za-z0-9_]*\(\)"
+)
+_ASCII_SYMBOL_ENTITY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.:/-]{1,}$")
+_GENERIC_CODE_WORDS = frozenset(
+    {
+        "code",
+        "codes",
+        "file",
+        "files",
+        "class",
+        "classes",
+        "func",
+        "function",
+        "functions",
+        "method",
+        "methods",
+        "module",
+        "modules",
+        "package",
+        "repo",
+        "repository",
+        "python",
+        "java",
+        "typescript",
+        "javascript",
+        "readme",
+    }
+)
+
+
+def has_explicit_code_identifier(
+    intent: IntentResult,
+    preprocessed: PreprocessedInput | None = None,
+) -> bool:
+    """Return True when the query/entities include an explicit code symbol or file identifier."""
+    if preprocessed is not None and preprocessed.preserved_tokens:
+        for tok in preprocessed.preserved_tokens:
+            if _EXPLICIT_CODE_IDENTIFIER_RE.search(tok) or (
+                _ASCII_SYMBOL_ENTITY_RE.match(tok) and tok.casefold() not in _GENERIC_CODE_WORDS
+            ):
+                return True
+    combined = f"{intent.original_query} {intent.rewritten_query}"
+    if _EXPLICIT_CODE_IDENTIFIER_RE.search(combined):
+        return True
+    for ent in intent.entities:
+        cleaned = ent.strip()
+        if (
+            cleaned
+            and _ASCII_SYMBOL_ENTITY_RE.match(cleaned)
+            and cleaned.casefold() not in _GENERIC_CODE_WORDS
+        ):
+            return True
+    return False
