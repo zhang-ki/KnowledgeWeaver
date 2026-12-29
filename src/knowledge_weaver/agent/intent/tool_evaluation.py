@@ -26,6 +26,26 @@ class ExecutionScore:
     complete: bool
 
 
+def audit_call(
+    call: ToolExecution, *, unexpected: bool, repeated: bool, new_evidence: int | None,
+) -> dict[str, object]:
+    """Describe observed yield without changing strict coverage or guessing usefulness."""
+    if call.error:
+        outcome = "error"
+    elif new_evidence is not None and new_evidence > 0:
+        outcome = "new_evidence"
+    elif call.hits == 0:
+        outcome = "zero_hits"
+    elif new_evidence == 0:
+        outcome = "no_new_evidence"
+    else:
+        outcome = "unknown"
+    return {
+        "name": call.name, "unexpected": unexpected, "repeated_arguments": repeated,
+        "outcome": outcome, "new_evidence": new_evidence,
+    }
+
+
 def score_execution(
     calls: Sequence[ToolExecution],
     groups: tuple[tuple[str, ...], ...],

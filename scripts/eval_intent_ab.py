@@ -31,6 +31,7 @@ from knowledge_weaver.agent.intent.evaluation import (
 )
 from knowledge_weaver.agent.intent.tool_evaluation import (
     ToolExecution,
+    audit_call,
     score_execution,
     summarize_execution,
 )
@@ -1090,6 +1091,7 @@ async def _run_ab_arm(
             for x in trace if x.get("tool_result_returned")
         ]
         executions: list[ToolExecution] = []
+        observations: list[tuple[bool, int | None]] = []
         keys: set[tuple[str, str]] = set()
         intent = None
         for entry in trace:
@@ -1100,6 +1102,10 @@ async def _run_ab_arm(
             if isinstance(tc, dict):
                 name = str(tc.get("name") or "")
                 args_key = json.dumps(tc.get("arguments") or {}, sort_keys=True, ensure_ascii=False)
+                observations.append((
+                    (name, args_key) in keys,
+                    (entry.get("observation") or {}).get("new_evidence_count"),
+                ))
                 keys.add((name, args_key))
                 if (
                     not isinstance(res, dict)
@@ -1146,6 +1152,13 @@ async def _run_ab_arm(
                 "intent_recommendation": intent,
                 "optional_tools": case.optional_tools,
                 "executions": [asdict(c) for c in executions],
+                "execution_audit": [
+                    audit_call(
+                        call, unexpected=call.name in score.unexpected_calls,
+                        repeated=repeated, new_evidence=count,
+                    )
+                    for call, (repeated, count) in zip(executions, observations, strict=True)
+                ],
                 "execution_score": asdict(score),
                 "tools_called": called_tool_names,
                 "tool_call_count": total_tool_calls,
