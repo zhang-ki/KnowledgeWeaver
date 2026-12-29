@@ -60,7 +60,7 @@ from knowledge_weaver.models import (
 from knowledge_weaver.providers.generation import CloudGenerationProvider
 from knowledge_weaver.providers.http import HttpxJsonTransport
 from knowledge_weaver.providers.profiles import OpenAIChatProfile
-from knowledge_weaver.providers.tool_calling import ToolSpec
+from knowledge_weaver.providers.tool_calling import ToolChatRequest, ToolChatResult, ToolSpec
 from knowledge_weaver.tools.registry import (
     ExtendedToolRegistry,
     ToolExecutionContext,
@@ -955,12 +955,16 @@ async def _run_ab_arm(
     profile: OpenAIChatProfile,
     settings: RuntimeSettings,
     transport: HttpxJsonTransport | None = None,
+    cases: tuple[_AbCase, ...] = _AB_CASES,
+    on_demand: bool = False,
 ) -> dict[str, Any]:
+    if not cases:
+        raise ValueError("empty A/B arm")
     stores = {"kb-alpha": _BenchmarkStore("kb-alpha"), "kb-beta": _BenchmarkStore("kb-beta")}
     case_results: list[dict[str, Any]] = []
     scores = []
 
-    for case in _AB_CASES:
+    for case in cases:
         store = stores[case.kb]
         retrievers = {
             ch: _ChannelRetriever(store, ch)
@@ -968,8 +972,21 @@ async def _run_ab_arm(
         }
         ext_tools = _build_benchmark_extended_tools(store)
 
+        turns: list[dict[str, Any]] = []
+
+        class _TimedCloud(CloudGenerationProvider):
+            timings = turns
+            async def generate_tool_turn(self, request: ToolChatRequest) -> ToolChatResult:
+                start = time.monotonic()
+                result = await super().generate_tool_turn(request)
+                self.timings.append({
+                    "phase": "plan" if result.tool_calls else "answer",
+                    "ms": round((time.monotonic() - start) * 1000, 3),
+                })
+                return result
+
         def _gen_factory(ledger: BudgetLedger) -> CloudGenerationProvider:
-            return CloudGenerationProvider(
+            return _TimedCloud(
                 profile,
                 _approval(),
                 ledger,
@@ -1002,7 +1019,7 @@ async def _run_ab_arm(
             trace_callback=_make_trace_cb(timer_state),
             enable_intent_recognition=enable_intent,
             intent_recognizer_config=IntentRecognizerConfig(
-                timeout_seconds=12.0, max_output_tokens=384
+                timeout_seconds=12.0, max_output_tokens=384, on_demand=on_demand
             ),
         )
         now = datetime.now(UTC)
@@ -1067,6 +1084,11 @@ async def _run_ab_arm(
         )
 
         trace = svc.get_trace(ans.investigation_id)
+        route = next((x for x in trace if x.get("stage") == "intent_recognition"), {})
+        tool_times = [
+            (x.get("observation") or {}).get("usage", {}).get("elapsed_ms", 0)
+            for x in trace if x.get("tool_result_returned")
+        ]
         executions: list[ToolExecution] = []
         keys: set[tuple[str, str]] = set()
         intent = None
@@ -1137,6 +1159,14 @@ async def _run_ab_arm(
                 "ttfr_ms": round(first_useful_ms, 1),
                 "citations": len(set(cited_ids)),
                 "answer_preview": answer_text[:160],
+                "answer_text": answer_text,
+                "routing_mode": route.get("routing_mode", "disabled"),
+                "routing_ms": route.get("routing_ms", 0),
+                "planning_ms": sum(t["ms"] for t in turns if t["phase"] == "plan"),
+                "answer_ms": sum(t["ms"] for t in turns if t["phase"] == "answer"),
+                "tools_ms": sum(tool_times),
+                "turns": turns,
+                "tool_times": tool_times,
             }
         )
 
@@ -1148,7 +1178,7 @@ async def _run_ab_arm(
     ttfrs = [float(r["ttfr_ms"]) for r in case_results]
     answerable_n = sum(
         1
-        for c in _AB_CASES
+        for c in cases
         if c.expected_status in {AnswerStatus.answered, AnswerStatus.conflicted}
     )
 
@@ -1158,8 +1188,8 @@ async def _run_ab_arm(
         "total_cases": n,
         "answer_accuracy": round(sum(1 for r in case_results if r["answer_correct"]) / n, 4),
         "execution": summarize_execution(scores),
-        "retrieval_execution": summarize_execution([s for s in scores if s.required_groups]),
-        "no_tool_execution": summarize_execution([s for s in scores if not s.required_groups]),
+        "retrieval_execution": summarize_execution([s for s in scores if s.required_groups]) if any(s.required_groups for s in scores) else None,
+        "no_tool_execution": summarize_execution([s for s in scores if not s.required_groups]) if any(not s.required_groups for s in scores) else None,
         "total_tool_calls": total_tools,
         "avg_tool_calls": round(total_tools / n, 2),
         "duplicate_retrieval_rate": round(total_dups / total_tools, 4) if total_tools else 0.0,
