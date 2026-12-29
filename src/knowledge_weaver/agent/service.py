@@ -214,7 +214,7 @@ _CONFLICT_MARKER = re.compile(
 # mere discussion of conflicts or an explicit negative/conditional verdict.
 _CONFLICT_LABEL = re.compile(
     r"^\s*(?:\*\*)?(?:"
-    r"(?:conflict|冲突|存在冲突)(?:\*\*)?\s*[:：]|"
+    r"(?:conflict|冲突|存在冲突|不一致)(?:\*\*)?\s*[:：]|"
     r"(?:(?:regarding|on|about)\s+[^,.;:]{1,40},\s*)?"
     r"(?:(?:the|these|both)\s+)?(?:two\s+)?(?:returns?\s+)?"
     r"(?:policies|documents|sources|deadlines|rules|statements|requirements)\s+"
@@ -244,11 +244,33 @@ def _declares_conflict(raw: Mapping[str, Any]) -> bool:
     )
 
 
-_DURATION = re.compile(
-    r"(?<![\d.])(\d+(?:\.\d+)?)\s*[- ]?\s*"
-    r"(?:个(?=工作日))?(工作日|天|小时|分钟|周|个月|business days?\b|days?\b|hours?\b|minutes?\b|weeks?\b|months?\b)",
-    re.IGNORECASE,
+_TIME_UNIT = r"工作日|天|小时|分钟|周|个月|business days?\b|days?\b|hours?\b|minutes?\b|weeks?\b|months?\b"
+_TIME_NUMBER = r"(?<![\d.])(\d+(?:\.\d+)?)"
+_DURATION = re.compile(rf"{_TIME_NUMBER}\s*[- ]?\s*(?:个(?=工作日))?({_TIME_UNIT})", re.IGNORECASE)
+_PREFIXED_DURATION = re.compile(
+    rf"(?<![a-z])({_TIME_UNIT})[）)\]]?\s*[:：=]\s*{_TIME_NUMBER}"
+    r"(?!\d|[.,]\d|:\d|\s*(?:%|[a-z]|天|小时|分钟|秒|周|个月))", re.IGNORECASE,
 )
+_COLUMN_DURATION = re.compile(rf"(?<![a-z])({_TIME_UNIT})[）)\]]?$", re.IGNORECASE)
+
+
+def _column_durations(text: str) -> set[tuple[str, str]]:
+    """Only bind numeric cells inside a single, unambiguous Markdown table."""
+    lines = [line.strip().strip("|").split("|") for line in text.splitlines() if line.strip()]
+    if len(lines) < 3 or len(lines[0]) < 2 or any(len(row) != len(lines[0]) for row in lines):
+        return set()
+    if not all(re.fullmatch(r":?-{3,}:?", cell.strip()) for cell in lines[1]):
+        return set()
+    result: set[tuple[str, str]] = set()
+    for index, header in enumerate(lines[0]):
+        match = _COLUMN_DURATION.search(header.strip())
+        if match:
+            for row in lines[2:]:
+                if re.fullmatch(_TIME_NUMBER, row[index].strip()):
+                    result.add((row[index].strip(), match[1]))
+    return result
+
+
 _DURATION_UNITS = {
     "工作日": "business day", "天": "day", "小时": "hour",
     "分钟": "minute", "周": "week", "个月": "month",
@@ -256,9 +278,13 @@ _DURATION_UNITS = {
 
 
 def _durations(text: str) -> set[tuple[str, str]]:
+    pairs = set(_DURATION.findall(text))
+    pairs.update((n, unit) for unit, n in _PREFIXED_DURATION.findall(text))
+    if "|" in text:
+        pairs.update(_column_durations(text))
     return {
         (value, _DURATION_UNITS.get(unit, unit.lower().removesuffix("s")))
-        for value, unit in _DURATION.findall(text)
+        for value, unit in pairs
     }
 
 
@@ -583,6 +609,7 @@ def _build_planner_system_prompt(
     route_decision: IntentRouteDecision | None,
     has_memory: bool,
     language: Language | None,
+    limited_reader: bool = False,
 ) -> str:
     """Construct the Planner system prompt dynamically from the exact tools offered this turn.
 
@@ -628,7 +655,9 @@ def _build_planner_system_prompt(
         )
     if lexical_parts:
         guidelines.append(f"- Use {', '.join(lexical_parts)}.")
-    if "list_sources" in offered:
+    if limited_reader and "list_sources" in offered:
+        guidelines.append("- list_sources for discovery or unknown paths only.")
+    elif "list_sources" in offered:
         guidelines.append(
             "- Use `list_sources` ONLY for source discovery/counting OR if a `path`/`dense` "
             "lookup returned 0 hits and you need a missing `source_id`; do NOT call "
@@ -636,7 +665,14 @@ def _build_planner_system_prompt(
             "path=...)`, or `dense` can locate the file directly. `python_repo` sources jointly "
             "index Python code (`.py`) and companion docs (`README.md`, `docs/*.md`)."
         )
-    if "get_document_outline" in offered and "read_context" in offered:
+    if "read_context" in offered and limited_reader:
+        guidelines.append(
+            "- read_context accepts only evidence_id, path, source_id. Prefer one returned "
+            "evidence_id or an exact file path. Omit mode, ranges, window and top_k."
+        )
+        if "get_document_outline" in offered:
+            guidelines.append("- Use get_document_outline for structured summaries before reading.")
+    elif "get_document_outline" in offered and "read_context" in offered:
         guidelines.append(
             "- Both `get_document_outline` and `read_context(mode='range')` accept `path` "
             "directly (filename substring) without needing `list_sources` first. Use "
@@ -657,7 +693,26 @@ def _build_planner_system_prompt(
         guidelines.append(
             "- Use `get_document_outline(path=...)` directly to inspect document chapter structure."
         )
-    if "grep_text" in offered:
+    if "read_context" in offered and not limited_reader:
+        guidelines.append(
+            "- Prefer evidence_id alone when reading an existing quote. Do not pass query or top_k. "
+            "Use one type of range at a time; use actual source, revision and file identifiers."
+        )
+    if (
+        "read_context" in offered and route_decision is not None
+        and route_decision.intent.primary_intent is IntentType.FACT_QA
+        and not has_memory
+    ):
+        guidelines.append(
+            "- When search misses the value but identifies a likely source, read_context "
+            "by its returned path or source_id before repeating searches. A heading can identify "
+            "the subject for a field in the same section. Cite the field, not the heading alone. "
+            "If a complete relevant passage lacks the field and independent searches add no "
+            "support, finish insufficient instead of scanning directories or repeating queries."
+        )
+    if limited_reader and "grep_text" in offered:
+        guidelines.append("- grep_text searches content, not file names. Use only declared parameters.")
+    elif "grep_text" in offered:
         guidelines.append(
             "- Use `grep_text` for exact constants, env vars, config keys, or regex matches "
             "(set `regex=true` when using `|` or regex syntax; use `max_matches`, not `top_k`; "
@@ -812,6 +867,42 @@ def _matches_previous_subject(body: str, summary: object, history: object) -> bo
     return any(topic in text or (topic[:2] in text and topic[2:] in text) for text in texts)
 
 
+def _fact_search_saturated(
+    route: IntentRouteDecision, successful: set[str], new_evidence: int,
+) -> bool:
+    """Only end a stagnant, simple lookup after independent searches and a read."""
+    intent = route.intent
+    return (
+        new_evidence == 0
+        and {"bm25", "dense", "read_context"} <= successful
+        and route.policy.task_mode is TaskMode.QNA
+        and not route.fallback_triggered
+        and not route.use_conversation_memory
+        and intent.primary_intent is IntentType.FACT_QA
+        and not intent.secondary_intents
+        and intent.complexity.value == "LOW"
+        and not re.search(
+            r"\.\w{1,9}\b|第.{1,4}页|页码|版本|冲突|对比|比较|page\b|revision|compare|conflict",
+            intent.original_query, re.IGNORECASE,
+        )
+    )
+
+
+def _scope_search_exhausted(route: IntentRouteDecision, empty_channels: set[str]) -> bool:
+    """Stop a stale-topic directory crawl only after both search modes failed."""
+    return (
+        {"bm25", "dense"} <= empty_channels
+        and not route.fallback_triggered
+        and route.intent.primary_intent is IntentType.FACT_QA
+        and not route.intent.secondary_intents
+        and route.use_conversation_memory
+        and not re.search(
+            r"\.\w{1,9}\b|第.{1,4}页|页码|文件|目录|文档|page\b|source|file|grep|outline|read_context",
+            route.intent.original_query, re.IGNORECASE,
+        )
+    )
+
+
 def _retrieval_hint(route: IntentRouteDecision, scope_changed: bool) -> str:
     """Keep planner hints independent of the answer and the concrete tool catalog."""
     kind = route.intent.primary_intent
@@ -833,7 +924,7 @@ def _retrieval_hint(route: IntentRouteDecision, scope_changed: bool) -> str:
         )
     if kind is IntentType.FACT_QA:
         hint = (
-            "Search compact topic keywords, not the literal question. Include Chinese and "
+            "Use compact bilingual subject keywords even on the first search. Include Chinese and "
             "English equivalents together for cross-language recall. Preserve identifiers. "
             "Resolve follow-ups to the topic, never include remembered answers."
         )
@@ -851,7 +942,7 @@ def _retrieval_hint(route: IntentRouteDecision, scope_changed: bool) -> str:
         return hint
     if kind is IntentType.CODE_UNDERSTANDING:
         return (
-            "Resolve the enclosing class for pronouns. Inspect definitions and return expressions. "
+            "Find direct callees with symbol first, inspect the actual return expression. "
             "If a body is cut off, read by a returned evidence_id alone if supported. "
             "Never guess a path or source identifier. "
             "For multiple requested functions, answer each separately with its exact callee "
@@ -877,6 +968,7 @@ def _build_initial_messages(
     *,
     available_tool_names: list[str] | None = None,
     on_demand: bool = False,
+    limited_reader: bool = False,
     route_decision: IntentRouteDecision | None = None,
 ) -> list[dict[str, Any]]:
     allow_memory = (
@@ -966,6 +1058,7 @@ def _build_initial_messages(
         available_tool_names or [],
         route_decision=route_decision,
         has_memory=bool(cleaned_summary or cleaned_history),
+        limited_reader=limited_reader,
         language=request.language,
     )
 
@@ -1719,11 +1812,16 @@ class AgentServiceImpl(AgentService):
         expansion_reason: str | None = None
         expansion_reasons: list[str] = []
         current_prompt_tools: tuple[str, ...] = tuple(focused_names)
+        reader = tool_specs.get("read_context")
+        limited_reader = bool(
+            reader and set(reader.parameters.get("properties", {})) == {"path", "source_id", "evidence_id"}
+        )
         messages = _build_initial_messages(
             request,
             query,
             effective_budget,
             available_tool_names=focused_names,
+            limited_reader=limited_reader,
             on_demand=self.intent_recognizer_config.on_demand,
             route_decision=route_decision,
         )
@@ -1747,6 +1845,8 @@ class AgentServiceImpl(AgentService):
         format_repair_hint: str | None = None
         force_synthesis = False
         executed_calls: set[tuple[str, str]] = set()
+        empty_channels: set[str] = set()
+        productive_tools: set[str] = set()
         consecutive_zero_progress_turns = 0
         schema_repair_attempts = 0
         token_calibration_ratio = 1.0
@@ -1796,6 +1896,7 @@ class AgentServiceImpl(AgentService):
                             offered_names,
                             route_decision=route_decision,
                             has_memory=memory_passed_to_planner,
+                            limited_reader=limited_reader,
                             language=request.language,
                         ),
                     }
@@ -2041,7 +2142,7 @@ class AgentServiceImpl(AgentService):
                                 tc.name,
                                 ErrorCode.SCHEMA_INVALID.value,
                                 f"{err_msg}. Retry with ONLY schema-allowed arguments for "
-                                f"'{tc.name}'.",
+                                f"'{tc.name}': {sorted(tool_specs[tc.name].parameters.get('properties', {}))}.",
                             )
                         )
                         tool_results_returned_count += 1
@@ -2157,6 +2258,8 @@ class AgentServiceImpl(AgentService):
                             if tc.name == "diff_versions":
                                 diff_versions_evidence_ids.update(ext_res.evidence_ids)
                             executed_calls.add(call_key)
+                            if ext_res.evidence_ids:
+                                productive_tools.add(tc.name)
                             turn_new_evidence += new_ext_ev
                             if new_ext_ev > 0 or (
                                 not had_evidence_before_turn
@@ -2413,6 +2516,10 @@ class AgentServiceImpl(AgentService):
                         )
                         offered_evidence_ids.update(call_evidence_ids)
                         executed_calls.add(call_key)
+                        if result.hits:
+                            productive_tools.add(tc.name)
+                        if not result.hits and not result.paths:
+                            empty_channels.add(tc.name)
                         turn_new_evidence += len(new_ids)
                         if new_ids:
                             turn_productive_hits += 1
@@ -2635,6 +2742,24 @@ class AgentServiceImpl(AgentService):
                             await tool_reservation.finish()
 
                 if budget_exhausted_in_turn:
+                    break
+                if (
+                    self.intent_recognizer_config.on_demand
+                    and scope_changed and route_decision is not None and not turn_schema_error
+                    and not offered_evidence_ids and not had_evidence_before_turn
+                    and _scope_search_exhausted(route_decision, empty_channels)
+                ):
+                    force_synthesis = True
+                    stop_reason = StopReason.actions_exhausted
+                    break
+                if (
+                    self.intent_recognizer_config.on_demand
+                    and not scope_changed and route_decision is not None
+                    and had_evidence_before_turn and not turn_schema_error
+                    and _fact_search_saturated(route_decision, productive_tools, turn_new_evidence)
+                ):
+                    force_synthesis = True
+                    stop_reason = StopReason.actions_exhausted
                     break
                 if expansion_stage < 2 and set(offered_names) != set(registered_tool_names):
                     next_reason: str | None = None

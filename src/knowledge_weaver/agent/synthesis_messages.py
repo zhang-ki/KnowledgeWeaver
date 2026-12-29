@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Mapping
 from typing import Any, Literal
 
@@ -261,6 +262,18 @@ def _shrink_tool_message_content(content: str, *, target_chars: int) -> str:
     return json.dumps(summary_obj, ensure_ascii=False, separators=(",", ":"))
 
 
+def _fact_reading_order(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Reorder selected rows for reading without changing membership or citation IDs."""
+    def key(row: dict[str, Any]) -> tuple[str, str, int]:
+        line = re.fullmatch(r"L(\d+)-\d+", str(row.get("location", "")))
+        return (
+            str(row.get("scope", "")), str(row.get("path", "")),
+            int(line[1]) if line and row.get("path") else 0,
+        )
+
+    return sorted(rows, key=key)
+
+
 def _build_synthesis_instruction(
     *,
     stop_reason: StopReason | None,
@@ -284,9 +297,15 @@ def _build_synthesis_instruction(
             "If either position cannot be verified, return insufficient with no claims."
         )
     elif repair_mode == "fact_recheck":
+        if evidence_catalog:
+            evidence_catalog = _fact_reading_order(evidence_catalog)
         base = (
             "Recheck the specific requested fact in verified_evidence_catalog. "
             "Use the topic to resolve a follow-up, never a value from memory. "
+            "Read a document section in line order. A title can establish the subject "
+            "of a later explicit field even when the field omits the subject name. "
+            "Cite both the identifying and value lines in that case. Do not join different "
+            "sources, revisions or unrelated sections, or infer missing values. "
             "For a question about additional actions inspect every clause of the same "
             "instruction. Cite exact evidence_id values only. If the subject, condition "
             "or requested fact is not explicit, return insufficient. Do not guess."

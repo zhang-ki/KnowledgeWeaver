@@ -2454,6 +2454,12 @@ async def test_local_fact_skips_only_recognizer_and_keeps_citations() -> None:
 @pytest.mark.parametrize(("question", "kind"), [
     ("那它的 backward 调了哪个梯度缩放函数？", IntentType.CODE_UNDERSTANDING),
     ("Which helper function does its backward method call?", IntentType.CODE_UNDERSTANDING),
+    ("它把结果交给哪个 helper？", IntentType.CODE_UNDERSTANDING),
+    ("Identify its direct callee.", IntentType.CODE_UNDERSTANDING),
+    ("Which functions call normalize?", IntentType.RELATION_ANALYSIS),
+    ("谁在调用这个方法？", IntentType.RELATION_ANALYSIS),
+    ("追踪一下 transform 往下调用了哪些处理函数", IntentType.RELATION_ANALYSIS),
+    ("哪个函数调用 parse 方法？", IntentType.RELATION_ANALYSIS),
     ("谁调用了 Conv2d.forward？", IntentType.RELATION_ANALYSIS),
     ("分析调用链影响，调用哪个函数？", IntentType.RELATION_ANALYSIS),
 ])
@@ -2504,6 +2510,7 @@ async def test_one_grounded_fact_recheck_without_old_memory(
             if len(self.tool_requests) == 3:
                 prompt = json.dumps(request.messages, ensure_ascii=False)
                 assert "MEMORY_SENTINEL" not in prompt
+                assert "Cite both the identifying and value lines" in prompt
                 assert quote in prompt and ev.id in prompt
                 payload = {"status":"answered", "claims":[
                     {"text":quote, "evidence_ids":[ev.id], "relation_ids":[]}
@@ -2648,3 +2655,125 @@ def test_implementation_planning_preserves_symbol_window_and_validation() -> Non
     assert normalized["top_k"] == 8
     assert normalized["symbol"] == "Widget.compute"
     assert _implementation_tool(offered) is offered
+
+
+@pytest.mark.parametrize(("text", "expected"), [
+    ("Minutes: 42", {("42", "minute")}),
+    ("时限（分钟）：7.5", {("7.5", "minute")}),
+    ("working hours = 6", {("6", "hour")}),
+    ("3 business days", {("3", "business day")}),
+    ("minutes: 10:35", set()),
+    ("hours: 6%", set()),
+    ("days: 23 kg", set()),
+    ("| task | time (minutes) | qty |\n| --- | --- | --- |\n| spin | 16 | 4 |", {("16", "minute")}),
+    ("name | days\n--- | ---\na | 1 | 2", set()),
+])
+def test_duration_units_follow_their_own_values(text: str, expected: set[tuple[str, str]]) -> None:
+    from knowledge_weaver.agent.service import _durations
+
+    assert _durations(text) == expected
+
+
+@pytest.mark.parametrize(("question", "stop"), [
+    ("刚才说的上限是多少？", True),
+    ("刚才的文件里写的上限是多少？", False),
+    ("What about the previous page?", False),
+])
+def test_empty_search_requires_two_channels_and_a_plain_followup(question: str, stop: bool) -> None:
+    from knowledge_weaver.agent.service import _scope_search_exhausted
+
+    route = IntentRouter().route(
+        preprocessed=preprocess_input(question),
+        outcome=IntentRecognitionOutcome(intent=IntentResult(
+            original_query=question, rewritten_query=question, primary_intent=IntentType.FACT_QA,
+            requires_retrieval=True, requires_context=True, complexity=QueryComplexity.LOW,
+        )),
+        task_mode=TaskMode.QNA, caller_budget=_make_budget(_make_context()),
+        available_tools=["bm25", "dense", "read_context"], has_conversation_memory=True,
+    )
+    assert not _scope_search_exhausted(route, {"dense"})
+    assert _scope_search_exhausted(route, {"dense", "bm25"}) is stop
+
+
+def test_reader_instructions_follow_registered_schema() -> None:
+    from knowledge_weaver.agent.service import _build_planner_system_prompt
+
+    for limited in (True, False):
+        prompt = _build_planner_system_prompt(
+            ["read_context", "grep_text"], route_decision=None, has_memory=False,
+            language=None, limited_reader=limited,
+        )
+        assert ("accepts only evidence_id" in prompt) is limited
+        assert ("max_matches" in prompt) is not limited
+
+
+def test_extra_evidence_does_not_waive_strict_tool_scoring() -> None:
+    from knowledge_weaver.agent.intent.tool_evaluation import (
+        ToolExecution,
+        audit_call,
+        score_execution,
+    )
+
+    extra = ToolExecution("read_context", hits=1)
+    assert not score_execution([ToolExecution("dense"), extra], (("dense",),)).complete
+    for call, count, outcome in (
+        (extra, 1, "new_evidence"), (extra, 0, "no_new_evidence"), (extra, None, "unknown"),
+        (ToolExecution("dense", hits=0), 0, "zero_hits"), (ToolExecution("dense", "bad"), 0, "error"),
+    ):
+        info = audit_call(call, unexpected=True, repeated=False, new_evidence=count)
+        assert info["outcome"] == outcome and info["unexpected"]
+
+
+@pytest.mark.parametrize(("mode", "query", "context", "stop"), [
+    (TaskMode.QNA, "展馆在哪条路？", False, True),
+    (TaskMode.QNA, "它在哪条路？", True, False),
+    (TaskMode.QNA, "展馆地址在目录第几页？", False, False),
+    (TaskMode.INVESTIGATION, "展馆在哪条路？", False, False),
+])
+def test_stagnation_requires_read_and_two_retrievers(
+    mode: TaskMode, query: str, context: bool, stop: bool,
+) -> None:
+    from knowledge_weaver.agent.service import _fact_search_saturated
+
+    channels = {"bm25", "dense", "read_context"}
+    route = IntentRouter().route(
+        preprocessed=preprocess_input(query),
+        outcome=IntentRecognitionOutcome(intent=IntentResult(
+            original_query=query, rewritten_query=query, primary_intent=IntentType.FACT_QA,
+            requires_retrieval=True, requires_context=context, complexity=QueryComplexity.LOW,
+        )),
+        task_mode=mode, caller_budget=_make_budget(_make_context()),
+        available_tools=sorted(channels), has_conversation_memory=context,
+    )
+    for name in channels:
+        assert not _fact_search_saturated(route, channels - {name}, 0)
+    assert not _fact_search_saturated(route, channels, 1)
+    assert _fact_search_saturated(route, channels, 0) is stop
+
+
+def test_fact_recheck_keeps_verified_rows_in_line_order_without_mixing_versions() -> None:
+    from knowledge_weaver.agent.synthesis_messages import _fact_reading_order
+
+    rows = [
+        {"evidence_id": "value", "scope": "current", "path": "a.md", "location": "L12-12"},
+        {"evidence_id": "other", "scope": "current", "path": "b.md", "location": "L1-1"},
+        {"evidence_id": "old", "scope": "historical", "path": "a.md", "location": "L1-1"},
+        {"evidence_id": "title", "scope": "current", "path": "a.md", "location": "L2-2"},
+    ]
+    ordered = _fact_reading_order(rows)
+    assert [r["evidence_id"] for r in ordered] == ["title", "value", "other", "old"]
+    assert rows[0]["evidence_id"] == "value"
+
+
+@pytest.mark.parametrize(("verdict", "expected"), [
+    ("不一致：甲给出的上限是 103，乙给出的上限是 152。", True),
+    ("**不一致**: 两份公告给出了不同的限额。", True),
+    ("如果不一致：应进一步核查。", False),
+    ("不一致的情况并未发生。", False),
+    ("是否不一致：未能确认。", False),
+])
+def test_short_disagreement_label_is_an_explicit_verdict(verdict: str, expected: bool) -> None:
+    from knowledge_weaver.agent.service import _declares_conflict
+
+    raw = {"status": "answered", "claims": [{"text": verdict}]}
+    assert _declares_conflict(raw) is expected

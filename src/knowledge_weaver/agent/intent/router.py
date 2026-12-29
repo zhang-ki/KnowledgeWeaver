@@ -289,6 +289,9 @@ def _recommend_tools(
 
 _CALLEE_LOOKUP = re.compile(
     r"(?:调(?:用)?了?|使用(?:了)?|通过)(?:哪(?:个|一|种)|什么).{0,22}(?:函数|方法|接口)"
+    r"|(?:交给|来自|返回值|调用|调了|用的).{0,16}(?:函数|方法|helper|接口)"
+    r"|(?:被调函数|被调用的方法|调用了谁|调用的是谁)"
+    r"|\b(?:what|which|name|identify|give)\b.{0,48}\b(?:callee[s]?|helpers?|functions?|methods?)\b"
     r"|\b(?:what|which)\b.{0,34}\b(?:function|method|helper)\b.{0,48}\b(?:call|use|invoke)s?\b",
     re.IGNORECASE,
 )
@@ -316,15 +319,19 @@ class IntentRouter:
         # and transitive dependency questions on the graph route.
         if (
             on_demand and not outcome.fallback_triggered
-            and intent.primary_intent is IntentType.RELATION_ANALYSIS
-            and not intent.secondary_intents
+            and intent.primary_intent in (IntentType.RELATION_ANALYSIS, IntentType.CODE_UNDERSTANDING)
+            and set(intent.secondary_intents) <= {IntentType.RELATION_ANALYSIS, IntentType.CODE_UNDERSTANDING}
             and _CALLEE_LOOKUP.search(preprocessed.normalized_query)
             and not re.search(
-                r"调用链|上游|所有|依赖|影响|谁调|callers?|transitive|impact|call chain",
+                r"调用链|调用图|上游|所有|依赖|影响|谁(?:在)?调|哪(?:个|些|一个).{0,20}调用|被谁|调用方|追踪|间接|"
+                r"callers?|transitive|impact|upstream|downstream|call chain|call graph|trace_call_graph|"
+                r"dependenc|who calls|(?:function|method|helper)s? (?:use|call|invoke)s?\s+[\w.]+",
                 preprocessed.normalized_query, re.IGNORECASE,
             )
         ):
-            intent = intent.model_copy(update={"primary_intent": IntentType.CODE_UNDERSTANDING})
+            intent = intent.model_copy(update={
+                "primary_intent": IntentType.CODE_UNDERSTANDING, "secondary_intents": [],
+            })
         bypass = _should_bypass_retrieval(
             preprocessed=preprocessed,
             intent=intent,
