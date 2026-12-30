@@ -14,6 +14,13 @@ from .indexed import (
     EntityRetriever,
     SymbolRetriever,
 )
+from .multi_query import (
+    FourWayBackedRetriever,
+    StoreContextualChunkTextResolver,
+    expand_search_queries,
+    format_contextual_chunk_text,
+    fuse_retrieval_results_rrf,
+)
 from .rrf import RRF_K, reciprocal_rank_fusion
 
 __all__ = [
@@ -26,9 +33,14 @@ __all__ = [
     "CacheStateReceipt",
     "DenseRetriever",
     "EntityRetriever",
+    "FourWayBackedRetriever",
     "HybridRetriever",
     "RerankRecord",
     "RetrievalRun",
+    "StoreContextualChunkTextResolver",
     "SymbolRetriever",
+    "expand_search_queries",
+    "format_contextual_chunk_text",
+    "fuse_retrieval_results_rrf",
     "reciprocal_rank_fusion",
 ]

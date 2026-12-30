@@ -52,6 +52,7 @@ from knowledge_weaver.models import (
     SourceVersion,
 )
 from knowledge_weaver.ports import EmbeddingProvider, Extractor
+from knowledge_weaver.retrieval.multi_query import format_contextual_chunk_text
 from knowledge_weaver.storage.knowledge_store import PostgresKnowledgeStore
 
 from .schema import (
@@ -187,6 +188,7 @@ class PipelineService:
         extractor: Extractor | None = None,
         normative_source_ids: set[str] | frozenset[str] | None = None,
         chunk_config: ChunkConfig | None = None,
+        contextual_index_headers: bool = False,
         limits: ParseLimits | None = None,
         failure_injector: Callable[[str], None | Awaitable[None]] | None = None,
     ) -> None:
@@ -198,6 +200,7 @@ class PipelineService:
         self.extractor = extractor
         self.normative_source_ids = frozenset(normative_source_ids or ())
         self.chunk_config = chunk_config or ChunkConfig(fingerprint="kw-chunker-v1")
+        self.contextual_index_headers = contextual_index_headers
         self.limits = limits or ParseLimits()
         self.failure_injector = failure_injector
         index_root = self.data_dir / "indexes"
@@ -1297,6 +1300,15 @@ class PipelineService:
                     )
                 )
 
+    @staticmethod
+    async def _stored_ids(session: AsyncSession, model: Any, ids: list[str]) -> set[str]:
+        """Read keys only, in bounded batches below the PostgreSQL parameter limit."""
+        stored: set[str] = set()
+        for offset in range(0, len(ids), 8192):
+            stmt = select(model.id).where(model.id.in_(ids[offset : offset + 8192]))
+            stored.update(await session.scalars(stmt))
+        return stored
+
     async def _persist_chunks(self, session: AsyncSession, chunks: list[Chunk]) -> None:
         chunks_by_id = {chunk.id: chunk for chunk in chunks}
         external_parent_ids = {
@@ -1335,10 +1347,12 @@ class PipelineService:
                 )
                 remaining_ids.remove(chunk_id)
 
+        stored = await self._stored_ids(session, ChunkRow, list(chunks_by_id))
         for depth in sorted(set(depths.values())):
             for chunk in chunks:
-                if depths[chunk.id] != depth or await session.get(ChunkRow, chunk.id) is not None:
+                if depths[chunk.id] != depth or chunk.id in stored:
                     continue
+                stored.add(chunk.id)
                 session.add(
                     ChunkRow(
                         id=chunk.id,
@@ -1360,8 +1374,13 @@ class PipelineService:
         provenance: dict[str, Provenance],
         members: dict[str, set[str]],
     ) -> None:
+        await session.flush()
+        stored = await self._stored_ids(
+            session, ProvenanceRow, [item.id for item in provenance.values()]
+        )
         for provenance_row in provenance.values():
-            if await session.get(ProvenanceRow, provenance_row.id) is None:
+            if provenance_row.id not in stored:
+                stored.add(provenance_row.id)
                 session.add(
                     ProvenanceRow(
                         id=provenance_row.id,
@@ -1372,8 +1391,13 @@ class PipelineService:
                     )
                 )
             members.setdefault("provenance", set()).add(provenance_row.id)
+        await session.flush()
+        stored = await self._stored_ids(
+            session, EvidenceRow, [item.id for item in evidence.values()]
+        )
         for evidence_row in evidence.values():
-            if await session.get(EvidenceRow, evidence_row.id) is None:
+            if evidence_row.id not in stored:
+                stored.add(evidence_row.id)
                 session.add(
                     EvidenceRow(
                         id=evidence_row.id,
@@ -1386,8 +1410,13 @@ class PipelineService:
                     )
                 )
             members.setdefault("evidence", set()).add(evidence_row.id)
+        await session.flush()
+        stored = await self._stored_ids(
+            session, EntityRow, [item.id for item in extracted.entities]
+        )
         for entity_fact in extracted.entities:
-            if await session.get(EntityRow, entity_fact.id) is None:
+            if entity_fact.id not in stored:
+                stored.add(entity_fact.id)
                 session.add(
                     EntityRow(
                         id=entity_fact.id,
@@ -1399,8 +1428,13 @@ class PipelineService:
                     )
                 )
             members.setdefault("entity", set()).add(entity_fact.id)
+        await session.flush()
+        stored = await self._stored_ids(
+            session, MentionRow, [item.id for item in extracted.mentions]
+        )
         for mention_fact in extracted.mentions:
-            if await session.get(MentionRow, mention_fact.id) is None:
+            if mention_fact.id not in stored:
+                stored.add(mention_fact.id)
                 session.add(
                     MentionRow(
                         id=mention_fact.id,
@@ -1411,8 +1445,13 @@ class PipelineService:
                     )
                 )
             members.setdefault("mention", set()).add(mention_fact.id)
+        await session.flush()
+        stored = await self._stored_ids(
+            session, RelationRow, [item.id for item in extracted.relations]
+        )
         for relation_fact in extracted.relations:
-            if await session.get(RelationRow, relation_fact.id) is None:
+            if relation_fact.id not in stored:
+                stored.add(relation_fact.id)
                 session.add(
                     RelationRow(
                         id=relation_fact.id,
@@ -1424,6 +1463,8 @@ class PipelineService:
                     )
                 )
             members.setdefault("relation", set()).add(relation_fact.id)
+        await session.flush()
+        for relation_fact in extracted.relations:
             for evidence_ref in relation_fact.evidence_ids:
                 if await session.get(RelationEvidenceRow, (relation_fact.id, evidence_ref)) is None:
                     session.add(
@@ -1558,25 +1599,37 @@ class PipelineService:
             else []
         )
         doc_by_id = {row.id: row for row in doc_rows}
-        rows = [
-            {
-                "chunk_id": chunk.id,
-                "source_id": doc_by_id[chunk.document_id].source_id,
-                "text": chunk.text,
-            }
-            for chunk in chunks
-            if chunk.document_id in doc_by_id
-        ]
-        dense_rows = [
-            {
-                "chunk_id": chunk.id,
-                "source_id": doc_by_id[chunk.document_id].source_id,
-                "text": chunk.text,
-                "text_hash": chunk.text_hash,
-            }
-            for chunk in chunks
-            if chunk.document_id in doc_by_id
-        ]
+        rows: list[dict[str, Any]] = []
+        dense_rows: list[dict[str, Any]] = []
+        for chunk in chunks:
+            doc_row = doc_by_id.get(chunk.document_id)
+            if doc_row is None:
+                continue
+            indexed_text = (
+                format_contextual_chunk_text(doc_row.relative_path, chunk)
+                if getattr(self, "contextual_index_headers", False)
+                else chunk.text
+            )
+            indexed_hash = (
+                sha256_text(indexed_text)
+                if getattr(self, "contextual_index_headers", False) and indexed_text != chunk.text
+                else chunk.text_hash
+            )
+            rows.append(
+                {
+                    "chunk_id": chunk.id,
+                    "source_id": doc_row.source_id,
+                    "text": indexed_text,
+                }
+            )
+            dense_rows.append(
+                {
+                    "chunk_id": chunk.id,
+                    "source_id": doc_row.source_id,
+                    "text": indexed_text,
+                    "text_hash": indexed_hash,
+                }
+            )
         paths = {
             "bm25": await asyncio.to_thread(self.bm25.build, corpus_id, generation_id, rows)
         }
@@ -1616,16 +1669,16 @@ class PipelineService:
                 evidence = evidence_rows.get(mention.evidence_id)
                 if evidence is None:
                     continue
-                chunk = chunk_by_id.get(evidence.chunk_id)
-                if chunk is None or chunk.document_id not in doc_by_id:
+                mention_chunk = chunk_by_id.get(evidence.chunk_id)
+                if mention_chunk is None or mention_chunk.document_id not in doc_by_id:
                     continue
                 entity = entities[mention.entity_id]
                 from knowledge_weaver.models import Entity
 
                 fact = Entity.model_validate(entity.payload)
                 record = {
-                    "chunk_id": chunk.id,
-                    "source_id": doc_by_id[chunk.document_id].source_id,
+                    "chunk_id": mention_chunk.id,
+                    "source_id": doc_by_id[mention_chunk.document_id].source_id,
                     "entity_id": fact.id,
                     "name": fact.canonical_name,
                     "namespace": fact.namespace,
@@ -1634,7 +1687,7 @@ class PipelineService:
                 }
                 entity_rows.append(
                     {
-                        "chunk_id": chunk.id,
+                        "chunk_id": mention_chunk.id,
                         "source_id": record["source_id"],
                         "entity_id": fact.id,
                         "canonical_name": fact.canonical_name,

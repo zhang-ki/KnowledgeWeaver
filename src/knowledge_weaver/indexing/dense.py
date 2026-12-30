@@ -99,21 +99,28 @@ def _document_identities(
     dimension: int,
     normalized: bool,
 ) -> tuple[tuple[str, str], ...]:
-    # The first pair is canonical. Accept old ports only as complete, matched
-    # document/configuration pairs, never by dimension or model name alone.
+    # The first pair is canonical. Accept old ports and pre-instruction query_prefix=""
+    # profiles as complete, matched document/configuration pairs whenever document_prefix
+    # itself is unchanged (Qwen3-Embedding documents use empty document_prefix in both modes).
     ports = {urlsplit(profile.endpoint_url).port}
     if isinstance(profile, LocalQwenProfile):
         ports.update((56338, 18638))
-    return (
-        embedding_fingerprints(profile, revision, dimension, normalized, "document"),
-        *(
-            embedding_fingerprints(
-                profile, revision, dimension, normalized, "document", legacy_port=port
-            )
-            for port in ports
-            if port is not None
-        ),
-    )
+    variants = [profile]
+    if profile.query_prefix:
+        variants.append(profile.model_copy(update={"query_prefix": ""}))
+    identities: list[tuple[str, str]] = []
+    for candidate in variants:
+        pair = embedding_fingerprints(candidate, revision, dimension, normalized, "document")
+        if pair not in identities:
+            identities.append(pair)
+        for port in ports:
+            if port is not None:
+                legacy_pair = embedding_fingerprints(
+                    candidate, revision, dimension, normalized, "document", legacy_port=port
+                )
+                if legacy_pair not in identities:
+                    identities.append(legacy_pair)
+    return tuple(identities)
 
 
 def _reusable_vector(provider: EmbeddingProvider, entry: _CachedVector) -> _CachedVector | None:

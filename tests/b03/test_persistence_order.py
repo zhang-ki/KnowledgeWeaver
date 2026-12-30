@@ -68,8 +68,13 @@ class RecordingSession:
 
 
 class RecordingChunkSession:
+    async def scalars(self, stmt: Any) -> list[str]:
+        self.read_batches.append(len(next(iter(stmt.compile().params.values()))))
+        return list(self.rows)
+
     def __init__(self, existing_ids: set[str] | None = None) -> None:
         self.rows = {chunk_id: object() for chunk_id in existing_ids or set()}
+        self.read_batches: list[int] = []
         self.pending: list[ChunkRow] = []
         self.added_ids: list[str] = []
         self.flushed_ids: list[list[str]] = []
@@ -94,6 +99,13 @@ class RecordingChunkSession:
 
 
 class RecordingFactSession:
+    async def scalars(self, stmt: Any) -> list[object]:
+        model = stmt.column_descriptions[0]["entity"]
+        return [key for row_type, key in self.rows if row_type is model]
+
+    async def flush(self) -> None:
+        pass
+
     def __init__(self) -> None:
         self.rows: dict[tuple[type[object], object], object] = {}
 
@@ -210,6 +222,14 @@ async def test_document_parent_is_flushed_before_block_children() -> None:
     parent_flush = session.events.index(("flush", None))
     block_add = session.events.index(("add", BlockRow))
     assert document_add < parent_flush < block_add
+
+
+@pytest.mark.asyncio
+async def test_chunk_lookup_is_bounded_and_skips_existing_ids() -> None:
+    session = RecordingChunkSession({"prior"})
+    ids = ["prior", *(str(n) for n in range(8192))]
+    assert await PipelineService._stored_ids(session, ChunkRow, ids) == {"prior"}
+    assert session.read_batches == [8192, 1]
 
 
 @pytest.mark.asyncio

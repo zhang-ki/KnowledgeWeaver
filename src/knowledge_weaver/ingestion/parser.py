@@ -90,6 +90,12 @@ class _VisibleHTMLTextParser(HTMLParser):
         self._end_line: int | None = None
         self._kind = BlockKind.paragraph
         self._hidden_stack: list[str] = []
+        self._table_starts: list[int] = []
+        self._sections: list[tuple[int, str]] = []
+        self._definitions: list[str] = []
+        self._heading_level = 0
+        self._term = False
+        self.paths: list[tuple[str, ...]] = []
 
     _VOID_TAGS = frozenset(
         {
@@ -138,7 +144,14 @@ class _VisibleHTMLTextParser(HTMLParser):
             return
         if tag in self._BLOCK_TAGS:
             self._flush()
+        if tag == "dl":
+            self._definitions.append("")
+        elif tag == "dt":
+            self._term = True
+        if tag == "table":
+            self._table_starts.append(len(self.blocks))
         if tag in {f"h{level}" for level in range(1, 7)}:
+            self._heading_level = int(tag[1])
             self._kind = BlockKind.heading
         elif tag == "pre":
             self._kind = BlockKind.code
@@ -152,6 +165,25 @@ class _VisibleHTMLTextParser(HTMLParser):
             return
         if tag in self._BLOCK_TAGS:
             self._flush()
+
+        if tag == "dl" and self._definitions:
+            self._definitions.pop()
+        elif tag == "dt":
+            self._term = False
+        if tag == "table" and self._table_starts:
+            start = self._table_starts.pop()
+            cells = self.blocks[start:]
+            # Keep compact tables together without creating unbounded evidence spans.
+            self.blocks[start:] = []
+            paths = self.paths[start:]
+            del self.paths[start:]
+            for (kind, value, first, last), path in zip(cells, paths, strict=True):
+                if len(self.blocks) > start and len(self.blocks[-1][1]) + len(value) < 640:
+                    _, prior, first, _ = self.blocks.pop()
+                    self.paths.pop()
+                    value = prior.rstrip() + " " + value.lstrip()
+                self.blocks.append((kind, value, first, last))
+                self.paths.append(path)
 
     def handle_data(self, data: str) -> None:
         if not data or self._hidden_stack:
@@ -181,6 +213,15 @@ class _VisibleHTMLTextParser(HTMLParser):
         if self._parts and self._start_line is not None and self._end_line is not None:
             value = "".join(self._parts)
             if value.strip():
+                if self._kind is BlockKind.heading:
+                    while self._sections and self._sections[-1][0] >= self._heading_level:
+                        self._sections.pop()
+                    self._sections.append((self._heading_level, value.strip()[:160]))
+                if self._term and self._definitions:
+                    self._definitions[-1] = value.strip()[:160]
+                self.paths.append(tuple(
+                    [name for _, name in self._sections] + [d for d in self._definitions if d]
+                ))
                 self.blocks.append((self._kind, value, self._start_line, self._end_line))
         self._parts = []
         self._start_line = None
@@ -211,13 +252,13 @@ def _html_specs(text: str, relative_path: str) -> list[_BlockSpec]:
     parser.close()
     parser._flush()
     specs: list[_BlockSpec] = []
-    for kind, value, line_start, line_end in parser.blocks:
+    for (kind, value, line_start, line_end), path in zip(parser.blocks, parser.paths, strict=True):
         locator = MarkdownLocator(
             path=relative_path,
             line_start=line_start,
             line_end=max(line_start, line_end),
         )
-        specs.append(_BlockSpec(kind=kind, text=value, locator=locator))
+        specs.append(_BlockSpec(kind=kind, text=value, locator=locator, heading_path=path))
     return specs
 
 

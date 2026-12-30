@@ -19,6 +19,7 @@ from .paths import (
     SUPPORTED_SUFFIXES,
     PathSafetyError,
     is_link_or_reparse,
+    is_supported_path,
     normalize_root,
     resolve_relative_file,
     sha256_file,
@@ -249,8 +250,7 @@ class ManifestBuilder:
 
             for name in sorted(filenames, key=str.casefold):
                 candidate = parent / name
-                suffix = candidate.suffix.casefold()
-                if suffix not in supported:
+                if not is_supported_path(source.kind, candidate.name):
                     unsupported_count += 1
                     continue
                 candidates.append(candidate)

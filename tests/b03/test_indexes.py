@@ -38,6 +38,17 @@ def short_tmp_path():
         yield Path(directory)
 
 
+def test_local_qwen_profile_uses_instruction_prefix_by_default() -> None:
+    profile = LocalQwenProfile.from_environment(
+        {
+            "KW_EMBEDDING_BASE_URL": "http://127.0.0.1:18638/v1",
+            "KW_EMBEDDING_MODEL": "kw-acceptance-embedding",
+        }
+    )
+    assert profile.query_prefix.startswith("Instruct: Given a web search query")
+    assert profile.document_prefix == ""
+
+
 def _context(
     corpus_id: str, generation_id: str, source_ids: list[str] | None = None
 ) -> QueryContext:

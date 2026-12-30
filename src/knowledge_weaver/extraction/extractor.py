@@ -32,7 +32,9 @@ def _is_python_source(
         if source_kind is not SourceKind.python_repo:
             return False
         # Repository sources jointly index Python code and companion documentation files.
-        return suffix not in REPO_DOC_SUFFIXES
+        return suffix not in REPO_DOC_SUFFIXES and (
+            PurePosixPath(relative_path).name.casefold() != "readme"
+        )
     # Direct ExtractionRequest callers predate source-kind routing. Retain their
     # source-format fallback while ingested documents use the authoritative kind.
     return suffix in PYTHON_CODE_SUFFIXES

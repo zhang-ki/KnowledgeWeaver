@@ -88,7 +88,10 @@ def is_link_or_reparse(path: Path) -> bool:
 
 
 def is_supported_path(source_kind: SourceKind, relative_path: str) -> bool:
-    return Path(relative_path).suffix.casefold() in SUPPORTED_SUFFIXES[source_kind]
+    path = Path(relative_path)
+    if source_kind == SourceKind.python_repo and path.name.casefold() == "readme":
+        return True
+    return path.suffix.casefold() in SUPPORTED_SUFFIXES[source_kind]
 
 
 def validate_docx_archive(path: Path) -> None:

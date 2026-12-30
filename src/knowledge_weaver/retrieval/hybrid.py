@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import math
+import re
 import time
 from collections.abc import Awaitable, Mapping
 from dataclasses import dataclass
@@ -59,6 +60,20 @@ class _ChannelOutcome:
     name: str
     result: RetrievalResult | None = None
     warning: str | None = None
+
+
+def channel_depth(text: str, requested: int) -> int:
+    """Give longer relational queries a wider vote before fusion, not a larger answer."""
+    if requested < 6 or requested >= 50:
+        return requested
+    if re.search(
+        r"\b(?:leads? to|results? in|subsequently|followed by|in order to|then)\b|依次|如何从|继而",
+        text, re.IGNORECASE,
+    ):
+        return 50
+    if len(re.findall(r"[一-鿿]", text)) >= 16:
+        return max(requested, 40)
+    return requested
 
 
 class HybridRetriever:
@@ -233,8 +248,11 @@ class HybridRetriever:
         try:
             if self.budget is not None:
                 reservation = await self.budget.reserve_tool_call()
+            depth = query.top_k
+            if name in {"dense", "bm25"} and len(self.channels) > 1:
+                depth = channel_depth(query.text, depth)
             channel_query = query.model_copy(
-                update={"top_k": self.channel_top_k.get(name, query.top_k)}
+                update={"top_k": self.channel_top_k.get(name, depth)}
             )
             result = await _until_deadline(
                 self.channels[name].retrieve(channel_query), query.context.deadline_utc

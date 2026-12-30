@@ -5,6 +5,7 @@ import math
 import re
 import unicodedata
 from collections import Counter
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -28,6 +29,26 @@ def tokenize(text: str) -> list[str]:
             if "CJK" in unicodedata.name(char, "") and unicodedata.category(char).startswith("L")
         )
     return result
+
+
+@lru_cache(maxsize=4)
+def _postings(
+    path: Path, _stamp: tuple[int, int, int]
+) -> tuple[dict[str, tuple[int, int]], dict[str, list[tuple[str, str, int, int]]]]:
+    """Cache immutable index data only. Term statistics are scoped at query time."""
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    if payload.get("version") != TOKENIZER_VERSION:
+        raise ValueError("BM25 tokenizer version mismatch")
+    totals: dict[str, tuple[int, int]] = {}
+    postings: dict[str, list[tuple[str, str, int, int]]] = {}
+    for row in payload["documents"]:
+        source = row["source_id"]
+        length = row["length"]
+        n, size = totals.get(source, (0, 0))
+        totals[source] = (n + 1, size + length)
+        for term, frequency in Counter(row["terms"]).items():
+            postings.setdefault(term, []).append((source, row["chunk_id"], length, frequency))
+    return totals, postings
 
 
 class Bm25Index:
@@ -63,33 +84,27 @@ class Bm25Index:
         path = self.root / query.context.corpus_id / query.context.generation_id / "bm25.json"
         if not path.exists():
             return []
-        payload = json.loads(path.read_text(encoding="utf-8"))
-        if payload.get("version") != TOKENIZER_VERSION:
-            raise ValueError("BM25 tokenizer version mismatch")
-        terms = tokenize(query.text)
-        if not terms:
+        stat = path.stat()
+        totals, postings = _postings(path.resolve(), (stat.st_mtime_ns, stat.st_size, stat.st_ino))
+        allowed = set(totals)
+        if query.context.source_ids is not None:
+            allowed.intersection_update(query.context.source_ids)
+        n = sum(totals[source][0] for source in allowed)
+        if not n:
             return []
-        docs = payload["documents"]
-        allowed = None if query.context.source_ids is None else set(query.context.source_ids)
-        docs = [row for row in docs if allowed is None or row["source_id"] in allowed]
-        n = len(docs)
-        avgdl = sum(row["length"] for row in docs) / n if n else 0.0
-        df = Counter(term for row in docs for term in set(row["terms"]))
-        scored: list[tuple[str, float]] = []
-        for row in docs:
-            counts = Counter(row["terms"])
-            score = 0.0
-            for term in terms:
-                frequency = counts[term]
-                if not frequency:
-                    continue
-                idf = math.log(1 + (n - df[term] + 0.5) / (df[term] + 0.5))
-                denominator = frequency + self.k1 * (
-                    1 - self.b + self.b * row["length"] / max(avgdl, 1)
-                )
-                score += idf * frequency * (self.k1 + 1) / denominator
-            if score > 0:
-                scored.append((row["chunk_id"], score))
+        avgdl = sum(totals[source][1] for source in allowed) / n
+        scores: dict[str, float] = {}
+        for term in tokenize(query.text):
+            matches = [row for row in postings.get(term, []) if row[0] in allowed]
+            df = len(matches)
+            if not df:
+                continue
+            idf = math.log(1 + (n - df + 0.5) / (df + 0.5))
+            for _, chunk_id, length, frequency in matches:
+                denominator = frequency + self.k1 * (1 - self.b + self.b * length / max(avgdl, 1))
+                score = idf * frequency * (self.k1 + 1) / denominator
+                scores[chunk_id] = scores.get(chunk_id, 0.0) + score
+        scored = list(scores.items())
         scored.sort(key=lambda item: (-item[1], item[0]))
         return [
             IndexCandidate(

@@ -26,6 +26,32 @@ from .text_coordinates import TextCoordinates
 
 DEFAULT_MAX_LEAF_CHUNKS = 10_000
 
+B08_RETRIEVAL_CHUNK_CONFIG = ChunkConfig(
+    target_chars=560,
+    max_chars=900,
+    overlap_chars=160,
+    fingerprint="kw-chunker-b08-v2",
+)
+
+_SENTENCE_SEPARATORS: tuple[str, ...] = (
+    "\n\n",
+    "\n",
+    "。",
+    "！",
+    "？",
+    "；",
+    ". ",
+    "! ",
+    "? ",
+    "; ",
+    "，",
+    ", ",
+    " ",
+    "\t",
+)
+_PUNCT_KEEP_WITH_LEFT: frozenset[str] = frozenset({"。", "！", "？", "；", "，"})
+_MAX_SECTION_PARENT_CHARS = 4_800
+
 
 class ChunkLimitExceeded(ValueError):
     """Raised instead of silently truncating a source that exceeds its leaf limit."""
@@ -42,10 +68,18 @@ class _SpanSlice:
 class StructuralChunker:
     """Create deterministic parent/leaf chunks while retaining source-backed spans."""
 
-    def __init__(self, max_leaf_chunks: int = DEFAULT_MAX_LEAF_CHUNKS) -> None:
+    def __init__(
+        self,
+        max_leaf_chunks: int = DEFAULT_MAX_LEAF_CHUNKS,
+        *,
+        sentence_aware: bool = False,
+        section_parents: bool = False,
+    ) -> None:
         if max_leaf_chunks < 1:
             raise ValueError("max_leaf_chunks must be positive")
         self.max_leaf_chunks = max_leaf_chunks
+        self.sentence_aware = sentence_aware
+        self.section_parents = section_parents
 
     def split(self, document: Document, config: ChunkConfig) -> list[Chunk]:
         return self.split_many([document], config)[0]
@@ -130,8 +164,16 @@ class StructuralChunker:
                 sha256_text(block.text),
             )
 
+        section_parent_by_block: dict[str, str] = {}
+        section_parent_chunks: dict[str, Chunk] = {}
+        if self.section_parents:
+            section_parent_by_block, section_parent_chunks = self._build_section_parents(
+                document, blocks, config
+            )
+
         output: list[Chunk] = []
         leaf_count = 0
+        emitted_section_parents: set[str] = set()
 
         def append_chunk(chunk: Chunk) -> None:
             nonlocal leaf_count
@@ -145,8 +187,16 @@ class StructuralChunker:
             output.append(chunk)
 
         for block in blocks:
+            sec_parent_id = section_parent_by_block.get(block.id)
+            if sec_parent_id is not None and sec_parent_id not in emitted_section_parents:
+                emitted_section_parents.add(sec_parent_id)
+                append_chunk(section_parent_chunks[sec_parent_id])
             parent_block_id = parent_block_ids.get(block.id)
-            parent_id = block_chunk_ids.get(parent_block_id) if parent_block_id else None
+            parent_id = (
+                block_chunk_ids.get(parent_block_id)
+                if parent_block_id
+                else sec_parent_id
+            )
             block_has_children = bool(child_ids.get(block.id))
             block_is_parent = is_parent[block.id]
 
@@ -446,7 +496,12 @@ class StructuralChunker:
                 gap_text = document.normalized_text[source_start:source_end]
                 if not gap_text.strip():
                     continue
-                ranges = _natural_ranges(gap_text, config, self.max_leaf_chunks)
+                ranges = _natural_ranges(
+                    gap_text,
+                    config,
+                    self.max_leaf_chunks,
+                    sentence_aware=self.sentence_aware,
+                )
                 for index, (local_start, local_end) in enumerate(ranges):
                     leaf_start = source_start + local_start
                     leaf_end = source_start + local_end
@@ -510,6 +565,72 @@ class StructuralChunker:
             )
         ]
 
+    def _build_section_parents(
+        self,
+        document: Document,
+        blocks: list[Block],
+        config: ChunkConfig,
+    ) -> tuple[dict[str, str], dict[str, Chunk]]:
+        """Group non-Python heading + body blocks under a section-level parent chunk (P1-5)."""
+        if not blocks or any(isinstance(b.locator, PythonLocator) for b in blocks):
+            return {}, {}
+        parent_by_block: dict[str, str] = {}
+        parent_chunks: dict[str, Chunk] = {}
+        idx = 0
+        while idx < len(blocks):
+            head = blocks[idx]
+            if head.kind is not BlockKind.heading or not head.heading_path:
+                idx += 1
+                continue
+            head_prefix = tuple(head.heading_path)
+            member_blocks: list[Block] = [head]
+            sec_end = head.end
+            j = idx + 1
+            while j < len(blocks):
+                cand = blocks[j]
+                if cand.kind is BlockKind.heading:
+                    break
+                cand_hp = tuple(cand.heading_path)
+                if cand_hp[: len(head_prefix)] != head_prefix:
+                    break
+                if (
+                    getattr(head.locator, "kind", None) == "pdf"
+                    and getattr(cand.locator, "page", None) != getattr(head.locator, "page", None)
+                ):
+                    break
+                if cand.end - head.start > _MAX_SECTION_PARENT_CHARS:
+                    break
+                member_blocks.append(cand)
+                sec_end = max(sec_end, cand.end)
+                j += 1
+            if len(member_blocks) >= 2 and sec_end > head.start:
+                sec_text = document.normalized_text[head.start : sec_end]
+                if sec_text.strip():
+                    sec_path = ["section", head.id, "parent"]
+                    sec_chunk = self._make_chunk(
+                        document,
+                        head,
+                        text=sec_text,
+                        spans=[
+                            ChunkSpan(
+                                chunk_start=0,
+                                chunk_end=len(sec_text),
+                                document_start=head.start,
+                                document_end=sec_end,
+                                locator=_slice_locator(document, head, head.start, sec_end),
+                            )
+                        ],
+                        parent_id=None,
+                        is_leaf=False,
+                        path=sec_path,
+                        config=config,
+                    )
+                    parent_chunks[sec_chunk.id] = sec_chunk
+                    for mb in member_blocks:
+                        parent_by_block[mb.id] = sec_chunk.id
+            idx = j
+        return parent_by_block, parent_chunks
+
     def _split_oversized_block(
         self,
         document: Document,
@@ -518,9 +639,20 @@ class StructuralChunker:
         parent_id: str,
     ) -> list[Chunk]:
         if block.kind is BlockKind.table and block.table_cells:
-            slices = _table_slices(block, config, self.max_leaf_chunks)
+            slices = _table_slices(
+                block,
+                config,
+                self.max_leaf_chunks,
+                sentence_aware=self.sentence_aware,
+            )
         else:
-            slices = _plain_slices(document, block, config, self.max_leaf_chunks)
+            slices = _plain_slices(
+                document,
+                block,
+                config,
+                self.max_leaf_chunks,
+                sentence_aware=self.sentence_aware,
+            )
         leaves: list[Chunk] = []
         for index, item in enumerate(slices):
             if not item.text:
@@ -604,7 +736,11 @@ def _cell_locator(locator: Locator, cell: CellRange) -> Locator:
 
 
 def _table_slices(
-    block: Block, config: ChunkConfig, max_leaf_chunks: int
+    block: Block,
+    config: ChunkConfig,
+    max_leaf_chunks: int,
+    *,
+    sentence_aware: bool = False,
 ) -> list[_SpanSlice]:
     rendered, cell_ranges = render_table_cells(block.table_cells)
     if rendered != block.text:
@@ -612,7 +748,9 @@ def _table_slices(
     row_parts: dict[int, list[tuple[CellRange, Locator, str]]] = {}
     for cell in cell_ranges:
         cell_text = block.text[cell.start : cell.end]
-        for start, end in _natural_ranges(cell_text, config, max_leaf_chunks):
+        for start, end in _natural_ranges(
+            cell_text, config, max_leaf_chunks, sentence_aware=sentence_aware
+        ):
             clipped = CellRange(
                 row=cell.row,
                 column=cell.column,
@@ -680,6 +818,8 @@ def _plain_slices(
     block: Block,
     config: ChunkConfig,
     max_leaf_chunks: int,
+    *,
+    sentence_aware: bool = False,
 ) -> list[_SpanSlice]:
     if isinstance(block.locator, PythonLocator):
         statement_ranges = _python_statement_ranges(document, block)
@@ -692,7 +832,9 @@ def _plain_slices(
                 else:
                     ranges = [
                         (start + left, start + right)
-                        for left, right in _natural_ranges(text, config, max_leaf_chunks)
+                        for left, right in _natural_ranges(
+                            text, config, max_leaf_chunks, sentence_aware=sentence_aware
+                        )
                     ]
                 for left, right in ranges:
                     slice_text = document.normalized_text[left:right]
@@ -727,7 +869,9 @@ def _plain_slices(
     ranges = (
         _txt_ranges(len(block.text), config, max_leaf_chunks)
         if coordinates is not None
-        else _natural_ranges(block.text, config, max_leaf_chunks)
+        else _natural_ranges(
+            block.text, config, max_leaf_chunks, sentence_aware=sentence_aware
+        )
     )
     result = []
     for left, right in ranges:
@@ -983,6 +1127,8 @@ def _natural_ranges(
     text: str,
     config: ChunkConfig,
     max_ranges: int = DEFAULT_MAX_LEAF_CHUNKS,
+    *,
+    sentence_aware: bool = False,
 ) -> list[tuple[int, int]]:
     if not text:
         return []
@@ -991,6 +1137,7 @@ def _natural_ranges(
     result: list[tuple[int, int]] = []
     start = 0
     target = min(config.target_chars, config.max_chars)
+    separators = _SENTENCE_SEPARATORS if sentence_aware else ("\n", " ", "\t")
     while start < len(text):
         hard_end = min(len(text), start + config.max_chars)
         if hard_end == len(text):
@@ -998,12 +1145,33 @@ def _natural_ranges(
         else:
             preferred = min(hard_end, start + target)
             search_start = min(hard_end, start + max(1, target // 2))
-            candidates = [
-                text.rfind(separator, search_start, preferred)
-                for separator in ("\n", " ", "\t")
-            ]
-            boundary = max(candidates)
-            end = boundary if boundary > start else hard_end
+            if sentence_aware:
+                end = -1
+                for sep in separators:
+                    window_hi = (
+                        hard_end
+                        if sep in ("\n\n", "\n", "。", "！", "？", "；", ". ", "! ", "? ", "; ")
+                        else preferred
+                    )
+                    pos = text.rfind(sep, search_start, window_hi)
+                    if pos > start:
+                        cand_end = (
+                            pos + len(sep)
+                            if sep in _PUNCT_KEEP_WITH_LEFT or sep.endswith(" ")
+                            else pos
+                        )
+                        if start < cand_end <= hard_end:
+                            end = cand_end
+                            break
+                if end <= start:
+                    end = hard_end
+            else:
+                candidates = [
+                    text.rfind(separator, search_start, preferred)
+                    for separator in separators
+                ]
+                boundary = max(candidates)
+                end = boundary if boundary > start else hard_end
         if end <= start:
             end = hard_end
         if len(result) >= max_ranges:
@@ -1011,6 +1179,22 @@ def _natural_ranges(
         result.append((start, end))
         if end >= len(text):
             break
-        next_start = max(start + 1, end - config.overlap_chars)
+        raw_next = max(start + 1, end - config.overlap_chars)
+        if sentence_aware and raw_next < end:
+            snap_lo = max(start + 1, raw_next - 48)
+            snap_hi = min(end - 1, raw_next + 48)
+            snapped = raw_next
+            for sep in ("\n", "。", "！", "？", "；", ". ", "; ", " "):
+                idx = text.find(sep, snap_lo, snap_hi)
+                if idx >= snap_lo:
+                    cand = idx + len(sep)
+                    while cand < end and text[cand] in (" ", "\t", "\n"):
+                        cand += 1
+                    if start < cand < end:
+                        snapped = cand
+                        break
+            next_start = snapped
+        else:
+            next_start = raw_next
         start = next_start
     return result
