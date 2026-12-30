@@ -14,6 +14,7 @@ param(
     [int]$UiPort = 8501,
     [int]$LocalChatPort = 56337,
     [ValidateRange(1, 65535)][int]$LocalEmbedPort = 18638,
+    [ValidateRange(1, 65535)][int]$LocalRerankPort = 18639,
     [ValidateRange(0, 65535)][int]$PostgresPort = 0,
     [ValidateRange(0, 65535)][int]$QdrantPort = 0,
     [string]$CorpusId = "",
@@ -22,6 +23,8 @@ param(
     [string]$AllowedRoots = "",
     [string]$EmbeddingUrl = "",
     [string]$EmbeddingModel = "",
+    [string]$RerankUrl = "",
+    [string]$RerankModel = "",
     [string]$LocalChatUrl = "",
     [string]$LocalChatModel = "",
     [string]$PythonExe = "",
@@ -31,6 +34,8 @@ param(
     [switch]$NoMqBridge,
     [switch]$WithMqBridge,
     [switch]$WithLocalChatModel,
+    [switch]$NoLocalReranker,
+    [switch]$CpuOnly,
     [switch]$NoLocalModels,
     [switch]$Restart,
     [switch]$SkipDockerLaunch,
@@ -63,6 +68,36 @@ function Read-DotEnvMap {
 }
 
 # The port routes local traffic and is not part of the embedding identity.
+function Get-KwManagedEmbedPort {
+    param($ProcessInfo, [string]$Executable, [string]$Model)
+    if (-not $ProcessInfo -or $ProcessInfo.ExecutablePath -ine $Executable) { return }
+    $line = $ProcessInfo.CommandLine
+    if ($line -notmatch '(?:^|\s)--embedding(?:\s|$)' -or
+        $line -notmatch '(?:^|\s)--alias\s+"?kw-acceptance-embedding"?(?:\s|$)' -or
+        $line -notmatch ('(?:^|\s)--model\s+"?' + [regex]::Escape($Model) + '"?(?:\s|$)') -or
+        $line -notmatch '(?:^|\s)--host\s+"?127\.0\.0\.1"?(?:\s|$)') { return }
+    if ($line -match '(?:^|\s)--port\s+"?(\d{1,5})"?(?:\s|$)') { return [int]$Matches[1] }
+}
+
+function Stop-KwPreviousEmbedding {
+    param([int]$ManagedId, [int]$NextPort, [string]$Executable, [string]$Model)
+    if ($ManagedId -le 0) { return }
+    $handle = Get-Process -Id $ManagedId -ErrorAction SilentlyContinue
+    if (-not $handle -or $handle.ProcessName -ne 'llama-server') { return }
+    $info = Get-CimInstance Win32_Process -Filter "ProcessId=$ManagedId"
+    $port = Get-KwManagedEmbedPort $info $Executable $Model
+    if (-not $port -or $port -eq $NextPort) { return }
+    $listener = Get-NetTCPConnection -State Listen -LocalAddress 127.0.0.1 -LocalPort $port -ErrorAction SilentlyContinue
+    if (-not $listener -or $listener.OwningProcess -ne $ManagedId) {
+        throw "Cannot verify the previous KW embedding listener on port $port."
+    }
+    if (-not $handle.HasExited) {
+        $handle.Kill()
+        if (-not $handle.WaitForExit(10000)) { throw "KW embedding process did not exit." }
+    }
+    Write-Host "[KW] Released managed embedding port $port."
+}
+
 function Test-KwEmbeddingReady {
     param([int]$Port, [string]$Model)
     $url = "http://127.0.0.1:$Port/v1"
@@ -73,6 +108,19 @@ function Test-KwEmbeddingReady {
         $reply = Invoke-RestMethod -Uri "$url/embeddings" -Method Post -ContentType "application/json" -Body $body -TimeoutSec 8 -MaximumRedirection 0
         $vector = $reply.data[0].embedding
         return ($vector -is [array] -and $vector.Length -gt 0 -and $vector[0] -is [ValueType])
+    } catch { return $false }
+}
+
+function Test-KwRerankReady {
+    param([int]$Port, [string]$Model)
+    $url = "http://127.0.0.1:$Port/v1"
+    try {
+        $models = Invoke-RestMethod -Uri "$url/models" -TimeoutSec 3 -MaximumRedirection 0
+        if (@($models.data.id) -cnotcontains $Model) { return $false }
+        $body = @{ model = $Model; query = "readiness"; documents = @("readiness check"); top_n = 1 } | ConvertTo-Json -Compress
+        $reply = Invoke-RestMethod -Uri "$url/rerank" -Method Post -ContentType "application/json" -Body $body -TimeoutSec 8 -MaximumRedirection 0
+        $first = $reply.results[0]
+        return ($null -ne $first -and ($first.relevance_score -is [ValueType] -or $first.score -is [ValueType]))
     } catch { return $false }
 }
 
@@ -298,6 +346,9 @@ $env:KW_QDRANT_API_KEY = $composeEnv["KW_QDRANT_API_KEY"]
 $env:KW_API_URL = "http://127.0.0.1:$ApiPort"
 if ($EmbeddingUrl) { $env:KW_EMBEDDING_BASE_URL = $EmbeddingUrl }
 if ($EmbeddingModel) { $env:KW_EMBEDDING_MODEL = $EmbeddingModel }
+if ($RerankUrl) { $env:KW_RERANK_BASE_URL = $RerankUrl }
+if ($RerankModel) { $env:KW_RERANK_MODEL = $RerankModel }
+if ($NoLocalReranker) { $env:KW_RERANK_ENABLED = "false" }
 if ($LocalChatUrl) { $env:KW_LOCAL_CHAT_URL = $LocalChatUrl }
 if ($LocalChatModel) { $env:KW_LOCAL_CHAT_MODEL = $LocalChatModel }
 
@@ -341,22 +392,24 @@ if ($CorpusId) {
 New-Item -ItemType Directory -Path $RunDir -Force | Out-Null
 
 $pids = [ordered]@{
-    started_at      = (Get-Date).ToString("o")
-    kw_home         = $KwHome
-    kw_source_dir   = $KwSourceDir
-    api_port        = $ApiPort
-    ui_port         = $UiPort
-    llama_chat_pid  = $null
-    llama_embed_pid = $null
-    api_pid         = $null
-    ui_pid          = $null
-    bridge_pid      = $null
+    started_at       = (Get-Date).ToString("o")
+    kw_home          = $KwHome
+    kw_source_dir    = $KwSourceDir
+    api_port         = $ApiPort
+    ui_port          = $UiPort
+    llama_chat_pid   = $null
+    llama_embed_pid  = $null
+    llama_rerank_pid = $null
+    api_pid          = $null
+    ui_pid           = $null
+    bridge_pid       = $null
 }
 if (Test-Path $PidFile) {
     try {
         $prev = Get-Content $PidFile -Raw | ConvertFrom-Json
         if ($prev.llama_chat_pid -and (Get-Process -Id $prev.llama_chat_pid -ErrorAction SilentlyContinue)) { $pids.llama_chat_pid = $prev.llama_chat_pid }
         if ($prev.llama_embed_pid -and (Get-Process -Id $prev.llama_embed_pid -ErrorAction SilentlyContinue)) { $pids.llama_embed_pid = $prev.llama_embed_pid }
+        if ($prev.llama_rerank_pid -and (Get-Process -Id $prev.llama_rerank_pid -ErrorAction SilentlyContinue)) { $pids.llama_rerank_pid = $prev.llama_rerank_pid }
         if ($prev.api_pid -and (Get-Process -Id $prev.api_pid -ErrorAction SilentlyContinue)) { $pids.api_pid = $prev.api_pid }
         if ($prev.ui_pid -and (Get-Process -Id $prev.ui_pid -ErrorAction SilentlyContinue)) { $pids.ui_pid = $prev.ui_pid }
         if ($prev.bridge_pid -and (Get-Process -Id $prev.bridge_pid -ErrorAction SilentlyContinue)) { $pids.bridge_pid = $prev.bridge_pid }
@@ -402,11 +455,36 @@ if ($hasRemoteLlm) {
     Write-Warning "[KW] 请设置环境变量，或参考 scripts\local.env.example 配置 .kw\secrets\local.env 后重启。"
 }
 
-# 4.6 本地模型服务（默认仅自动拉起轻量级本地向量模型 Qwen3-Embedding-0.6B:18638；本地 4B 对话模型仅在 -WithLocalChatModel 时启动）
+# 4.6 本地模型服务（默认仅自动拉起轻量级本地向量模型 Qwen3-Embedding-0.6B:18638 与本地精排模型 Qwen3-Reranker-0.6B:18639；优先使用 CUDA GPU 加速并自动回退 CPU）
 if (-not $NoLocalModels) {
-    $llamaExe = "D:\agent\models\qwen3.5-4b\.runtime\llama-b11424\llama-server.exe"
+    $llamaCudaExe = "D:\agent\models\llama-cpp-cuda\llama-server.exe"
+    $llamaCpuExe = "D:\agent\models\qwen3.5-4b\.runtime\llama-b11424\llama-server.exe"
+    $useGpu = $false
+    if (-not $CpuOnly -and (Test-Path $llamaCudaExe) -and (Test-Path (Join-Path (Split-Path $llamaCudaExe -Parent) "ggml-cuda.dll"))) {
+        $smi = Get-Command nvidia-smi -ErrorAction SilentlyContinue
+        if ($smi) {
+            $prevPref = $ErrorActionPreference
+            $ErrorActionPreference = "Continue"
+            try {
+                & nvidia-smi -L 2>$null | Out-Null
+                $useGpu = ($LASTEXITCODE -eq 0)
+            } finally {
+                $ErrorActionPreference = $prevPref
+            }
+        }
+    }
+    $llamaExe = if ($useGpu) { $llamaCudaExe } else { $llamaCpuExe }
+    $modelSlots = if ($useGpu) { 4 } else { 1 }
+    $modelContext = 4096 * $modelSlots
+    $nGpuLayers = if ($useGpu) { "99" } else { "0" }
+    if ($useGpu) {
+        Write-Host "[KW] 本地模型运行时: CUDA GPU 加速 ($llamaExe, --n-gpu-layers $nGpuLayers)" -ForegroundColor Green
+    } else {
+        Write-Host "[KW] 本地模型运行时: CPU 模式 ($llamaExe, --n-gpu-layers 0)" -ForegroundColor DarkCyan
+    }
     $chatGguf = "D:\agent\models\qwen3.5-4b\Qwen3.5-4B-Q4_K_M.gguf"
     $embedGguf = "D:\agent\models\qwen3-embedding-0.6b-gguf\Qwen3-Embedding-0.6B-Q8_0.gguf"
+    $rerankGguf = "D:\agent\models\qwen3-reranker-0.6b-gguf\Qwen3-Reranker-0.6B-Q8_0.gguf"
 
     if ($WithLocalChatModel -and -not $env:KW_LOCAL_CHAT_URL) {
         if (Test-TcpPort -Port $LocalChatPort) {
@@ -419,7 +497,7 @@ if (-not $NoLocalModels) {
                 -ArgumentList @(
                     "--host", "127.0.0.1", "--port", "$LocalChatPort",
                     "--model", $chatGguf, "--alias", "qwen3.5-4b-local",
-                    "--ctx-size", "8192", "--threads", "6", "--parallel", "1", "--n-gpu-layers", "0"
+                    "--ctx-size", "8192", "--threads", "6", "--parallel", "1", "--n-gpu-layers", "$nGpuLayers"
                 ) `
                 -WorkingDirectory (Split-Path $llamaExe -Parent) `
                 -WindowStyle Hidden `
@@ -450,6 +528,7 @@ if (-not $NoLocalModels) {
     if (-not $env:KW_EMBEDDING_BASE_URL) {
         $embedModel = "kw-acceptance-embedding"
         if ($env:KW_EMBEDDING_MODEL) { $embedModel = $env:KW_EMBEDDING_MODEL }
+        $previousEmbedPid = $pids.llama_embed_pid
         if (Test-TcpPort -Port $LocalEmbedPort) {
             if (-not (Test-KwEmbeddingReady -Port $LocalEmbedPort -Model $embedModel)) {
                 throw "[KW] 端口 $LocalEmbedPort 上的服务未通过模型名和向量响应检查，拒绝复用。"
@@ -465,7 +544,7 @@ if (-not $NoLocalModels) {
                 -ArgumentList @(
                     "--host", "127.0.0.1", "--port", "$LocalEmbedPort",
                     "--model", $embedGguf, "--alias", "kw-acceptance-embedding",
-                    "--ctx-size", "4096", "--parallel", "1", "--threads", "4", "--n-gpu-layers", "0",
+                    "--ctx-size", "$modelContext", "--parallel", "$modelSlots", "--threads", "4", "--n-gpu-layers", "$nGpuLayers",
                     "--embedding", "--pooling", "last", "--embd-normalize", "2", "--no-webui"
                 ) `
                 -WorkingDirectory (Split-Path $llamaExe -Parent) `
@@ -491,8 +570,63 @@ if (-not $NoLocalModels) {
         } else {
             throw "[KW] 缺少本地向量模型或运行文件。请配置 -EmbeddingUrl 或显式使用 -NoLocalModels。"
         }
+        # Only retire our previous process once the replacement passed its health check.
+        if ($Restart -and $previousEmbedPid) {
+            Stop-KwPreviousEmbedding $previousEmbedPid $LocalEmbedPort $llamaExe $embedGguf
+            if ($pids.llama_embed_pid -eq $previousEmbedPid -and
+                -not (Get-Process -Id $previousEmbedPid -ErrorAction SilentlyContinue)) {
+                $pids.llama_embed_pid = $null
+            }
+        }
         $env:KW_EMBEDDING_BASE_URL = "http://127.0.0.1:$LocalEmbedPort/v1"
         $env:KW_EMBEDDING_MODEL = $embedModel
+    }
+
+    if (-not $NoLocalReranker -and -not $env:KW_RERANK_BASE_URL) {
+        $rerankModel = "kw-local-reranker"
+        if ($env:KW_RERANK_MODEL) { $rerankModel = $env:KW_RERANK_MODEL }
+        if (Test-TcpPort -Port $LocalRerankPort) {
+            if (Test-KwRerankReady -Port $LocalRerankPort -Model $rerankModel) {
+                Write-Host "[KW] 已验证并复用本地精排服务 (127.0.0.1:$LocalRerankPort)。" -ForegroundColor Green
+                $env:KW_RERANK_BASE_URL = "http://127.0.0.1:$LocalRerankPort/v1"
+                $env:KW_RERANK_MODEL = $rerankModel
+            } else {
+                Write-Warning "[KW] 端口 $LocalRerankPort 未通过本地精排探针，跳过复用（精排降级为未启用）。"
+            }
+        } elseif ((Test-Path $llamaExe) -and (Test-Path $rerankGguf)) {
+            Write-Host "[KW] 正在后台启动本地精排模型 Qwen3-Reranker-0.6B (127.0.0.1:$LocalRerankPort)..." -ForegroundColor Cyan
+            $rerankProc = Start-Process -FilePath $llamaExe `
+                -ArgumentList @(
+                    "--host", "127.0.0.1", "--port", "$LocalRerankPort",
+                    "--model", $rerankGguf, "--alias", $rerankModel,
+                    "--ctx-size", "4096", "--parallel", "1", "--threads", "4", "--n-gpu-layers", "$nGpuLayers",
+                    "--reranking", "--no-webui"
+                ) `
+                -WorkingDirectory (Split-Path $llamaExe -Parent) `
+                -WindowStyle Hidden `
+                -RedirectStandardOutput (Join-Path $RunDir "llama-rerank.out.log") `
+                -RedirectStandardError (Join-Path $RunDir "llama-rerank.err.log") `
+                -PassThru
+            $pids.llama_rerank_pid = $rerankProc.Id
+            $modelDeadline = (Get-Date).AddSeconds(60)
+            $rerankUp = $false
+            while ((Get-Date) -lt $modelDeadline -and -not $rerankProc.HasExited) {
+                if (Test-KwRerankReady -Port $LocalRerankPort -Model $rerankModel) {
+                    $rerankUp = $true
+                    break
+                }
+                Start-Sleep -Seconds 2
+            }
+            if ($rerankUp -and -not $rerankProc.HasExited) {
+                $env:KW_RERANK_BASE_URL = "http://127.0.0.1:$LocalRerankPort/v1"
+                $env:KW_RERANK_MODEL = $rerankModel
+                Write-Host "[KW] 本地精排模型已就绪 (PID=$($rerankProc.Id), 127.0.0.1:$LocalRerankPort)。" -ForegroundColor Green
+            } else {
+                if (-not $rerankProc.HasExited) { $rerankProc.Kill() }
+                $pids.llama_rerank_pid = $null
+                Write-Warning "[KW] 本地精排模型在端口 $LocalRerankPort 启动失败，将自动降级为无精排模式（查看 llama-rerank.err.log）。"
+            }
+        }
     }
 }
 

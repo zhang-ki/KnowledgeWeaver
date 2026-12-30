@@ -10,6 +10,7 @@ from uuid import UUID, uuid5
 from knowledge_weaver.core.config import RuntimeSettings
 from knowledge_weaver.core.errors import ErrorCode, KnowledgeWeaverError
 from knowledge_weaver.ingestion.paths import PathSafetyError, normalize_root
+from knowledge_weaver.providers.local_reranker import LocalLlamaRerankProfile
 from knowledge_weaver.providers.profiles import LocalQwenProfile, OpenAIChatProfile
 
 _CORPUS_NAMESPACE = UUID("256bf6b7-a9db-5eac-944e-985ef155c9fe")
@@ -94,6 +95,7 @@ class AppConfig:
     qdrant_url: str | None
     qdrant_api_key: str | None
     embedding_profile: LocalQwenProfile | None
+    rerank_profile: LocalLlamaRerankProfile | None
     local_chat_endpoint: str | None
     local_chat_model: str | None
     runtime_settings: RuntimeSettings = field(default_factory=RuntimeSettings)
@@ -137,6 +139,7 @@ class AppConfig:
             raise ValueError("KW_EMBEDDING_BASE_URL and KW_EMBEDDING_MODEL must be set together")
         if has_embedding_endpoint and qdrant_url:
             embedding_profile = LocalQwenProfile.from_environment(env)
+        rerank_profile = LocalLlamaRerankProfile.from_environment(env)
 
         runtime_settings = RuntimeSettings.from_environment(env)
         chat_profile = _local_chat_profile(env)
@@ -167,6 +170,7 @@ class AppConfig:
             qdrant_url=qdrant_url,
             qdrant_api_key=qdrant_api_key,
             embedding_profile=embedding_profile,
+            rerank_profile=rerank_profile,
             local_chat_endpoint=chat_profile[0] if chat_profile else None,
             local_chat_model=chat_profile[1] if chat_profile else None,
             runtime_settings=runtime_settings,

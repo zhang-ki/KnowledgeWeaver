@@ -579,17 +579,22 @@ class KnowledgeWeaverMqBridge:
             if content_bytes is None:
                 return
         except httpx.HTTPError as exc:
+            status_code = (
+                exc.response.status_code
+                if isinstance(exc, httpx.HTTPStatusError) and exc.response is not None
+                else None
+            )
+            detail_tag = f"{exc.__class__.__name__}({status_code})" if status_code else exc.__class__.__name__
             if is_web_page or is_zip_archive:
                 _emit_sync_failed(
                     kw_source_id=known_kw_source_id,
                     error_code="SYNC_FETCH_FAILED",
-                    error_message=f"读取资料时连接中断（{exc.__class__.__name__}），请重试。",
+                    error_message=f"读取资料时连接中断（{detail_tag}），请重试。",
                     retryable=True,
                 )
                 return
             raise ResourceSyncError(
-                f"Failed to fetch resource {resource_id} from internal endpoint: "
-                f"{exc.__class__.__name__}"
+                f"Failed to fetch resource {resource_id} from internal endpoint: {detail_tag}"
             ) from exc
         actual_sha256 = hashlib.sha256(content_bytes).hexdigest().lower()
         if expected_sha256 and actual_sha256 != expected_sha256:
@@ -1477,10 +1482,21 @@ class KnowledgeWeaverMqBridge:
                 }
                 for source_id, meta in self.source_map.lookup_many(evidence_source_ids).items():
                     existing = source_metadata_by_id.get(source_id) or {}
-                    merged = {**existing, **meta}
-                    for key in ("knowledge_base_id", "resource_id"):
-                        if not merged.get(key):
-                            merged[key] = existing.get(key)
+                    existing_res_id = existing.get("resource_id")
+                    meta_res_id = meta.get("resource_id")
+                    existing_kb_id = existing.get("knowledge_base_id")
+                    meta_kb_id = meta.get("knowledge_base_id")
+                    if (
+                        (existing_res_id and meta_res_id and meta_res_id != existing_res_id)
+                        or (existing_kb_id and meta_kb_id and meta_kb_id != existing_kb_id)
+                    ):
+                        # Authoritative per-task KS metadata takes precedence when multiple KBs
+                        # share one deterministic KW source_id (e.g. same public Git repo).
+                        continue
+                    merged = dict(meta)
+                    for key, value in existing.items():
+                        if value:
+                            merged[key] = value
                     source_metadata_by_id[source_id] = merged
 
             _emit(
@@ -1668,14 +1684,11 @@ def _execute_delivery(
                 cmd = parse_command_envelope(body)
                 payload = cmd.get("payload") or {}
                 logical_type = cmd.get("logical_type")
-                file_name = str(payload.get("fileName") or "").strip().lower()
-                should_notify_sync_failed = (
-                    logical_type in {"GIT_REPOSITORY_SYNC", "GIT_REPOSITORY_REFRESH"}
-                    or (
-                        logical_type == "RESOURCE_UPLOADED"
-                        and (payload.get("resourceType") == "WEB_PAGE" or file_name.endswith(".zip"))
-                    )
-                )
+                should_notify_sync_failed = logical_type in {
+                    "RESOURCE_UPLOADED",
+                    "GIT_REPOSITORY_SYNC",
+                    "GIT_REPOSITORY_REFRESH",
+                }
                 if should_notify_sync_failed:
                     res_id = str(payload.get("resourceId") or cmd["task_id"]).strip()
                     known_ids = bridge.source_map.source_ids_for_resource(
@@ -1691,7 +1704,7 @@ def _execute_delivery(
                             space_id=cmd["space_id"],
                             kw_source_id=known_ids[0] if known_ids else None,
                             error_code="SYNC_INTERRUPTED",
-                            error_message="索引同步超时或中断，请点击重新导入重试。",
+                            error_message="索引同步超时或中断，请重试同步原文件或重新导入。",
                             retryable=True,
                         ),
                     )
@@ -1711,6 +1724,46 @@ def _execute_delivery(
             file=sys.stderr,
             flush=True,
         )
+        with suppress(Exception):
+            cmd = parse_command_envelope(body)
+            payload = cmd.get("payload") or {}
+            logical_type = cmd.get("logical_type")
+            if logical_type in {
+                "RESOURCE_UPLOADED",
+                "GIT_REPOSITORY_SYNC",
+                "GIT_REPOSITORY_REFRESH",
+            }:
+                res_id = str(payload.get("resourceId") or cmd["task_id"]).strip()
+                known_ids = bridge.source_map.source_ids_for_resource(
+                    corpus_id=str(UUID(cmd["corpus_id"])),
+                    resource_id=res_id,
+                )
+                raw_err = str(exc)
+                if "HTTPStatusError(401)" in raw_err or "HTTPStatusError(403)" in raw_err:
+                    err_code = "SYNC_AUTH_FAILED"
+                    err_msg = "内部同步鉴权失败，请检查 KnowSphere 与 KnowledgeWeaver 的同步令牌配置后重试。"
+                elif "Checksum mismatch" in raw_err:
+                    err_code = "SYNC_CHECKSUM_MISMATCH"
+                    err_msg = "同步资料内容校验失败，请重试同步或重新上传。"
+                elif "Failed to fetch resource" in raw_err:
+                    err_code = "SYNC_FETCH_FAILED"
+                    err_msg = f"读取源文件失败（{raw_err[-60:]}），请稍后重试同步。"
+                else:
+                    err_code = "SYNC_FAILED"
+                    err_msg = f"资料同步失败：{raw_err[:240]}"
+                _threadsafe_publish(
+                    "kw.event.resource.synced",
+                    build_resource_sync_failed_event(
+                        command_message_id=cmd["message_id"],
+                        trace_id=cmd["trace_id"],
+                        resource_id=res_id,
+                        space_id=cmd["space_id"],
+                        kw_source_id=known_ids[0] if known_ids else None,
+                        error_code=err_code,
+                        error_message=err_msg,
+                        retryable=True,
+                    ),
+                )
         _nack(requeue=False)
     except Exception as exc:  # noqa: BLE001
         if _is_shutdown_active():

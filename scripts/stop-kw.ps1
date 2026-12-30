@@ -35,6 +35,7 @@ function Stop-ProcessTree {
 $savedSourceDir = ""
 $preservedChatPid = $null
 $preservedEmbedPid = $null
+$preservedRerankPid = $null
 
 if (Test-Path $PidFile) {
     try {
@@ -47,8 +48,9 @@ if (Test-Path $PidFile) {
         )
         if ($StopModels) {
             $stopEntries += @(
-                @{ Name = "llama-chat";  Pid = $pids.llama_chat_pid },
-                @{ Name = "llama-embed"; Pid = $pids.llama_embed_pid }
+                @{ Name = "llama-chat";   Pid = $pids.llama_chat_pid },
+                @{ Name = "llama-embed";  Pid = $pids.llama_embed_pid },
+                @{ Name = "llama-rerank"; Pid = $pids.llama_rerank_pid }
             )
         } else {
             if ($pids.llama_chat_pid -and (Get-Process -Id $pids.llama_chat_pid -ErrorAction SilentlyContinue)) {
@@ -56,6 +58,9 @@ if (Test-Path $PidFile) {
             }
             if ($pids.llama_embed_pid -and (Get-Process -Id $pids.llama_embed_pid -ErrorAction SilentlyContinue)) {
                 $preservedEmbedPid = $pids.llama_embed_pid
+            }
+            if ($pids.llama_rerank_pid -and (Get-Process -Id $pids.llama_rerank_pid -ErrorAction SilentlyContinue)) {
+                $preservedRerankPid = $pids.llama_rerank_pid
             }
         }
         foreach ($entry in $stopEntries) {
@@ -70,16 +75,17 @@ if (Test-Path $PidFile) {
     } catch {
         Write-Warning "[KW] 读取 PID 文件失败: $_"
     }
-    if ($preservedChatPid -or $preservedEmbedPid) {
+    if ($preservedChatPid -or $preservedEmbedPid -or $preservedRerankPid) {
         [ordered]@{
-            stopped_at      = (Get-Date).ToString("o")
-            kw_home         = $KwHome
-            kw_source_dir   = $savedSourceDir
-            llama_chat_pid  = $preservedChatPid
-            llama_embed_pid = $preservedEmbedPid
-            api_pid         = $null
-            ui_pid          = $null
-            bridge_pid      = $null
+            stopped_at       = (Get-Date).ToString("o")
+            kw_home          = $KwHome
+            kw_source_dir    = $savedSourceDir
+            llama_chat_pid   = $preservedChatPid
+            llama_embed_pid  = $preservedEmbedPid
+            llama_rerank_pid = $preservedRerankPid
+            api_pid          = $null
+            ui_pid           = $null
+            bridge_pid       = $null
         } | ConvertTo-Json | Set-Content -Path $PidFile -Encoding UTF8
     } else {
         Remove-Item -Path $PidFile -Force -ErrorAction SilentlyContinue

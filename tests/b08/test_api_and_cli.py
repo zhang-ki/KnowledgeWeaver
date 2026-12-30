@@ -1281,3 +1281,40 @@ def test_finished_job_cannot_unregister_retry() -> None:
         assert not tasks and not operations
 
     asyncio.run(exercise())
+
+
+def test_safe_display_name_allows_owner_repo_and_rejects_unsafe_paths() -> None:
+    import pytest
+
+    from knowledge_weaver.api.runtime import _safe_display_name
+    from knowledge_weaver.core.errors import ErrorCode, KnowledgeWeaverError
+
+    for valid in (
+        "octocat/Hello-World",
+        "pallets/itsdangerous",
+        "my_org/my.repo-2",
+        "Hello-World",
+        "计网笔记.pdf",
+        "2026 市场报告",
+    ):
+        assert _safe_display_name(valid, "fallback") == valid
+
+    for invalid in (
+        "/etc/passwd",
+        "../escape",
+        "octocat/..",
+        "./Hello-World",
+        "octocat/.",
+        "a/b/c",
+        "octocat//Hello-World",
+        "octocat/",
+        "/Hello-World",
+        "octocat\\Hello-World",
+        "C:\\repo\\demo",
+        "C:repo",
+        "bad\x00name",
+        "a" * 121,
+    ):
+        with pytest.raises(KnowledgeWeaverError) as exc_info:
+            _safe_display_name(invalid, "fallback")
+        assert exc_info.value.code is ErrorCode.INVALID_INPUT

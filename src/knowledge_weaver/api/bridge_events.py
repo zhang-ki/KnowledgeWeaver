@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from datetime import UTC, datetime
 from typing import Any
 from uuid import NAMESPACE_URL, uuid5
@@ -168,7 +169,58 @@ def _format_locator_hint(
     return hint[:250]
 
 
-def extract_tool_traces(trace: Any) -> list[dict[str, Any]]:
+def _ranked_references(
+    retrieval: Any, generation: str, reference_ids: dict[str, str]
+) -> list[dict[str, Any]]:
+    """Only project ranks for verified final citations. Never forward raw candidate text."""
+    if not generation or not isinstance(retrieval, dict) or retrieval.get("generation_id") != generation:
+        return []
+    rows: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    hits = retrieval.get("hits")
+    if not isinstance(hits, list):
+        return []
+    for hit in hits:
+        if not isinstance(hit, dict) or type(hit.get("rank")) is not int or hit["rank"] < 1:
+            continue
+        channels: dict[str, int] = {}
+        pending = hit.get("contributions")
+        queue = list(pending[:24]) if isinstance(pending, list) else []
+        for part in queue:
+            if not isinstance(part, dict):
+                continue
+            children = part.get("sources")
+            if isinstance(children, list) and len(queue) < 64:
+                queue.extend(children[:64-len(queue)])
+                continue
+            name, pos = part.get("channel"), part.get("rank")
+            if (isinstance(name, str) and name in {"bm25", "dense", "symbol", "entity"}
+                    and type(pos) is int and 0 < pos <= 100):
+                channels[name] = min(pos, channels.get(name, pos))
+        score = hit.get("rerank_score")
+        for key in ("evidence_ids", "neighbors"):
+            ids = hit.get(key)
+            if not isinstance(ids, list):
+                continue
+            for eid in ids:
+                if not isinstance(eid, str) or eid in seen or eid not in reference_ids:
+                    continue
+                seen.add(eid)
+                rows.append({
+                    "referenceId": reference_ids[eid],
+                    "rank": hit["rank"],
+                    "neighbor": key == "neighbors",
+                    "channels": channels,
+                    "rerankScore": score if isinstance(score, float) and math.isfinite(score) else None,
+                })
+                if len(rows) == 10:
+                    return rows
+    return rows
+
+
+def extract_tool_traces(
+    trace: Any, *, generation: str = "", reference_ids: dict[str, str] | None = None
+) -> list[dict[str, Any]]:
     """Convert raw KW Investigation trace entries into compact kw-external-v1 toolTraces."""
     if not isinstance(trace, list):
         return []
@@ -215,6 +267,7 @@ def extract_tool_traces(trace: Any) -> list[dict[str, Any]]:
         raw_elapsed = usage.get("elapsed_ms")
         raw_err = entry.get("error_code") or res.get("error") or obs.get("error")
         raw_stop = entry.get("stop_reason")
+        ranked = _ranked_references(entry.get("retrieval"), generation, reference_ids or {})
         items.append(
             {
                 "step": int(raw_step) if isinstance(raw_step, int) else len(items) + 1,
@@ -227,6 +280,7 @@ def extract_tool_traces(trace: Any) -> list[dict[str, Any]]:
                 "elapsedMs": int(raw_elapsed) if isinstance(raw_elapsed, int) else None,
                 "errorCode": str(raw_err) if raw_err else None,
                 "stopReason": str(raw_stop) if raw_stop else None,
+                **({"retrievalCandidates": ranked} if ranked else {}),
             }
         )
     return items
@@ -420,7 +474,18 @@ def build_completed_event(
                 }
             )
 
-    tool_traces = extract_tool_traces(investigation.get("trace"))
+    scope = (answer.get("context") or {}).get("source_ids")
+    verified = {
+        eid: str(uuid5(NAMESPACE_URL, f"kw:ref:{task_id}:{eid}"))
+        for eid, evidence in evidences.items()
+        if eid in seen_ev_ids and isinstance(scope, list)
+        and evidence.get("source_id") in scope and evidence.get("source_id") in meta_map
+        and evidence.get("generation_id") == gen_id
+        and evidence.get("evidence_id") == eid
+    }
+    tool_traces = extract_tool_traces(
+        investigation.get("trace"), generation=gen_id, reference_ids=verified
+    )
     intent_trace = extract_intent_trace(investigation.get("trace"))
     result_draft: dict[str, Any] = {
         "id": str(uuid5(NAMESPACE_URL, f"kw:result:{task_id}:{command_message_id}")),

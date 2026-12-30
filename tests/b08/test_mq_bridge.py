@@ -3098,3 +3098,111 @@ def test_reconnect_gets_a_fresh_shutdown_signal(during_connect: bool) -> None:
     assert len(bridges) == (1 if during_connect else 2)
     assert all(bridge.is_shutting_down for bridge in bridges)
     second.channel.return_value.start_consuming.assert_called_once()
+
+
+def test_task_scoped_source_metadata_not_overwritten_by_shared_git_source_map(tmp_path: Any) -> None:
+    """When two KBs in one space import the same public Git repo (sharing one kw_source_id),
+    last-writer-wins local source_map must never overwrite authoritative per-task metadata."""
+    from knowledge_weaver.api.mq_bridge import KsSourceMappingStore
+
+    space_id = "73e8ee83-1399-4eab-a66f-b1df7ed430e7"
+    kb_selected = "7932a7df-3eff-44a7-bc46-490d695122bc"
+    kb_other = "994533ce-2b6a-4575-b560-957fff19576a"
+    res_selected = "68b85452-75dd-4b48-80ea-5a3d01612512"
+    res_other = "f42e1e65-a9d6-455c-8baf-01a44df8905a"
+    shared_kw_src = "29df826d-2ba8-5ce4-8955-be700c7adaa2"
+    ev_id = "e73ea4af-d851-503f-a2ad-a7b4bd687828"
+    gen_id = "749fa51e-4c94-4b52-8753-757e31fd60f4"
+
+    map_path = tmp_path / "source_map.json"
+    source_map = KsSourceMappingStore(map_path)
+    # First imported into selected KB, then later imported into another KB (last-writer-wins)
+    source_map.record(
+        shared_kw_src,
+        corpus_id=space_id,
+        knowledge_base_id=kb_selected,
+        resource_id=res_selected,
+        version_id=None,
+        display_name="octocat/Hello-World",
+        file_name=None,
+        origin_type="github",
+    )
+    source_map.record(
+        shared_kw_src,
+        corpus_id=space_id,
+        knowledge_base_id=kb_other,
+        resource_id=res_other,
+        version_id=None,
+        display_name="Hello-World",
+        file_name=None,
+        origin_type="github",
+    )
+
+    class _FakeApi:
+        def submit_investigation(self, **_kwargs: Any) -> dict[str, Any]:
+            return {"run_id": "inv-1", "job_id": "inv-1", "investigation_id": "inv-1"}
+
+        def get_investigation(self, _inv_id: str, **_kwargs: Any) -> dict[str, Any]:
+            return {
+                "state": "succeeded",
+                "answer": {
+                    "status": "answered",
+                    "context": {"generation_id": gen_id, "source_ids": [shared_kw_src]},
+                    "claims": [{"text": "Hello World!", "evidence_ids": [ev_id]}],
+                    "unanswered": [],
+                },
+                "trace": [],
+            }
+
+        def get_evidence(self, **_kwargs: Any) -> dict[str, Any]:
+            return {
+                "evidence_id": ev_id,
+                "generation_id": gen_id,
+                "source_id": shared_kw_src,
+                "source_name": "octocat/Hello-World",
+                "relative_path": "README",
+                "locator": {"path": "README", "line_start": 1, "line_end": 1},
+                "quote": "Hello World!",
+                "is_historical": False,
+            }
+
+    bridge = KnowledgeWeaverMqBridge(
+        api_client=_FakeApi(),  # type: ignore[arg-type]
+        source_map_path=map_path,
+    )
+    events = bridge.process_command(
+        json.dumps(
+            {
+                "messageId": "msg-shared-git-1",
+                "taskId": "62e86dc3-1519-43fa-9c4a-9c0e5fc3c689",
+                "spaceId": space_id,
+                "logicalType": "PLATFORM_TASK_SUBMITTED",
+                "traceId": "trace-shared-git-1",
+                "opaquePayloadJson": json.dumps(
+                    {
+                        "question": "What does README say?",
+                        "operation": "QNA",
+                        "knowledgeBaseIds": [kb_selected],
+                        "requireActiveResourceScope": True,
+                        "activeResourceIds": [res_selected],
+                        "kwSourceIds": [shared_kw_src],
+                        "sourceMetadataByKwId": {
+                            shared_kw_src: {
+                                "knowledgeBaseId": kb_selected,
+                                "resourceId": res_selected,
+                                "displayName": "octocat/Hello-World",
+                            }
+                        },
+                    }
+                ),
+            }
+        )
+    )
+    completed = [body for key, body in events if key == "kw.event.task.completed"]
+    assert len(completed) == 1
+    refs = completed[0]["resultDraft"]["references"]
+    assert len(refs) == 1
+    assert refs[0]["knowledgeBaseId"] == kb_selected
+    assert refs[0]["resourceId"] == res_selected
+    assert refs[0]["displayLabel"] == "octocat/Hello-World"
+
