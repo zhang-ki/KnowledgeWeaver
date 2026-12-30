@@ -62,7 +62,112 @@ _ZH_EN_TECH_GLOSSARY: tuple[tuple[str, str], ...] = (
     ("阈值", "threshold limit setpoint"),
     ("温度", "temperature celsius setpoint"),
     ("压力", "pressure kpa bar"),
+    ("事件循环", "event loop policy factory"),
+    ("授权码", "authorization code grant"),
+    ("访问令牌", "access token"),
+    ("资源所有者", "resource owner"),
+    ("传输层", "transport layer mapping tcp quic"),
+    ("多路复用", "stream multiplexing"),
+    ("队头阻塞", "head-of-line blocking"),
+    ("头部压缩", "header compression hpack qpack"),
+    ("有效期", "lifetime expiration expires_in"),
+    ("基类", "base class inherit"),
+    ("单调用", "single callable asgi"),
+    ("双调用", "double callable is_double_callable"),
+    ("密码", "password memorized secret"),
+    ("组合规则", "composition rules"),
+    ("定期", "periodic expiration"),
+    ("重新认证", "reauthentication timeout"),
+    ("不活动", "inactivity timeout"),
+    ("生物识别", "biometric authentication"),
+    ("错误匹配率", "false match rate fmr"),
+    ("呈现攻击", "presentation attack detection pad"),
+    ("恢复码", "recovery code"),
+    ("认证器", "authenticator"),
+    ("授权官", "authorizing official"),
+    ("指定代表", "designated representative"),
+    ("职责分离", "separation of duties conflict of interest"),
+    ("公共控制", "common control provider"),
+    ("多数派", "majority quorum"),
+    ("领导者", "leader election completeness"),
+    ("跟随者", "follower crash timeout"),
+    ("候选人", "candidate requestvote"),
+    ("快照", "snapshot log compaction"),
+    ("配置变更", "configuration change joint consensus"),
+    ("序列化", "serializer model_dump"),
+    ("校验器", "validator model_validate"),
 )
+
+_COMPARATIVE_PAIR_PATTERNS: tuple[re.Pattern[str], ...] = (
+    # Explicit "from A to B" / "between A and B" / "A versus B"
+    re.compile(r"\b(HTTP/2)\b.+\b(HTTP/3)\b", re.IGNORECASE),
+    re.compile(r"\b(RFC\s*\d+)\b.+\b(RFC\s*\d+)\b", re.IGNORECASE),
+    re.compile(
+        r"\b((?:NIST\s+)?SP\s*800-\d+[A-Za-z0-9-]*)\b.+\b((?:NIST\s+)?SP\s*800-\d+[A-Za-z0-9-]*)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(Revision\s*\d+|Rev\.?\s*\d+)\b.+\b(Revision\s*\d+|Rev\.?\s*\d+)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(r"(第\s*\d+\s*版).+(第\s*\d+\s*版)"),
+)
+
+_CROSS_ENTITY_CLAUSE_ZH_RE = re.compile(
+    r"^(?:根据|对照|结合|跨)\s*([^，,。；;]{3,40})[，,]\s*(.+?)[，,]\s*([A-Za-z][A-Za-z0-9_.\s-]{1,30}(?:又|还|则|分别).+)$"
+)
+_CROSS_ENTITY_CLAUSE_EN_RE = re.compile(
+    r"^(.{18,160}?),\s+and\s+(what|how|which|where|when|why)\s+(.{15,160})$",
+    re.IGNORECASE,
+)
+
+
+def _decompose_compound_query(base: str) -> list[str]:
+    """Decompose genuine comparative / cross-version / two-clause multi-hop queries into 2 focused branches."""
+    # 1. Explicit dual-spec / dual-version comparisons (e.g. HTTP/2 vs HTTP/3, RFC 7540 -> RFC 9114, Rev 3 -> Rev 4)
+    for pat in _COMPARATIVE_PAIR_PATTERNS:
+        m = pat.search(base)
+        if m:
+            a, b = m.group(1).strip(), m.group(2).strip()
+            if a.casefold() != b.casefold():
+                # Strip the opposite target from each branch so branch A focuses on A and branch B on B
+                # Substitute by span: dropping "Rev 1" must never corrupt "Rev 10".
+                if re.match(r"(?:Rev|第)", a, flags=re.IGNORECASE):
+                    topic = base[:m.start(1)] + base[m.end(1):m.start(2)] + base[m.end(2):]
+                    return [" ".join(topic.split())]
+                branch_a = base[:m.start(2)] + base[m.end(2):]
+                branch_b = base[:m.start(1)] + base[m.end(1):]
+                branch_a = " ".join(branch_a.split())
+                branch_b = " ".join(branch_b.split())
+                return [f"{a} {branch_a}".strip(), f"{b} {branch_b}".strip()]
+
+    # 2. Multiple distinct code method identifiers in one comparative/multi-hop question (e.g. model_dump & model_dump_json)
+    code_syms = list(
+        dict.fromkeys(
+            tok
+            for tok in re.findall(r"\b[a-z][a-z0-9]*(?:_[a-z0-9]+)+\b", base)
+            if len(tok) >= 6
+        )
+    )
+    if len(code_syms) >= 2 and len(base) >= 40:
+        # Repeating every token except a single symbol essentially triples
+        # the same dense request. The original still carries all qualifiers.
+        return [" ".join(code_syms[:5])]
+
+    # 3. Two-clause cross-source questions (e.g. "根据 PEP 3156，...，Uvicorn 又...")
+    m_zh = _CROSS_ENTITY_CLAUSE_ZH_RE.match(base)
+    if m_zh:
+        return [f"{m_zh.group(1)} {m_zh.group(2)}".strip(), m_zh.group(3).strip()]
+
+    m_en = _CROSS_ENTITY_CLAUSE_EN_RE.match(base)
+    if m_en:
+        clause1 = m_en.group(1).strip()
+        clause2 = f"{m_en.group(2)} {m_en.group(3)}".strip()
+        # Only split when clause 2 introduces its own capitalized/code subject (not a pronoun continuation)
+        if re.search(r"\b[A-Z][a-zA-Z0-9_-]{2,}\b|\b[a-z]+_[a-z]+\b", clause2):
+            return [clause1, clause2]
+
+    return []
 
 _CONVERSATIONAL_FILLER_RE = re.compile(
     r"^(?:请问|帮我查一下|帮忙查一下|能告诉我|我想知道|请查询|查找一下|麻烦问下|请问一下)\s*"
@@ -162,31 +267,34 @@ def expand_search_queries(
     for iq in intent_queries:
         _push(iq)
 
-    if len(ordered) < max_queries:
-        has_cjk = any("\u4e00" <= ch <= "\u9fff" for ch in base)
-        if has_cjk:
-            en_terms: list[str] = []
-            combined_src = f"{base} {rewritten_query or ''}"
-            for zh, en in _ZH_EN_TECH_GLOSSARY:
-                if zh in combined_src:
-                    en_terms.append(en)
-            ascii_tokens = [
-                tok
-                for tok in re.findall(r"[A-Za-z_][A-Za-z0-9_.:/-]{1,}", combined_src)
-                if tok.casefold() not in {"md", "pdf", "py", "txt", "docx", "html", "zip"}
-            ]
-            entity_tokens = [e.strip() for e in entities if e and e.strip()]
-            if not en_terms:
-                # A qualified call can stand alone; abbreviations and arbitrary
-                # digits stripped out of prose usually just repeat lexical hits.
-                calls = re.findall(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+(?=\()", base, re.ASCII)
-                if len(calls) == 1:
-                    _push(calls[0])
-            if en_terms:
-                bilingual = " ".join(dict.fromkeys([*entity_tokens, *ascii_tokens, *en_terms]))
-                _push(bilingual)
+    has_cjk = any("\u4e00" <= ch <= "\u9fff" for ch in base)
+    if len(ordered) < max_queries and has_cjk:
+        en_terms: list[str] = []
+        combined_src = f"{base} {rewritten_query or ''}"
+        for zh, en in _ZH_EN_TECH_GLOSSARY:
+            if zh in combined_src:
+                en_terms.append(en)
+        ascii_tokens = [
+            tok
+            for tok in re.findall(r"[A-Za-z_][A-Za-z0-9_.:/-]{1,}", combined_src)
+            if tok.casefold() not in {"md", "pdf", "py", "txt", "docx", "html", "zip"}
+        ]
+        entity_tokens = [e.strip() for e in entities if e and e.strip()]
+        if not en_terms:
+            # A qualified call can stand alone; abbreviations and arbitrary
+            # digits stripped out of prose usually just repeat lexical hits.
+            calls = re.findall(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+(?=\()", base, re.ASCII)
+            if len(calls) == 1:
+                _push(calls[0])
+        if en_terms:
+            bilingual = " ".join(dict.fromkeys([*entity_tokens, *ascii_tokens, *en_terms]))
+            _push(bilingual)
 
-    if len(ordered) < max_queries and len(base) >= 60:
+    if len(ordered) == 1 or max_queries > 3:
+        for branch in _decompose_compound_query(base):
+            _push(branch)
+
+    if len(ordered) == 1 and len(ordered) < max_queries and len(base) >= 60:
         identifiers = [m.group(1) or m.group() for m in re.finditer(
             r"[A-Za-z_]\w*(?:\.\w+)+|[A-Za-z_]\w*(?=\()|[`'](\w+)[`']", base
         )]
@@ -200,7 +308,8 @@ def expand_search_queries(
             ent_joined = " ".join(e.strip() for e in entities if e.strip() and e.strip() not in core)
             if ent_joined:
                 core = f"{ent_joined} {core}".strip()
-        _push(core)
+        if entities or len(base) - len(core) >= 4:
+            _push(core)
 
     return ordered
 
@@ -293,7 +402,36 @@ def fuse_retrieval_results_rrf(
             if prev is None or pos < prev[0]:
                 best_hit_by_chunk[hit.chunk_id] = (pos, hit)
 
-    ranked_chunks = sorted(scores, key=lambda cid: (-scores[cid], cid))[:top_k]
+    ranked_chunks = sorted(scores, key=lambda cid: (-scores[cid], cid))
+    if len(results) >= 2 and top_k >= 6 and len(ranked_chunks) > top_k:
+        # Preserve top candidates from every sub-query / channel branch so one dominant
+        # source or verbose branch cannot crowd out branch-2 evidence before reranking.
+        selected = list(ranked_chunks[:top_k])
+        selected_set = set(selected)
+        per_input_quota = min(3, max(2, top_k // (len(results) + 1)))
+        rescued: list[str] = []
+        rescued_set: set[str] = set()
+        for res, weight in zip(results, eff_weights, strict=True):
+            if weight <= 0:
+                continue
+            ordered_hits = sorted(res.hits, key=lambda h: (h.rank, h.chunk_id))
+            for hit in ordered_hits[:per_input_quota]:
+                cid = hit.chunk_id
+                if cid not in selected_set and cid not in rescued_set and cid in scores:
+                    rescued.append(cid)
+                    rescued_set.add(cid)
+        if rescued:
+            max_rescued = min(len(rescued), max(2, top_k // 2))
+            rescued = rescued[:max_rescued]
+            protected = {
+                hit.chunk_id for res in results for hit in res.hits if hit.rank <= per_input_quota
+            }
+            slots = [i for i, cid in enumerate(selected) if cid not in protected]
+            for slot, cid in zip(reversed(slots), rescued, strict=False):
+                selected[slot] = cid
+        ranked_chunks = selected
+    else:
+        ranked_chunks = ranked_chunks[:top_k]
     fused_hits = [
         RetrievalHit(
             chunk_id=cid,

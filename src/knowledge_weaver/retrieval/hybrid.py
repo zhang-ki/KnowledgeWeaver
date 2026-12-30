@@ -62,18 +62,84 @@ class _ChannelOutcome:
     warning: str | None = None
 
 
+_COMPOUND_QUERY_RE = re.compile(
+    r"\b(?:leads? to|results? in|subsequently|followed by|in order to|then|versus|vs\.?|"
+    r"compared (?:with|to)|between\b.+\band\b|from\b.+\bto\b)\b"
+    r"|依次|如何从|继而|对比|对照|相比|从.+到|分别|以及",
+    re.IGNORECASE,
+)
+_SPEC_OR_VERSION_TOKEN_RE = re.compile(
+    r"\b(?:RFC\s*\d+|PEP\s*\d+|HTTP/[123]|SP\s*800-\d+[A-Za-z0-9-]*|Rev(?:ision)?\.?\s*\d+|AAL[123]|IAL[123]|FAL[123])\b",
+    re.IGNORECASE,
+)
+
+
 def channel_depth(text: str, requested: int) -> int:
-    """Give longer relational queries a wider vote before fusion, not a larger answer."""
+    """Give cross-lingual and multi-hop/comparative queries a wider candidate vote before fusion."""
     if requested < 6 or requested >= 50:
         return requested
-    if re.search(
-        r"\b(?:leads? to|results? in|subsequently|followed by|in order to|then)\b|依次|如何从|继而",
-        text, re.IGNORECASE,
-    ):
+    if re.search(r"\bleads? to\b|如何从|继而", text, re.IGNORECASE):
         return 50
-    if len(re.findall(r"[一-鿿]", text)) >= 16:
-        return max(requested, 40)
+    if _COMPOUND_QUERY_RE.search(text):
+        return max(requested, 24)
+    spec_tokens = {m.group(0).casefold() for m in _SPEC_OR_VERSION_TOKEN_RE.finditer(text)}
+    if len(spec_tokens) >= 2:
+        return max(requested, 24)
+    if len(re.findall(r"[一-鿿]", text)) >= 10:
+        return max(requested, 28)
     return requested
+
+
+def _preserve_channel_elites(
+    fused: list[RetrievalHit],
+    channel_hits: Mapping[str, list[RetrievalHit]],
+    limit: int,
+) -> list[RetrievalHit]:
+    """Keep top single-channel elites (e.g. dense #1..3, bm25 #1..3) inside the candidate pool.
+
+    With deep RRF tails (depth 40-50, k=60), mediocre dual-channel tail hits (rank 25+25)
+    can outscore a strong single-channel #1 hit (common in cross-lingual queries) and evict it
+    before reranking. This preserves consensus ordering at the front while guaranteeing elites
+    are never dropped out of the pool.
+    """
+    if len(channel_hits) <= 1 or len(fused) <= limit or limit < 6:
+        return fused[:limit]
+    per_channel_quota = {
+        "dense": min(3, max(2, limit // 5)),
+        "bm25": min(3, max(2, limit // 5)),
+        "symbol": min(2, max(1, limit // 7)),
+        "entity": min(2, max(1, limit // 7)),
+    }
+    by_id = {hit.chunk_id: hit for hit in fused}
+    head = list(fused[:limit])
+    head_ids = {hit.chunk_id for hit in head}
+    rescued: list[RetrievalHit] = []
+    rescued_ids: set[str] = set()
+    for ch_name in ("dense", "bm25", "symbol", "entity"):
+        hits = channel_hits.get(ch_name)
+        if not hits:
+            continue
+        quota = per_channel_quota.get(ch_name, 1)
+        ordered = sorted(hits, key=lambda h: (h.rank, h.chunk_id))
+        for hit in ordered[:quota]:
+            cid = hit.chunk_id
+            if cid not in head_ids and cid not in rescued_ids and cid in by_id:
+                rescued.append(by_id[cid])
+                rescued_ids.add(cid)
+    if not rescued:
+        return head
+    max_rescued = min(len(rescued), max(2, limit // 2))
+    rescued = rescued[:max_rescued]
+    protected = {
+        h.chunk_id for name, hits in channel_hits.items()
+        for h in hits if h.rank <= per_channel_quota.get(name, 1)
+    }
+    # Replace only unprotected tail entries. Slicing the head can evict
+    # an elite already in the last slot when a different channel is rescued.
+    slots = [i for i, h in enumerate(head) if h.chunk_id not in protected]
+    for i, hit in zip(reversed(slots), rescued, strict=False):
+        head[i] = hit
+    return head
 
 
 class HybridRetriever:
@@ -221,6 +287,12 @@ class HybridRetriever:
                 "A retrieval channel returned invalid rank or score metadata.",
                 request_id=query.context.request_id,
             ) from exc
+        if self.reranker is None:
+            fused = _preserve_channel_elites(fused, channel_hits, query.top_k)
+        else:
+            fused = _preserve_channel_elites(
+                fused, channel_hits, max(query.top_k, MAX_RERANK_CANDIDATES)
+            )
         reranked, rerank_record, rerank_warning = await self._rerank(query, fused)
         if rerank_warning:
             warnings.append(rerank_warning)

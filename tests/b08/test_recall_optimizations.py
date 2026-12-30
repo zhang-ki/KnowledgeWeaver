@@ -856,3 +856,157 @@ def test_bridge_project_only_scoped_cited_ranks_and_no_body() -> None:
             assert item["neighbor"] and item["channels"] == {"dense": 24}
         else:
             assert "retrievalCandidates" not in row
+
+
+def test_plain_text_rfc_section_heading_anchors_preserve_lines() -> None:
+    from knowledge_weaver.ingestion.parser import _plain_text_specs
+
+    sample_rfc = (
+        "Table of Contents\n"
+        "   1.3.1. Authorization Code ........................................ 8\n\n"
+        "1. Introduction\n\n"
+        "1.3. Authorization Grant\n\n"
+        "1.3.1. Authorization Code\n\n"
+        "   Because the resource owner only authenticates with the\n"
+        "   authorization server, credentials are never shared.\n\n"
+        "Hardt                       Standards Track                     [Page 8]\n"
+        "\x0c\n"
+        "RFC 6749                        OAuth 2.0                   October 2012\n\n"
+        "4.1. Authorization Code Grant\n\n"
+        "   Step C redirects the user-agent back to the client.\n"
+    )
+    specs = _plain_text_specs(sample_rfc, "rfc6749.txt")
+    # Body paragraph under 1.3.1 must carry hierarchical section heading_path & exact line numbers
+    body = next(s for s, _off in specs if "credentials are never shared" in s.text)
+    assert body.heading_path == (
+        "1. Introduction",
+        "1.3. Authorization Grant",
+        "1.3.1. Authorization Code",
+    )
+    assert body.locator.line_start == 10
+    assert body.locator.line_end == 11
+    # Section 4.1 pops 1.x stack cleanly
+    step_c = next(s for s, _off in specs if "Step C redirects" in s.text)
+    assert step_c.heading_path == ("4.1. Authorization Code Grant",)
+    # Page footer / header lines are excluded from blocks
+    assert all("[Page 8]" not in s.text for s, _off in specs)
+
+
+def test_preserve_channel_elites_prevents_tail_crowding_out() -> None:
+    from knowledge_weaver.retrieval.hybrid import _preserve_channel_elites
+    from knowledge_weaver.retrieval.rrf import reciprocal_rank_fusion
+
+    d1_id = deterministic_id("elite_c", "dense_1")
+    b1_id = deterministic_id("elite_c", "bm25_1")
+    dense_elite = RetrievalHit(
+        chunk_id=d1_id,
+        evidence_ids=[deterministic_id("elite_e", "dense_1")],
+        score=0.95,
+        channel="dense",
+        rank=1,
+    )
+    bm25_elite = RetrievalHit(
+        chunk_id=b1_id,
+        evidence_ids=[deterministic_id("elite_e", "bm25_1")],
+        score=15.0,
+        channel="bm25",
+        rank=1,
+    )
+    noise_ids = [deterministic_id("elite_c", f"noise_{i}") for i in range(15)]
+    bm25_hits = [bm25_elite] + [
+        RetrievalHit(
+            chunk_id=noise_ids[i],
+            evidence_ids=[deterministic_id("elite_e", f"noise_{i}")],
+            score=1.0,
+            channel="bm25",
+            rank=i + 10,
+        )
+        for i in range(15)
+    ]
+    dense_hits = [dense_elite] + [
+        RetrievalHit(
+            chunk_id=noise_ids[i],
+            evidence_ids=[deterministic_id("elite_e", f"noise_{i}")],
+            score=0.5,
+            channel="dense",
+            rank=i + 10,
+        )
+        for i in range(15)
+    ]
+    ch_hits = {"bm25": bm25_hits, "dense": dense_hits}
+    fused = reciprocal_rank_fusion(ch_hits)
+    # Without elite preservation, flat RRF pushes dense_1 and bm25_1 below top 10!
+    assert d1_id not in [h.chunk_id for h in fused[:10]]
+    assert b1_id not in [h.chunk_id for h in fused[:10]]
+    # With elite preservation, both #1 elites are guaranteed inside top 10!
+    preserved = _preserve_channel_elites(fused, ch_hits, limit=10)
+    preserved_ids = [h.chunk_id for h in preserved]
+    assert len(preserved_ids) == 10
+    assert d1_id in preserved_ids and b1_id in preserved_ids
+
+
+def test_compound_query_decomposition_splits_comparative_and_cross_source() -> None:
+    comp = expand_search_queries(
+        "How does the GOAWAY stream boundary indicate possible processing in HTTP/2 versus HTTP/3?",
+        max_queries=3,
+    )
+    assert len(comp) == 3
+    assert "HTTP/2" in comp[1] and "HTTP/3" not in comp[1]
+    assert "HTTP/3" in comp[2] and "HTTP/2" not in comp[2]
+
+    zh_comp = expand_search_queries(
+        "根据 PEP 3156，谁负责控制事件循环实现的选择，Uvicorn 又在其配置中接入了哪些命名的事件循环工厂？",
+        max_queries=4,
+    )
+    assert len(zh_comp) >= 3
+    assert any("event loop" in q for q in zh_comp)
+    assert any("Uvicorn" in q for q in zh_comp[1:])
+
+
+
+def test_spec_grouping_preserves_coordinates_and_separates_sections() -> None:
+    from knowledge_weaver.ingestion.parser import _html_specs, _plain_text_specs
+
+    sample = "1. First\n\nAlpha rule\n\nException here\n\n2. Second\n\nOther\n"
+    specs = _plain_text_specs(sample, "sample.txt")
+    body, offset = next((b, off) for b, off in specs if "Alpha" in b.text)
+    assert (body.locator.line_start, body.locator.line_end) == (3, 5)
+    assert sample[offset:offset + len(body.text)] == body.text
+    assert "Exception" in body.text and "Other" not in body.text
+    html = "<h2>Rules</h2>\n<p>" + "Rule " * 15 + "</p>\n<p>Exception.</p>\n<h2>Next</h2>\n<p>Other</p>"
+    blocks = _html_specs(html, "rules.html")
+    assert blocks[1].text.endswith("Exception.")
+    assert blocks[1].locator.line_end == 3 and blocks[-1].heading_path == ("Next",)
+
+
+def test_query_does_not_fan_out_for_punctuation_only() -> None:
+    assert expand_search_queries("如何查看当前配置？") == ["如何查看当前配置？"]
+
+
+@pytest.mark.asyncio
+async def test_rerank_keeps_hybrid_core_without_changing_top_or_fabricating_scores() -> None:
+    ctx = _ctx()
+    pairs = [_chunk_and_ev(f"Rule {i}." * 100, heading_path=["Rules"], line=i + 1) for i in range(14)]
+    store = _FakeStore({c.id: c for c, _ in pairs}, {e.id: e for _, e in pairs})
+    hits = [
+        RetrievalHit(chunk_id=c.id, evidence_ids=[e.id], score=0.9, channel="hybrid", rank=i + 1)
+        for i, (c, e) in enumerate(pairs)
+    ]
+
+    class Reverse:
+        async def post_json(self, _url, payload, *_args, **_kwargs):
+            assert len(payload["documents"][-1]) <= 520
+            return {"results": [{"index": i, "relevance_score": i / 14} for i in reversed(range(14))]}
+
+    reranker = LocalLlamaReranker(
+        LocalLlamaRerankProfile(endpoint_url="http://127.0.0.1:18639/v1/rerank", graceful_fallback=False),
+        BudgetLedger(_budget(ctx)),
+        StoreContextualChunkTextResolver(store),
+        transport=Reverse(),
+    )
+    ranked = await reranker.rerank("rules", hits, ctx, limit=10)
+    assert ranked[0].chunk_id == hits[-1].chunk_id
+    assert len({h.chunk_id for h in ranked}) == 10
+    scores = {h.chunk_id: h.rerank_score for h in ranked}
+    for i in range(5):
+        assert scores[hits[i].chunk_id] == pytest.approx(i / 14)

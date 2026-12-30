@@ -30,9 +30,9 @@ def parser_fingerprint(source_kind: SourceKind) -> str:
         "dependency_version": dependency_version,
     }
     if source_kind in {SourceKind.python_repo, SourceKind.markdown}:
-        settings["html_structure"] = "table-heading-definition-v4"
+        settings["html_structure"] = "table-heading-definition-v5"
     if source_kind is SourceKind.markdown:
-        settings["txt_coordinates"] = "crlf-cr-lf-ff-v1"
+        settings["txt_coordinates"] = "crlf-cr-lf-ff-sections-v3"
     if source_kind is SourceKind.python_repo:
         settings["python_runtime"] = f"{sys.version_info.major}.{sys.version_info.minor}"
         settings["encoding"] = "utf-8-sig"
@@ -40,7 +40,7 @@ def parser_fingerprint(source_kind: SourceKind) -> str:
         settings["repo_readme"] = True
         settings["repo_doc_suffixes"] = [".html", ".markdown", ".md", ".txt"]
         settings["markdown_preset"] = "commonmark"
-        settings["txt_coordinates"] = "crlf-cr-lf-ff-v1"
+        settings["txt_coordinates"] = "crlf-cr-lf-ff-sections-v3"
     elif source_kind is SourceKind.pdf:
         settings.update(
             {

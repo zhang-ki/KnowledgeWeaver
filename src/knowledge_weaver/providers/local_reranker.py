@@ -34,8 +34,8 @@ class LocalLlamaRerankProfile(_Profile):
     endpoint_url: str
     model: str = "kw-local-reranker"
     local_api_key: SecretStr | None = None
-    max_candidates: int = Field(default=8, ge=2, le=40)
-    max_doc_chars: int = Field(default=520, ge=128, le=4000)
+    max_candidates: int = Field(default=24, ge=2, le=40)
+    max_doc_chars: int = Field(default=1200, ge=128, le=4000)
     max_attempts: int = Field(default=1, ge=1, le=3)
     retry_backoff_seconds: float = Field(default=0.0, ge=0.0, le=5.0)
     timeout_seconds: float = Field(default=12.0, gt=0.0, le=60.0)
@@ -71,13 +71,13 @@ class LocalLlamaRerankProfile(_Profile):
         _required({"KW_RERANK_BASE_URL": base, "KW_RERANK_MODEL": model}, "KW_RERANK_BASE_URL")
         key = env.get("KW_LOCAL_RERANK_API_KEY", "").strip()
         try:
-            max_cand = int(env.get("KW_RERANK_MAX_CANDIDATES", "8").strip())
+            max_cand = int(env.get("KW_RERANK_MAX_CANDIDATES", "24").strip())
         except ValueError:
-            max_cand = 8
+            max_cand = 24
         try:
-            max_chars = int(env.get("KW_RERANK_MAX_DOC_CHARS", "520").strip())
+            max_chars = int(env.get("KW_RERANK_MAX_DOC_CHARS", "1200").strip())
         except ValueError:
-            max_chars = 520
+            max_chars = 1200
         return cls(
             endpoint_url=_endpoint_with_path(base, "rerank"),
             model=model,
@@ -134,7 +134,12 @@ class LocalLlamaReranker:
                     category="missing_reference",
                     retryable=False,
                 )
-            documents = [texts[cid][: self.profile.max_doc_chars] for cid in chunk_ids]
+            # Reserve long passages for leading candidates. Bound GPU prefill
+            # for the tail while respecting a smaller operator-configured cap.
+            documents = [
+                texts[cid][: min(self.profile.max_doc_chars, 960 if i < 4 else 520)]
+                for i, cid in enumerate(chunk_ids)
+            ]
             headers = (
                 auth_headers(self.profile.local_api_key)
                 if self.profile.local_api_key is not None
@@ -241,6 +246,16 @@ class LocalLlamaReranker:
                 head[idx].model_copy(update={"rerank_score": score}) for idx, score in parsed
             ]
             combined = [*reranked_head, *tail][:limit]
+            if limit >= 8 and len(head) > limit and all(h.channel == "hybrid" for h in head):
+                # Preserve a small consensus core, without changing the first
+                # half of the reranker's output or inventing model scores.
+                core = {h.chunk_id for h in head[: limit // 2]}
+                for h in reranked_head[limit:]:
+                    if h.chunk_id in core:
+                        for pos in range(limit - 1, limit // 2 - 1, -1):
+                            if combined[pos].chunk_id not in core:
+                                combined[pos] = h
+                                break
             return [
                 hit.model_copy(update={"rank": rank})
                 for rank, hit in enumerate(combined, start=1)

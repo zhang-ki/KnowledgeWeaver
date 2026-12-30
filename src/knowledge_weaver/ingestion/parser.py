@@ -229,20 +229,155 @@ class _VisibleHTMLTextParser(HTMLParser):
         self._kind = BlockKind.paragraph
 
 
+_RFC_SECTION_HEADING_RE = re.compile(
+    r"^(?:(?P<num>\d+(?:\.\d+)*)\.?|Appendix\s+(?P<app>[A-Z](?:\.\d+)*)\.?)\s+"
+    r"(?P<title>[A-Za-z][^\t]{1,95})$"
+)
+_RFC_TOC_DOTS_RE = re.compile(r"\.{3,}\s*\d+\s*$")
+_RFC_PAGE_FOOTER_RE = re.compile(r"\[Page\s+\d+\]\s*$")
+_RFC_PAGE_HEADER_RE = re.compile(r"^\s*RFC\s+\d+\b")
+
+
+def _parse_plain_text_heading(line: str) -> tuple[tuple[str, ...], str] | None:
+    stripped = line.rstrip()
+    if not stripped or stripped[0].isspace():
+        return None
+    if _RFC_TOC_DOTS_RE.search(stripped):
+        return None
+    match = _RFC_SECTION_HEADING_RE.match(stripped)
+    if not match:
+        return None
+    title = match.group("title").strip()
+    # Reject prose sentences that merely start with a number or end with sentence punctuation.
+    if title.endswith((".", ",", ";", ":")) or len(title.split()) > 14:
+        return None
+    num = match.group("num") or match.group("app") or "1"
+    parts = tuple(part for part in num.split(".") if part)
+    return parts[:6], stripped[:160]
+
+
 def _plain_text_specs(text: str, relative_path: str) -> list[tuple[_BlockSpec, int]]:
     if not text:
         return []
-    line_end, _, _ = TextCoordinates.from_text(text).at(len(text))
-    return [
-        (
-            _BlockSpec(
-                kind=BlockKind.paragraph,
-                text=text,
-                locator=MarkdownLocator(path=relative_path, line_start=1, line_end=line_end),
-            ),
-            0,
-        )
+    line_starts = _line_starts(text)
+    raw_lines = [
+        text[
+            line_starts[i] : (line_starts[i + 1] if i + 1 < len(line_starts) else len(text))
+        ]
+        for i in range(len(line_starts))
     ]
+    # Only activate structural RFC/spec section splitting when >= 2 numbered headings exist,
+    # keeping short plain-text files identical to single-block behavior.
+    heading_positions: dict[int, tuple[tuple[str, ...], str]] = {}
+    for idx, raw_line in enumerate(raw_lines):
+        parsed = _parse_plain_text_heading(raw_line)
+        if parsed is not None:
+            heading_positions[idx] = parsed
+    if len(heading_positions) < 2:
+        line_end, _, _ = TextCoordinates.from_text(text).at(len(text))
+        return [
+            (
+                _BlockSpec(
+                    kind=BlockKind.paragraph,
+                    text=text,
+                    locator=MarkdownLocator(path=relative_path, line_start=1, line_end=line_end),
+                ),
+                0,
+            )
+        ]
+
+    specs: list[tuple[_BlockSpec, int]] = []
+    heading_stack: list[tuple[tuple[str, ...], str]] = []
+    para_start_idx: int | None = None
+    para_end_idx: int | None = None
+    skip_next_rfc_header = False
+
+    def _flush_para() -> None:
+        nonlocal para_start_idx, para_end_idx
+        if para_start_idx is None or para_end_idx is None:
+            return
+        start_off = line_starts[para_start_idx]
+        end_off = (
+            line_starts[para_end_idx + 1]
+            if para_end_idx + 1 < len(line_starts)
+            else len(text)
+        )
+        block_text = text[start_off:end_off]
+        if block_text.strip():
+            specs.append(
+                (
+                    _BlockSpec(
+                        kind=BlockKind.paragraph,
+                        text=block_text,
+                        locator=MarkdownLocator(
+                            path=relative_path,
+                            line_start=para_start_idx + 1,
+                            line_end=para_end_idx + 1,
+                        ),
+                        heading_path=tuple(h for _, h in heading_stack),
+                    ),
+                    start_off,
+                )
+            )
+        para_start_idx = None
+        para_end_idx = None
+
+    for idx, raw_line in enumerate(raw_lines):
+        stripped = raw_line.strip()
+        if "\x0c" in raw_line or _RFC_PAGE_FOOTER_RE.search(stripped):
+            _flush_para()
+            if "\x0c" in raw_line:
+                skip_next_rfc_header = True
+            continue
+        if skip_next_rfc_header:
+            if not stripped:
+                continue
+            skip_next_rfc_header = False
+            if _RFC_PAGE_HEADER_RE.match(stripped):
+                continue
+        if not stripped:
+            continue
+        # Group only contiguous paragraphs in this section. Keep original
+        # whitespace and coordinates, and never span a filtered page header.
+        if (
+            para_start_idx is not None and para_end_idx is not None
+            and idx > para_end_idx + 1 and line_starts[idx] - line_starts[para_start_idx] >= 420
+        ):
+            _flush_para()
+        heading_info = heading_positions.get(idx)
+        if heading_info is not None:
+            _flush_para()
+            cur_parts, title = heading_info
+            while heading_stack and (
+                len(heading_stack[-1][0]) >= len(cur_parts)
+                or cur_parts[: len(heading_stack[-1][0])] != heading_stack[-1][0]
+            ):
+                heading_stack.pop()
+            heading_stack.append((cur_parts, title))
+            start_off = line_starts[idx]
+            end_off = line_starts[idx + 1] if idx + 1 < len(line_starts) else len(text)
+            specs.append(
+                (
+                    _BlockSpec(
+                        kind=BlockKind.heading,
+                        text=text[start_off:end_off],
+                        locator=MarkdownLocator(
+                            path=relative_path,
+                            line_start=idx + 1,
+                            line_end=idx + 1,
+                        ),
+                        heading_path=tuple(h for _, h in heading_stack),
+                    ),
+                    start_off,
+                )
+            )
+            continue
+        if para_start_idx is None:
+            para_start_idx = idx
+        para_end_idx = idx
+
+    _flush_para()
+    return specs
 
 
 def _html_specs(text: str, relative_path: str) -> list[_BlockSpec]:
@@ -258,6 +393,20 @@ def _html_specs(text: str, relative_path: str) -> list[_BlockSpec]:
             line_start=line_start,
             line_end=max(line_start, line_end),
         )
+        # Keep short rules and their qualifiers together. Never join a term
+        # with its definition or cross headings, tables or code boundaries.
+        prev = specs[-1] if specs else None
+        if (
+            path and prev and prev.heading_path == path
+            and kind == prev.kind == BlockKind.paragraph
+            and isinstance(prev.locator, MarkdownLocator)
+            and 0 <= line_start - prev.locator.line_end <= 3
+            and prev.text.strip() != path[-1] and value.strip() != path[-1]
+            and 50 <= len(prev.text) and len(prev.text) + len(value) < 720
+        ):
+            locator = locator.model_copy(update={"line_start": prev.locator.line_start})
+            value = prev.text + "\n" + value
+            specs.pop()
         specs.append(_BlockSpec(kind=kind, text=value, locator=locator, heading_path=path))
     return specs
 
