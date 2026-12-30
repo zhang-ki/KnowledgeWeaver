@@ -75,9 +75,16 @@ class _IndexedRetriever(ABC):
             )
 
         chunk_ids = [candidate.chunk_id for candidate in selected]
-        chunks = await _before_deadline(
-            self.store.get_chunks(chunk_ids, query.context), query.context.deadline_utc
-        )
+        fetch = getattr(self.store, "get_index_candidates", None)
+        if callable(fetch):
+            chunks, evidence = await _before_deadline(
+                fetch(chunk_ids, query.context), query.context.deadline_utc
+            )
+        else:
+            chunks = await _before_deadline(
+                self.store.get_chunks(chunk_ids, query.context), query.context.deadline_utc
+            )
+            evidence = None
         chunk_by_id = {chunk.id: chunk for chunk in chunks}
         if set(chunk_by_id) != set(chunk_ids):
             raise KnowledgeWeaverError(
@@ -85,10 +92,11 @@ class _IndexedRetriever(ABC):
                 "Candidate index returned a chunk missing from the query generation.",
                 request_id=query.context.request_id,
             )
-        evidence = await _before_deadline(
-            self.store.get_chunk_evidence(chunk_ids, query.context),
-            query.context.deadline_utc,
-        )
+        if evidence is None:
+            evidence = await _before_deadline(
+                self.store.get_chunk_evidence(chunk_ids, query.context),
+                query.context.deadline_utc,
+            )
         evidence_by_chunk: dict[str, list[str]] = {}
         for item in evidence:
             chunk = chunk_by_id.get(item.chunk_id)

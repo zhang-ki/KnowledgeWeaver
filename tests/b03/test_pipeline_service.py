@@ -254,6 +254,17 @@ async def test_generation_lifecycle_evidence_filter_delete_rebuild_and_lease(
     leased = await live_pipeline.knowledge_store.resolve_context(corpus_id, str(uuid4()))
     evidence = await live_pipeline.knowledge_store.get_chunk_evidence(generation.chunk_ids, leased)
     assert evidence and all(item.quote for item in evidence)
+    candidates, quotes = await live_pipeline.knowledge_store.get_index_candidates(
+        generation.chunk_ids, leased
+    )
+    assert {c.id for c in candidates} == set(generation.chunk_ids)
+    assert {e.id for e in evidence} == {e.id for e in quotes}
+    for excluded in ([], [str(uuid4())]):
+        with pytest.raises(KnowledgeWeaverError) as denied:
+            await live_pipeline.knowledge_store.get_index_candidates(
+                generation.chunk_ids, leased.model_copy(update={"source_ids": excluded})
+            )
+        assert denied.value.code.value == "MISSING_REFERENCE"
     file.write_text("generation two updates the source and removes previous text", encoding="utf-8")
     updated = await live_pipeline.ingest(
         IngestRequest(corpus_id=corpus_id, source_spec=source, idempotency_key="b03-lifecycle-2")

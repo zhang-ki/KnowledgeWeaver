@@ -109,6 +109,41 @@ class PostgresKnowledgeStore:
                 deadline_utc=expiry,
             )
 
+    async def get_index_candidates(
+        self, ids: list[str], context: QueryContext
+    ) -> tuple[list[Chunk], list[Evidence]]:
+        """Read candidate payloads in one session, with both membership checks in SQL."""
+        if not ids:
+            return [], []
+        async with self.database.session() as session:
+            await self._assert_context(session, context)
+            members = select(GenerationChunkRow.chunk_id).where(
+                GenerationChunkRow.generation_id == context.generation_id
+            )
+            stmt = (
+                select(ChunkRow.payload)
+                .join(DocumentRow, DocumentRow.id == ChunkRow.document_id)
+                .where(ChunkRow.id.in_(ids), ChunkRow.id.in_(members))
+            )
+            if context.source_ids is not None:
+                stmt = stmt.where(DocumentRow.source_id.in_(context.source_ids))
+            chunks = [Chunk.model_validate(p) for p in await session.scalars(stmt)]
+            if {c.id for c in chunks} != set(ids):
+                raise KnowledgeWeaverError(
+                    ErrorCode.MISSING_REFERENCE,
+                    "Index candidates outside the authorized generation.",
+                    request_id=context.request_id,
+                )
+            evidence_stmt = (
+                select(EvidenceRow.payload)
+                .join(GenerationEvidenceRow, GenerationEvidenceRow.evidence_id == EvidenceRow.id)
+                .where(
+                    GenerationEvidenceRow.generation_id == context.generation_id,
+                    EvidenceRow.chunk_id.in_(ids),
+                )
+            )
+            return chunks, [Evidence.model_validate(p) for p in await session.scalars(evidence_stmt)]
+
     async def get_chunks(self, ids: list[str], context: QueryContext) -> list[Chunk]:
         if not ids:
             return []
