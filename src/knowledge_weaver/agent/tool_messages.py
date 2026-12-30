@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import copy
 import json
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Any, TypeAlias
 
 from jsonschema import Draft202012Validator
@@ -14,7 +14,7 @@ from knowledge_weaver.ports import Retriever
 from knowledge_weaver.providers.tool_calling import ToolCall, ToolSpec
 from knowledge_weaver.tools.registry import ExtendedToolRegistry
 
-from .evidence import EvidenceLedger
+from .evidence import EvidenceEntry, EvidenceLedger
 from .features import extract_exact_symbol
 
 RetrieverMap: TypeAlias = Mapping[str, Retriever]
@@ -24,18 +24,31 @@ def _estimate_tokens(text: str) -> int:
     return max(1, (len(text.encode("utf-8")) + 3) // 4)
 
 
-def _standard_search_schema(query_desc: str, default_top_k: int = 8) -> dict[str, Any]:
+def _standard_search_schema(
+    query_desc: str,
+    default_top_k: int = 8,
+    *,
+    allow_multi_query: bool = False,
+) -> dict[str, Any]:
+    props: dict[str, Any] = {
+        "query": {"type": "string", "minLength": 1, "description": query_desc},
+        "top_k": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 20,
+            "description": f"Max passages 1-20 (default {default_top_k}).",
+        },
+    }
+    if allow_multi_query:
+        props["queries"] = {
+            "type": "array",
+            "items": {"type": "string", "minLength": 1},
+            "maxItems": 3,
+            "description": "Optional extra sub-queries (e.g. English technical terms) fused via RRF.",
+        }
     return {
         "type": "object",
-        "properties": {
-            "query": {"type": "string", "minLength": 1, "description": query_desc},
-            "top_k": {
-                "type": "integer",
-                "minimum": 1,
-                "maximum": 20,
-                "description": f"Max passages 1-20 (default {default_top_k}).",
-            },
-        },
+        "properties": props,
         "required": ["query"],
         "additionalProperties": False,
     }
@@ -47,17 +60,22 @@ def _build_tool_specs(
     extended_tools: ExtendedToolRegistry | None = None,
 ) -> dict[str, ToolSpec]:
     specs: dict[str, ToolSpec] = {}
+    multi_q = bool(flags.get("enable_multi_query"))
     if "bm25" in tools:
         specs["bm25"] = ToolSpec(
             name="bm25",
             description="Lexical BM25 keyword and identifier search over indexed passages.",
-            parameters=_standard_search_schema("Keywords, identifiers, or phrases."),
+            parameters=_standard_search_schema(
+                "Keywords, identifiers, or phrases.", allow_multi_query=multi_q
+            ),
         )
     if "dense" in tools:
         specs["dense"] = ToolSpec(
             name="dense",
             description="Semantic vector search for conceptual explanations and summaries.",
-            parameters=_standard_search_schema("Semantic search query."),
+            parameters=_standard_search_schema(
+                "Semantic search query.", allow_multi_query=multi_q
+            ),
         )
     if "symbol" in tools:
         specs["symbol"] = ToolSpec(
@@ -126,7 +144,9 @@ def _build_tool_specs(
         specs["hybrid"] = ToolSpec(
             name="hybrid",
             description="RRF fused search across bm25, dense, symbol, and entity.",
-            parameters=_standard_search_schema("Fused search query.", default_top_k=10),
+            parameters=_standard_search_schema(
+                "Fused search query.", default_top_k=10, allow_multi_query=multi_q
+            ),
         )
     if extended_tools is not None:
         specs.update(extended_tools.specs())
@@ -180,6 +200,18 @@ def _validate_and_normalize_tool_call(
     max_hops = int(tc.arguments.get("max_hops", 2)) if tc.name == "graph" else None
 
     normalized: dict[str, Any] = {"query": query_text, "top_k": top_k}
+    raw_queries = tc.arguments.get("queries")
+    if isinstance(raw_queries, list):
+        extra_q: list[str] = []
+        seen_q = {query_text.casefold()}
+        for item in raw_queries:
+            if isinstance(item, str) and item.strip():
+                cleaned_q = " ".join(item.strip().split())
+                if cleaned_q.casefold() not in seen_q and len(extra_q) < 3:
+                    seen_q.add(cleaned_q.casefold())
+                    extra_q.append(cleaned_q)
+        if extra_q:
+            normalized["queries"] = extra_q
     if symbol_val is not None:
         normalized["symbol"] = symbol_val
     if max_hops is not None:
@@ -194,9 +226,11 @@ def _format_tool_result_payload(
     top_k: int,
     result: RetrievalResult,
     evidence_ledger: EvidenceLedger,
+    expanded_context_by_chunk: Mapping[str, Sequence[EvidenceEntry]] | None = None,
 ) -> tuple[dict[str, Any], list[str]]:
     """Build a deduplicated `role: "tool"` JSON payload with primary passages and paths."""
     passages: list[dict[str, Any]] = []
+    passage_chunk_ids: list[str] = []
     seen_chunks: set[str] = set()
     chosen_evidence_ids: list[str] = []
     chosen_set: set[str] = set()
@@ -215,6 +249,7 @@ def _format_tool_result_payload(
             continue
         best = max(candidates, key=lambda entry: len(entry.evidence.quote))
         seen_chunks.add(hit.chunk_id)
+        passage_chunk_ids.append(hit.chunk_id)
         eid = best.evidence.id
         if eid not in chosen_set:
             chosen_set.add(eid)
@@ -227,6 +262,37 @@ def _format_tool_result_payload(
                 "quote": best.evidence.quote[:1600],
             }
         )
+
+    if expanded_context_by_chunk:
+        attached_total = 0
+        for p_obj, anchor_cid in zip(passages[:3], passage_chunk_ids[:3], strict=True):
+            if attached_total >= 4:
+                break
+            neighbors = expanded_context_by_chunk.get(anchor_cid)
+            if not neighbors:
+                continue
+            sec_items: list[dict[str, Any]] = []
+            for nb_entry in neighbors:
+                if attached_total >= 4 or len(sec_items) >= 2:
+                    break
+                nb_cid = nb_entry.chunk.id if nb_entry.chunk is not None else ""
+                nb_eid = nb_entry.evidence.id
+                if (nb_cid and nb_cid in seen_chunks) or nb_eid in chosen_set:
+                    continue
+                if nb_cid:
+                    seen_chunks.add(nb_cid)
+                chosen_set.add(nb_eid)
+                chosen_evidence_ids.append(nb_eid)
+                sec_items.append(
+                    {
+                        "evidence_id": nb_eid,
+                        "locator": nb_entry.evidence.locator.model_dump(mode="json"),
+                        "quote": nb_entry.evidence.quote[:520],
+                    }
+                )
+                attached_total += 1
+            if sec_items:
+                p_obj["section_context"] = sec_items
 
     def _path_priority(path: Any) -> tuple[int, int, int]:
         valid_step_count = sum(

@@ -25,6 +25,7 @@ from .models import (
     KNOWN_TOOL_NAMES,
     MAX_ENTITIES,
     MAX_REWRITTEN_QUERY_LENGTH,
+    MAX_SEARCH_QUERIES,
     MAX_SECONDARY_INTENTS,
     MAX_SUGGESTED_TOOLS,
     IntentResult,
@@ -220,6 +221,15 @@ def parse_intent_payload(
     if not isinstance(direct_reply, str):
         direct_reply = None
 
+    raw_search_queries = data.get("search_queries", [])
+    search_queries = (
+        [q.strip() for q in raw_search_queries if isinstance(q, str) and q.strip()][
+            :MAX_SEARCH_QUERIES
+        ]
+        if isinstance(raw_search_queries, list)
+        else []
+    )
+
     intent = IntentResult(
         primary_intent=primary_intent,
         secondary_intents=secondary_intents,
@@ -230,6 +240,7 @@ def parse_intent_payload(
         requires_retrieval=requires_retrieval,
         complexity=complexity,
         suggested_tools=valid_tools,
+        search_queries=search_queries,
         direct_reply=direct_reply,
     )
     return intent, rejected_tools

@@ -129,6 +129,34 @@ class EvidenceLedger:
                 )
         return new_ids
 
+    def register_supplemental(
+        self,
+        chunk: Chunk,
+        evidence: Evidence,
+        *,
+        request_id: str | None = None,
+    ) -> EvidenceEntry:
+        """Verify and register persisted section/neighbor context evidence without altering hits."""
+        try:
+            evidence.assert_matches_chunk(chunk)
+        except ValueError as exc:
+            raise KnowledgeWeaverError(
+                ErrorCode.SCHEMA_INVALID,
+                "supplemental quote is not a source-backed span of its chunk",
+                request_id=request_id,
+                details={"evidence_id": evidence.id},
+            ) from exc
+        existing = self.entries.get(evidence.id)
+        if existing is not None:
+            return existing
+        entry = EvidenceEntry(
+            evidence=evidence,
+            chunk=chunk,
+            duplicate_key=chunk.duplicate_group or chunk.id,
+        )
+        self.entries[evidence.id] = entry
+        return entry
+
     def evidence_for_display(self, *, limit: int = 10) -> list[EvidenceEntry]:
         displayed: list[EvidenceEntry] = []
         seen: set[str] = set()

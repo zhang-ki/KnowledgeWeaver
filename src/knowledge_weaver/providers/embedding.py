@@ -208,40 +208,53 @@ async def _embed(
         if dimensions_field:
             payload[dimensions_field] = profile.dimensions
     estimate = sum(estimate_tokens(text) for text in inputs)
-
-    async def reserve() -> BudgetReservation:
-        cost = Decimal(0) if local_only else None
-        return await budget.reserve_model_call(
-            input_tokens_estimate=estimate,
-            estimated_currency=cost,
+    count_as_llm_call = bool(getattr(profile, "count_as_llm_call", True))
+    reservation: BudgetReservation | None = None
+    if local_only and not count_as_llm_call:
+        body = await transport.post_json(
+            profile.endpoint_url,
+            payload,
+            headers,
+            timeout_seconds=profile.timeout_seconds,
+            local_only=True,
         )
+    else:
+        async def reserve() -> BudgetReservation:
+            cost = Decimal(0) if local_only else None
+            return await budget.reserve_model_call(
+                input_tokens_estimate=estimate,
+                estimated_currency=cost,
+            )
 
-    body, reservation = await post_with_retries(
-        transport,
-        profile.endpoint_url,
-        payload,
-        headers,
-        timeout_seconds=profile.timeout_seconds,
-        max_attempts=profile.max_attempts,
-        backoff_seconds=profile.retry_backoff_seconds,
-        reserve=reserve,
-        local_only=local_only,
-        sleep=sleep,
-    )
+        body, reservation = await post_with_retries(
+            transport,
+            profile.endpoint_url,
+            payload,
+            headers,
+            timeout_seconds=profile.timeout_seconds,
+            max_attempts=profile.max_attempts,
+            backoff_seconds=profile.retry_backoff_seconds,
+            reserve=reserve,
+            local_only=local_only,
+            sleep=sleep,
+        )
     try:
         usage = _usage(body.get("usage"))
         result = _batch(body, profile=profile, texts=texts, usage=usage, mode=mode)
     except ProviderUnavailable:
-        await reservation.finish(None)
+        if reservation is not None:
+            await reservation.finish(None)
         raise
     except (KeyError, IndexError, TypeError, ValueError, OverflowError):
-        await reservation.finish(None)
+        if reservation is not None:
+            await reservation.finish(None)
         raise ProviderUnavailable(
             "embedding response could not be validated",
             category="response_invalid",
             retryable=False,
         ) from None
-    await reservation.finish(usage)
+    if reservation is not None:
+        await reservation.finish(usage)
     return result
 
 

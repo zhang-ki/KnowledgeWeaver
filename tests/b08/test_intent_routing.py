@@ -2407,6 +2407,9 @@ def test_on_demand_defers_ambiguous_questions(question: str) -> None:
     ("差旅住宿每日报销上限是多少元？", IntentType.FACT_QA),
     ("What is the emergency radio channel?", IntentType.FACT_QA),
     ("定位PORT-762", IntentType.EXACT_LOOKUP),
+    ("查找 PORT-762", IntentType.EXACT_LOOKUP),
+    ("精确查找　ERR_X", IntentType.EXACT_LOOKUP),
+    ("搜索   PIPE-4", IntentType.EXACT_LOOKUP),
     ("Find ERR_QUOTA_EXCEEDED", IntentType.EXACT_LOOKUP),
 ])
 def test_on_demand_preserves_scope_context_and_mode(question: str, kind: IntentType) -> None:
@@ -2777,3 +2780,164 @@ def test_short_disagreement_label_is_an_explicit_verdict(verdict: str, expected:
 
     raw = {"status": "answered", "claims": [{"text": verdict}]}
     assert _declares_conflict(raw) is expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", ["symbol", "dense"])
+async def test_missing_core_query_can_be_corrected(name: str) -> None:
+    ctx = _make_context()
+    chunk, ev = _make_evidence("def release_slot(): pass")
+    hit = RetrievalHit(chunk_id=chunk.id, evidence_ids=[ev.id], score=1.0, channel=name, rank=1)
+    provider = _ScriptedIntentAndToolProvider(
+        tool_calls=[(name, {}), (name, {"query": "release_slot"})],
+        answer_text="release_slot",
+    )
+    svc = AgentServiceImpl(
+        _FakeStore({chunk.id: chunk}, {ev.id: ev}), _make_retrievers([hit]), provider,
+        enable_intent_recognition=False,
+    )
+    answer = await svc.investigate(InvestigationRequest(
+        query=_make_query(ctx, "release_slot 如何工作？"), context=ctx, budget=_make_budget(ctx),
+        policy=PolicyKind.llm, language=Language.zh,
+    ))
+    assert answer.status is AnswerStatus.answered
+    assert ev.id in answer.claims[0].evidence_ids
+    errors = [m for m in provider.tool_requests[1].messages if m.get("role") == "tool"]
+    assert "SCHEMA_INVALID" in str(errors) and "query" in str(errors)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("changed", [False, True])
+async def test_fact_after_social_exchange_uses_current_evidence(changed: bool) -> None:
+    from dataclasses import replace
+
+    ctx = _make_context()
+    question = "上一轮提到的无线电频道是什么？"
+    chunk, ev = _make_evidence("Harbor radio channel: VHF-13.")
+    hit = RetrievalHit(chunk_id=chunk.id, evidence_ids=[ev.id], score=1.0, channel="dense", rank=1)
+
+    class Refusal(_ScriptedIntentAndToolProvider):
+        async def generate_tool_turn(self, request: ToolChatRequest) -> ToolChatResult:
+            response = await super().generate_tool_turn(request)
+            if response.tool_calls:
+                return response
+            if len(self.tool_requests) == 3:
+                prompt = json.dumps(request.messages, ensure_ascii=False)
+                assert "VHF-99" not in prompt and "闲聊标记" not in prompt
+                assert ev.id in prompt and "VHF-13" in prompt
+                return response
+            payload = {"status": "insufficient", "claims": [], "unanswered": [question]}
+            raw = json.dumps(payload)
+            return replace(response, content=raw, parsed_json=payload,
+                           assistant_message={"role": "assistant", "content": raw})
+
+    provider = Refusal(
+        intent_response={"primary_intent": "FACT_QA", "requires_retrieval": True,
+                         "requires_context": True, "complexity": "LOW",
+                         "rewritten_query": "Harbor radio channel 无线电频道是什么？"},
+        tool_calls=[("dense", {"query": "Harbor radio channel"})],
+        answer_text="VHF-13",
+    )
+    history = [{"role": "user", "content": "码头联络方式？"},
+               {"role": "assistant", "content": "VHF-99"},
+               {"role": "user", "content": "你好"},
+               {"role": "assistant", "content": "你好！闲聊标记"}]
+    svc = AgentServiceImpl(
+        _FakeStore({chunk.id: chunk}, {ev.id: ev}), _make_retrievers([hit]), provider,
+        enable_intent_recognition=True,
+    )
+    answer = await svc.investigate(InvestigationRequest(
+        query=_make_query(ctx, question), context=ctx, budget=_make_budget(ctx),
+        policy=PolicyKind.llm, language=Language.zh,
+        features={"conversation_history": history, "scope_changed": changed},
+    ))
+    if changed:
+        assert answer.status is AnswerStatus.insufficient
+        assert not answer.claims
+    else:
+        first = json.loads(provider.tool_requests[0].messages[1]["content"])
+        assert first["question"] == "无线电频道是什么？"
+        assert "闲聊标记" not in str(first)
+        assert answer.status is AnswerStatus.answered and ev.id in answer.claims[0].evidence_ids
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("args", "turns"), [
+    ({}, 3), ({"corpus_id": "ignored"}, 1), ({"source_ids": ["other"]}, 1),
+    ({"query": " "}, 1), ({"query": "method", "top_k": 999}, 1),
+])
+async def test_core_query_repair_is_bounded_and_respects_scope(
+    args: dict[str, Any], turns: int,
+) -> None:
+    from knowledge_weaver.core.errors import ErrorCode, KnowledgeWeaverError
+
+    ctx = _make_context()
+    provider = _ScriptedIntentAndToolProvider(tool_calls=[("symbol", args)] * 3)
+    svc = AgentServiceImpl(
+        _FakeStore({}, {}), _make_retrievers([]), provider, enable_intent_recognition=False,
+    )
+    with pytest.raises(KnowledgeWeaverError) as err:
+        await svc.investigate(InvestigationRequest(
+            query=_make_query(ctx, "查找 run 方法"), context=ctx, budget=_make_budget(ctx),
+            policy=PolicyKind.llm, language=Language.zh,
+        ))
+    assert err.value.code is ErrorCode.SCHEMA_INVALID
+    assert len(provider.tool_requests) == turns
+
+
+@pytest.mark.parametrize(("question", "previous"), [
+    ("上一轮提到的无线电频道是什么？", "你好，码头如何联络？"),
+    ("上一轮测试成绩是多少？", "你好"),
+    ("上一轮提到的它是什么？", "你好"),
+    ("刚才的投标报价是多少？", "谢谢"),
+])
+def test_keep_literal_turn_and_non_social_context(question: str, previous: str) -> None:
+    from knowledge_weaver.agent.service import _after_social_turn
+
+    assert not _after_social_turn(question, [{"role": "user", "content": previous}])
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("query", [
+    "Summarize the status codes and worker timeout in http_errors.md.",
+    "请概述 值班.txt 的轮班时间和应急联系人",
+])
+def test_named_summary_keeps_fact_secondary_from_diluting_tools(query: str, reverse: bool) -> None:
+    from knowledge_weaver.agent.intent.router import planner_tool_names
+
+    kinds = [IntentType.DOCUMENT_SUMMARY, IntentType.FACT_QA]
+    if reverse:
+        kinds.reverse()
+    available = ["bm25", "dense", "grep_text", "get_document_outline", "read_context", "list_sources"]
+    route = IntentRouter().route(
+        preprocessed=preprocess_input(query),
+        outcome=IntentRecognitionOutcome(intent=IntentResult(
+            original_query=query, rewritten_query=query, primary_intent=kinds[0],
+            secondary_intents=kinds[1:], requires_retrieval=True, complexity=QueryComplexity.MEDIUM,
+        )), task_mode=TaskMode.QNA, caller_budget=_make_budget(_make_context()),
+        available_tools=available,
+    )
+    offered = planner_tool_names(route, available)
+    assert set(route.suggested_tools) == set(offered) == {
+        "get_document_outline", "read_context", "dense",
+    }
+    assert planner_tool_names(route, ["bm25"]) == ["bm25"]
+
+
+@pytest.mark.parametrize("query", [
+    "不要总结 notes.md，只查编号", "用 bm25 概述 notes.md", "总结当前所有资料",
+    "What is the timeout in notes.md?",
+])
+def test_summary_focus_does_not_override_a_specific_lookup(query: str) -> None:
+    from knowledge_weaver.agent.intent.router import planner_tool_names
+
+    tools = ["bm25", "dense", "read_context", "get_document_outline"]
+    route = IntentRouter().route(
+        preprocessed=preprocess_input(query),
+        outcome=IntentRecognitionOutcome(intent=IntentResult(
+            original_query=query, rewritten_query=query, primary_intent=IntentType.FACT_QA,
+            requires_retrieval=True, complexity=QueryComplexity.LOW,
+        )), task_mode=TaskMode.QNA, caller_budget=_make_budget(_make_context()),
+        available_tools=tools,
+    )
+    assert "bm25" in planner_tool_names(route, tools)

@@ -113,6 +113,7 @@ class OpenAIEmbeddingProfile(_Profile):
     dimensions: int | None = Field(default=None, ge=1)
     query_prefix: str = ""
     document_prefix: str = ""
+    count_as_llm_call: bool = True
     max_attempts: int = Field(default=3, ge=1, le=3)
     retry_backoff_seconds: float = Field(default=0.25, ge=0.0, le=10.0)
     timeout_seconds: float = Field(default=15.0, gt=0.0, le=120.0)
@@ -141,6 +142,11 @@ class OpenAIEmbeddingProfile(_Profile):
         return cls(endpoint_url=endpoint, model=model, api_key=SecretStr(key))
 
 
+DEFAULT_QWEN3_QUERY_PREFIX = (
+    "Instruct: Given a web search query, retrieve relevant passages that answer the query\nQuery:"
+)
+
+
 class LocalQwenProfile(_Profile):
     """Loopback-only local Qwen embeddings; no cloud key or remote approval."""
 
@@ -154,6 +160,7 @@ class LocalQwenProfile(_Profile):
     dimensions: int | None = Field(default=None, ge=1)
     query_prefix: str = ""
     document_prefix: str = ""
+    count_as_llm_call: bool = True
     max_attempts: int = Field(default=1, ge=1, le=3)
     retry_backoff_seconds: float = Field(default=0.0, ge=0.0, le=10.0)
     timeout_seconds: float = Field(default=30.0, gt=0.0, le=120.0)
@@ -175,10 +182,14 @@ class LocalQwenProfile(_Profile):
         env = os.environ if values is None else values
         base, model = _required(env, "KW_EMBEDDING_BASE_URL", "KW_EMBEDDING_MODEL")
         key = env.get("KW_LOCAL_EMBEDDING_API_KEY", "").strip()
+        query_prefix = env.get("KW_EMBEDDING_QUERY_PREFIX", DEFAULT_QWEN3_QUERY_PREFIX)
+        document_prefix = env.get("KW_EMBEDDING_DOCUMENT_PREFIX", "")
         return cls(
             endpoint_url=_endpoint_with_path(base, "embeddings"),
             model=model,
             local_api_key=SecretStr(key) if key else None,
+            query_prefix=query_prefix,
+            document_prefix=document_prefix,
         )
 
 

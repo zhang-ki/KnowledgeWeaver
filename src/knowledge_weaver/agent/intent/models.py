@@ -31,6 +31,7 @@ MAX_SECONDARY_INTENTS = 3
 MAX_ENTITIES = 12
 MAX_ENTITY_LENGTH = 120
 MAX_SUGGESTED_TOOLS = 6
+MAX_SEARCH_QUERIES = 3
 MAX_ORIGINAL_QUERY_LENGTH = 20_000
 MAX_REWRITTEN_QUERY_LENGTH = 2_000
 MAX_DIRECT_REPLY_LENGTH = 400
@@ -130,6 +131,7 @@ class IntentResult(_StrictModel):
     requires_retrieval: bool = True
     complexity: QueryComplexity = QueryComplexity.MEDIUM
     suggested_tools: list[str] = Field(default_factory=list, max_length=MAX_SUGGESTED_TOOLS)
+    search_queries: list[str] = Field(default_factory=list, max_length=MAX_SEARCH_QUERIES)
     direct_reply: str | None = Field(default=None, max_length=MAX_DIRECT_REPLY_LENGTH)
 
     @field_validator("entities", mode="before")
@@ -166,6 +168,27 @@ class IntentResult(_StrictModel):
                 seen.add(name)
                 deduped.append(name)
         return deduped
+
+    @field_validator("search_queries", mode="before")
+    @classmethod
+    def _clean_search_queries(cls, value: Any) -> list[str]:
+        if value is None:
+            return []
+        if not isinstance(value, list):
+            return []
+        cleaned: list[str] = []
+        seen: set[str] = set()
+        for item in value:
+            if not isinstance(item, str):
+                continue
+            q = " ".join(item.strip().split())[:MAX_REWRITTEN_QUERY_LENGTH]
+            if len(q) < 2:
+                continue
+            key = q.casefold()
+            if key not in seen and len(cleaned) < MAX_SEARCH_QUERIES:
+                seen.add(key)
+                cleaned.append(q)
+        return cleaned
 
     @field_validator("direct_reply", mode="before")
     @classmethod

@@ -66,6 +66,7 @@ from knowledge_weaver.models import (
     LLMResult,
     PolicyKind,
     Query,
+    RetrievalHit,
     RetrievalQuery,
     RetrievalResult,
     StopReason,
@@ -90,6 +91,10 @@ from knowledge_weaver.providers.tool_calling import (
     estimate_tool_request_tokens,
 )
 from knowledge_weaver.retrieval.hybrid import HybridRetriever
+from knowledge_weaver.retrieval.multi_query import (
+    expand_search_queries,
+    fuse_retrieval_results_rrf,
+)
 from knowledge_weaver.tools.registry import ExtendedToolRegistry, ToolExecutionContext
 
 from .evidence import EvidenceEntry, EvidenceLedger
@@ -156,6 +161,7 @@ FEATURE_DEFAULTS: dict[str, bool] = {
     "enable_relation_semantic_verification": True,
     "enable_expansion": True,
     "enable_reranker": True,
+    "enable_multi_query": True,
     "enable_sufficiency_stop": True,
     "enable_dynamic_stop": True,
     "enable_source_features": True,
@@ -641,6 +647,11 @@ def _build_planner_system_prompt(
             "undefined helper functions not asked for by the user."
         )
     lexical_parts: list[str] = []
+    if "hybrid" in offered:
+        lexical_parts.append(
+            "`hybrid` for single-call 4-way fused search (`bm25` + `dense` + `symbol` + `entity`) "
+            "on complex, cross-lingual, or multi-concept queries"
+        )
     if "bm25" in offered:
         lexical_parts.append("`bm25` first for same-language factual or technical keyword queries")
     if "dense" in offered:
@@ -852,6 +863,27 @@ def _standalone_fact_question(text: str) -> str:
     return body
 
 
+def _after_social_turn(question: str, history: object) -> bool:
+    """Only detach an explicit subject from a trailing purely social user turn."""
+    if (
+        not isinstance(history, list)
+        or not question.strip().startswith(("上一轮", "刚才"))
+        or _standalone_fact_question(question) == question
+    ):
+        return False
+    for turn in reversed(history[-12:]):
+        if not isinstance(turn, dict) or turn.get("role") != "user":
+            continue
+        text = turn.get("content")
+        if not isinstance(text, str):
+            return False
+        social = local_intent(
+            preprocess_input(text), task_mode=TaskMode.QNA, has_memory=True, scope_changed=False,
+        )
+        return social is not None and social.intent.primary_intent is IntentType.CHITCHAT
+    return False
+
+
 def _matches_previous_subject(body: str, summary: object, history: object) -> bool:
     """A matching topic may disambiguate a discourse marker, never supply an answer."""
     topic = body[:4]
@@ -906,6 +938,14 @@ def _scope_search_exhausted(route: IntentRouteDecision, empty_channels: set[str]
 def _retrieval_hint(route: IntentRouteDecision, scope_changed: bool) -> str:
     """Keep planner hints independent of the answer and the concrete tool catalog."""
     kind = route.intent.primary_intent
+    if kind is IntentType.DOCUMENT_SUMMARY or (
+        kind is IntentType.FACT_QA and IntentType.DOCUMENT_SUMMARY in route.intent.secondary_intents
+    ):
+        return (
+            "Read the requested material in context. Use its outline for structure, then inspect "
+            "the relevant passages. Check every requested topic, value and unit before finishing. "
+            "Combine related facts into one cited claim so the last field is not omitted."
+        )
     if (
         not scope_changed
         and route.use_conversation_memory
@@ -950,11 +990,6 @@ def _retrieval_hint(route: IntentRouteDecision, scope_changed: bool) -> str:
             "For how a method works quote the visible operation and exact helper call. "
             "Report the caller expression even if helper internals are unknown. "
             "Trace callers only for explicit dependency or impact questions."
-        )
-    if kind is IntentType.DOCUMENT_SUMMARY and route.intent.secondary_intents:
-        return (
-            "Check each requested field against the document, including numeric values and units. "
-            "Combine related facts into one cited claim so the last field is not omitted."
         )
     if kind is IntentType.CONFLICT_ANALYSIS:
         return "Use bilingual topic keywords to retrieve both policies before browsing filenames."
@@ -1028,9 +1063,13 @@ def _build_initial_messages(
                 and not route_decision.intent.secondary_intents
             ):
                 standalone = _standalone_fact_question(request.query.text)
-                if standalone != request.query.text and _matches_previous_subject(
-                    standalone, raw_summary, raw_history,
+                after_social = _after_social_turn(request.query.text, raw_history)
+                if standalone != request.query.text and (
+                    after_social or _matches_previous_subject(standalone, raw_summary, raw_history)
                 ):
+                    if after_social:
+                        cleaned_history = []
+                        cleaned_summary = ""
                     user_payload["question"] = standalone
                     guidance.pop("entities", None)
                     guidance.pop("rewritten_query", None)
@@ -1923,6 +1962,12 @@ class AgentServiceImpl(AgentService):
                     )
                 )
                 if steps > 0 and (offered_evidence_ids or metadata_tools_succeeded):
+                    # Always reserve the final LLM call for grounded synthesis instead of burning
+                    # it on another tool turn and stranding collected evidence as INSUFFICIENT.
+                    if snapshot.llm_calls + 1 >= effective_budget.max_llm_calls:
+                        force_synthesis = True
+                        stop_reason = StopReason.budget_exhausted
+                        break
                     preview_synth = _build_synthesis_messages(
                         messages,
                         stop_reason=StopReason.budget_exhausted,
@@ -2063,17 +2108,24 @@ class AgentServiceImpl(AgentService):
                         )
                         validated_batch.append((tc, norm_args, None))
                     except KnowledgeWeaverError as exc:
-                        is_recoverable_ext_arg_err = (
+                        is_extension = extended_registry is not None and tc.name in extended_registry
+                        missing_query = (
+                            tc.name in offered_names and tc.name in tools
+                            and isinstance(tc.arguments, Mapping)
+                            and "query" not in tc.arguments
+                            and set(tc.arguments) <= set(tool_specs[tc.name].parameters["properties"])
+                        )
+                        can_repair = (
                             exc.code is ErrorCode.SCHEMA_INVALID
-                            and extended_registry is not None
-                            and tc.name in extended_registry
+                            and (is_extension or missing_query)
                             and isinstance(tc.arguments, Mapping)
                             and not (_FORBIDDEN_TOOL_SCOPE_KEYS & set(tc.arguments.keys()))
                             and schema_repair_attempts < 2
                             and snapshot.llm_calls < effective_budget.max_llm_calls
                         )
-                        if not is_recoverable_ext_arg_err:
+                        if not can_repair:
                             raise
+                        schema_repair_attempts += 1
                         validated_batch.append((tc, None, exc))
 
                 all_valid = all(err is None and args is not None for _, args, err in validated_batch)
@@ -2109,7 +2161,6 @@ class AgentServiceImpl(AgentService):
                     validated_batch, batch_keys, strict=True
                 ):
                     if validation_err is not None or batch_norm_args is None or call_key is None:
-                        schema_repair_attempts += 1
                         turn_schema_error = True
                         err_msg = (
                             validation_err.envelope.message
@@ -2472,6 +2523,53 @@ class AgentServiceImpl(AgentService):
                     result: RetrievalResult | None = None
                     try:
                         tool_reservation = await ledger.reserve_tool_call()
+                        retrieval_started = time.monotonic()
+                        retrieval_audit: dict[str, Any] = {}
+                        extra_sub_queries: list[str] = []
+                        if (
+                            flags["enable_multi_query"]
+                            and action.tool in {ActionTool.bm25, ActionTool.dense, ActionTool.hybrid}
+                        ):
+                            raw_tool_queries = norm_args.get("queries")
+                            explicit_tool_queries = (
+                                [q for q in raw_tool_queries if isinstance(q, str) and q.strip()]
+                                if isinstance(raw_tool_queries, list)
+                                else []
+                            )
+                            use_route_expansion = (
+                                route_decision is not None
+                                and turn_index == 1
+                                and not scope_changed
+                            )
+                            route_rewrite = (
+                                route_decision.intent.rewritten_query
+                                if use_route_expansion
+                                and route_decision is not None
+                                and action.query.strip().casefold()
+                                == route_decision.intent.original_query.strip().casefold()
+                                else None
+                            )
+                            route_queries = (
+                                route_decision.intent.search_queries
+                                if use_route_expansion and route_decision is not None
+                                else ()
+                            )
+                            route_entities = (
+                                route_decision.intent.entities
+                                if use_route_expansion
+                                and route_decision is not None
+                                and action.query.strip().casefold()
+                                == route_decision.intent.original_query.strip().casefold()
+                                else ()
+                            )
+                            expanded_queries = expand_search_queries(
+                                action.query,
+                                rewritten_query=route_rewrite,
+                                intent_queries=[*explicit_tool_queries, *route_queries],
+                                entities=route_entities,
+                                max_queries=3,
+                            )
+                            extra_sub_queries = expanded_queries[1:]
                         result = await self._run_retriever(
                             action,
                             request,
@@ -2479,6 +2577,9 @@ class AgentServiceImpl(AgentService):
                             effective_budget,
                             deadline,
                             explicit_symbol=norm_args.get("symbol"),
+                            extra_queries=extra_sub_queries,
+                            audit=retrieval_audit,
+                            reranker=reranker if flags["enable_reranker"] else None,
                         )
                         hydration_remaining = (deadline - datetime.now(UTC)).total_seconds()
                         if hydration_remaining <= 0:
@@ -2487,6 +2588,50 @@ class AgentServiceImpl(AgentService):
                             new_ids = await evidence_ledger.absorb(
                                 result, self.knowledge_store, request.context
                             )
+                        expanded_context_by_chunk: dict[str, list[EvidenceEntry]] | None = None
+                        if (
+                            flags["enable_expansion"]
+                            and result.hits
+                            and action.tool
+                            in {
+                                ActionTool.bm25,
+                                ActionTool.dense,
+                                ActionTool.hybrid,
+                                ActionTool.symbol,
+                            }
+                            and hasattr(self.knowledge_store, "expand_context_evidence")
+                        ):
+                            exp_remaining = (deadline - datetime.now(UTC)).total_seconds()
+                            if exp_remaining > 0.5:
+                                try:
+                                    expand_fn = self.knowledge_store.expand_context_evidence
+                                    async with asyncio.timeout(min(exp_remaining, 5.0)):
+                                        raw_expanded = await expand_fn(
+                                            [hit.chunk_id for hit in result.hits[:3]],
+                                            request.context,
+                                            max_anchors=3,
+                                            neighbor_window=1,
+                                            max_neighbors_per_anchor=2,
+                                        )
+                                    if isinstance(raw_expanded, Mapping) and raw_expanded:
+                                        hydrated_ctx: dict[str, list[EvidenceEntry]] = {}
+                                        for anchor_cid, pairs in raw_expanded.items():
+                                            entries_for_anchor: list[EvidenceEntry] = []
+                                            for nb_chunk, nb_ev in pairs:
+                                                entry = evidence_ledger.register_supplemental(
+                                                    nb_chunk,
+                                                    nb_ev,
+                                                    request_id=request.context.request_id,
+                                                )
+                                                entries_for_anchor.append(entry)
+                                            if entries_for_anchor:
+                                                hydrated_ctx[str(anchor_cid)] = entries_for_anchor
+                                        if hydrated_ctx:
+                                            expanded_context_by_chunk = hydrated_ctx
+                                except asyncio.CancelledError:
+                                    raise
+                                except Exception:  # noqa: BLE001 - neighbor expansion is best-effort.
+                                    expanded_context_by_chunk = None
                         if action.tool in {ActionTool.dense, ActionTool.hybrid}:
                             delta = (
                                 await ledger.snapshot()
@@ -2513,6 +2658,7 @@ class AgentServiceImpl(AgentService):
                             top_k=norm_args["top_k"],
                             result=result,
                             evidence_ledger=evidence_ledger,
+                            expanded_context_by_chunk=expanded_context_by_chunk,
                         )
                         offered_evidence_ids.update(call_evidence_ids)
                         executed_calls.add(call_key)
@@ -2585,6 +2731,25 @@ class AgentServiceImpl(AgentService):
                             path_count=len(result.paths),
                             new_evidence_count=len(new_ids),
                         )
+                        retrieval_audit.update(
+                            elapsed_ms=round((time.monotonic() - retrieval_started) * 1000, 2),
+                            generation_id=request.context.generation_id,
+                            hits=[
+                                {
+                                    "rank": h.rank,
+                                    "chunk_id": h.chunk_id,
+                                    "evidence_ids": h.evidence_ids,
+                                    "contributions": h.contributions,
+                                    "rerank_score": h.rerank_score,
+                                    "neighbors": [
+                                        item.evidence.id for item in
+                                        (expanded_context_by_chunk or {}).get(h.chunk_id, [])
+                                    ],
+                                }
+                                for h in result.hits
+                            ],
+                        )
+                        trace_entry["retrieval"] = retrieval_audit
                         trace.append(trace_entry)
                         self._emit_trace(investigation_id, trace_entry)
                         if tc.name not in actual_tools_called:
@@ -2880,7 +3045,10 @@ class AgentServiceImpl(AgentService):
                 and not route_decision.intent.secondary_intents
                 and final_parsed_json.get("status") == "insufficient"
                 and _has_fact_anchor(
-                    request.query.text,
+                    # Search terms can trigger a reread of verified quotes, never supply an answer.
+                    " ".join([request.query.text, *resolved_tool_queries])
+                    if _after_social_turn(request.query.text, raw_history)
+                    else request.query.text,
                     [evidence_ledger.entries[k].evidence.quote for k in resolved_valid_ids
                      if k in evidence_ledger.entries],
                 )
@@ -3635,6 +3803,9 @@ class AgentServiceImpl(AgentService):
         deadline: datetime,
         *,
         explicit_symbol: str | None = None,
+        extra_queries: Sequence[str] = (),
+        audit: dict[str, Any] | None = None,
+        reranker: Reranker | None = None,
     ) -> RetrievalResult:
         remaining = (deadline - datetime.now(UTC)).total_seconds()
         if remaining <= 0:
@@ -3652,22 +3823,187 @@ class AgentServiceImpl(AgentService):
             if explicit_symbol is not None
             else (extract_exact_symbol(action.query) if action.tool is ActionTool.symbol else None)
         )
-        retrieval_query = RetrievalQuery(
-            text=action.query,
-            context=request.context,
-            top_k=action.top_k,
-            symbol=symbol_arg if action.tool is ActionTool.symbol else None,
-            graph_options=graph_options,
+        can_rerank = (
+            reranker is not None
+            and action.tool in {ActionTool.bm25, ActionTool.dense, ActionTool.hybrid}
         )
-        async with asyncio.timeout(remaining):
-            result = await tools[action.tool.value].retrieve(retrieval_query)
-        if result.context != request.context:
-            raise KnowledgeWeaverError(
-                ErrorCode.GENERATION_CONFLICT,
-                "retriever returned a different query context",
-                request_id=request.context.request_id,
+        fetch_k = min(20, max(action.top_k * 2, 12)) if can_rerank else action.top_k
+        sub_queries = [action.query]
+        if action.tool in {ActionTool.bm25, ActionTool.dense, ActionTool.hybrid}:
+            seen_q = {action.query.strip().casefold()}
+            for extra in extra_queries:
+                cleaned_extra = " ".join(extra.strip().split())
+                if len(cleaned_extra) >= 2 and cleaned_extra.casefold() not in seen_q:
+                    seen_q.add(cleaned_extra.casefold())
+                    sub_queries.append(cleaned_extra)
+                if len(sub_queries) >= 3:
+                    break
+
+        retriever = tools[action.tool.value]
+        search_started = time.monotonic()
+        if audit is not None:
+            audit["queries"] = sub_queries
+        if len(sub_queries) == 1:
+            retrieval_query = RetrievalQuery(
+                text=action.query,
+                context=request.context,
+                top_k=fetch_k,
+                symbol=symbol_arg if action.tool is ActionTool.symbol else None,
+                graph_options=graph_options,
             )
+            async with asyncio.timeout(remaining):
+                result = await retriever.retrieve(retrieval_query)
+            if result.context != request.context:
+                raise KnowledgeWeaverError(
+                    ErrorCode.GENERATION_CONFLICT,
+                    "retriever returned a different query context",
+                    request_id=request.context.request_id,
+                )
+        else:
+            async with asyncio.timeout(remaining):
+                raw_outcomes = await asyncio.gather(
+                    *(
+                        retriever.retrieve(
+                            RetrievalQuery(
+                                text=q_text,
+                                context=request.context,
+                                top_k=fetch_k,
+                            )
+                        )
+                        for q_text in sub_queries
+                    ),
+                    return_exceptions=True,
+                )
+            valid_results: list[RetrievalResult] = []
+            weights: list[float] = []
+            sub_warnings: list[str] = []
+            first_error: BaseException | None = None
+            for idx, outcome in enumerate(raw_outcomes):
+                if isinstance(outcome, asyncio.CancelledError):
+                    raise outcome
+                if isinstance(outcome, KnowledgeWeaverError) and outcome.code in _FATAL_TOOL_ERROR_CODES:
+                    raise outcome
+                if isinstance(outcome, RetrievalResult):
+                    if outcome.context != request.context:
+                        raise KnowledgeWeaverError(
+                            ErrorCode.GENERATION_CONFLICT,
+                            "retriever returned a different query context",
+                            request_id=request.context.request_id,
+                        )
+                    if audit is not None:
+                        audit.setdefault("successful_inputs", []).append(idx)
+                    valid_results.append(outcome)
+                    weights.append(1.25 if idx == 0 else 0.85)
+                elif isinstance(outcome, BaseException):
+                    if first_error is None:
+                        first_error = outcome
+                    sub_warnings.append(f"MULTI_QUERY_SUB_{idx}:{type(outcome).__name__}")
+            if not valid_results:
+                assert first_error is not None
+                raise first_error
+            result = fuse_retrieval_results_rrf(
+                valid_results,
+                context=request.context,
+                top_k=fetch_k,
+                weights=weights,
+                channel_label=action.tool.value,
+            )
+            if sub_warnings:
+                merged_warnings = list(dict.fromkeys([*result.warnings, *sub_warnings]))
+                result = result.model_copy(update={"partial": True, "warnings": merged_warnings})
+
+        rank_started = time.monotonic()
+        if audit is not None:
+            if len(sub_queries) == 1:
+                audit["successful_inputs"] = [0]
+            audit["search_ms"] = round((rank_started - search_started) * 1000, 2)
+            audit["candidate_order"] = [h.chunk_id for h in result.hits]
+        if can_rerank and reranker is not None and len(result.hits) > 1:
+            rerank_remaining = (deadline - datetime.now(UTC)).total_seconds()
+            if rerank_remaining > 0.4:
+                result = await self._apply_reranker(
+                    reranker,
+                    action.query,
+                    result,
+                    request.context,
+                    limit=action.top_k,
+                    timeout_seconds=rerank_remaining,
+                )
+            else:
+                result = result.model_copy(
+                    update={
+                        "hits": [
+                            hit.model_copy(update={"rank": rank})
+                            for rank, hit in enumerate(result.hits[: action.top_k], start=1)
+                        ]
+                    }
+                )
+        elif len(result.hits) > action.top_k:
+            result = result.model_copy(
+                update={
+                    "hits": [
+                        hit.model_copy(update={"rank": rank})
+                        for rank, hit in enumerate(result.hits[: action.top_k], start=1)
+                    ]
+                }
+            )
+        if audit is not None:
+            audit["rank_ms"] = round((time.monotonic() - rank_started) * 1000, 2)
+            audit["warnings"] = result.warnings
         return result
+
+    @staticmethod
+    async def _apply_reranker(
+        reranker: Reranker,
+        query_text: str,
+        result: RetrievalResult,
+        context: Any,
+        *,
+        limit: int,
+        timeout_seconds: float,
+    ) -> RetrievalResult:
+        """Apply optional reranker with strict hit/evidence validation and safe RRF fallback."""
+        input_hits = list(result.hits[:20])
+        original = {hit.chunk_id: hit for hit in input_hits}
+        try:
+            async with asyncio.timeout(timeout_seconds):
+                response = await reranker.rerank(
+                    query_text, input_hits, context, min(limit, len(input_hits))
+                )
+            response_ids = [hit.chunk_id for hit in response]
+            if not response or len(response_ids) != len(set(response_ids)):
+                raise ValueError("reranker returned no hits or duplicate chunk IDs")
+            if set(response_ids) - set(original):
+                raise ValueError("reranker returned an unknown chunk ID")
+            ranked: list[RetrievalHit] = []
+            for returned in sorted(response, key=lambda hit: (hit.rank, hit.chunk_id)):
+                source = original[returned.chunk_id]
+                if set(returned.evidence_ids) - set(source.evidence_ids):
+                    raise ValueError("reranker attempted to introduce evidence IDs")
+                if set(returned.path_ids) - set(source.path_ids):
+                    raise ValueError("reranker attempted to introduce path IDs")
+                score = returned.rerank_score
+                if score is not None and not math.isfinite(score):
+                    raise ValueError("reranker returned a non-finite score")
+                ranked.append(source.model_copy(update={"rerank_score": score}))
+            ranked_ids = {hit.chunk_id for hit in ranked}
+            ranked.extend(hit for hit in input_hits if hit.chunk_id not in ranked_ids)
+            final_hits = [
+                hit.model_copy(update={"rank": rank})
+                for rank, hit in enumerate(ranked[:limit], start=1)
+            ]
+            return result.model_copy(update={"hits": final_hits})
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - reranker failure must degrade to RRF ordering.
+            fallback_hits = [
+                hit.model_copy(update={"rank": rank})
+                for rank, hit in enumerate(result.hits[:limit], start=1)
+            ]
+            warnings = list(dict.fromkeys([*result.warnings, f"RERANK_FAILED:{type(exc).__name__}"]))
+            return result.model_copy(
+                update={"hits": fallback_hits, "partial": True, "warnings": warnings}
+            )
 
     @staticmethod
     async def _insufficient_answer(
@@ -3782,6 +4118,7 @@ def _budget_owners(value: object) -> list[tuple[str, object]]:
             "embedding_provider",
             "retrievers",
             "channels",
+            "_channels",
             "reranker",
             "_bm25",
             "_symbol",

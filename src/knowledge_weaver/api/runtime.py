@@ -31,7 +31,8 @@ from knowledge_weaver.evaluation.local_generation import (
 from knowledge_weaver.evolution.github_source import GitHubRepoSyncer, parse_github_url
 from knowledge_weaver.evolution.models import RevisionListResult
 from knowledge_weaver.graph import GraphRetriever
-from knowledge_weaver.ingestion import ManifestBuilder
+from knowledge_weaver.ingestion import ManifestBuilder, StructuralChunker
+from knowledge_weaver.ingestion.chunker import B08_RETRIEVAL_CHUNK_CONFIG
 from knowledge_weaver.ingestion.paths import PathSafetyError, is_link_or_reparse
 from knowledge_weaver.models import (
     Answer,
@@ -56,12 +57,17 @@ from knowledge_weaver.ports import CandidateIndex, EmbeddingProvider, Generation
 from knowledge_weaver.providers.embedding import LocalQwenEmbeddingProvider
 from knowledge_weaver.providers.generation import CloudGenerationProvider
 from knowledge_weaver.providers.http import HttpxJsonTransport
+from knowledge_weaver.providers.local_reranker import LocalLlamaReranker
 from knowledge_weaver.retrieval import (
     Bm25Retriever,
     DenseRetriever,
     EntityRetriever,
     HybridRetriever,
     SymbolRetriever,
+)
+from knowledge_weaver.retrieval.multi_query import (
+    FourWayBackedRetriever,
+    StoreContextualChunkTextResolver,
 )
 from knowledge_weaver.storage.database import Database
 from knowledge_weaver.storage.knowledge_store import PostgresKnowledgeStore
@@ -152,19 +158,42 @@ def validate_source_path(value: str, roots: tuple[Path, ...]) -> Path:
     raise PathSafetyError("Source path is outside the configured local roots")
 
 
+_SAFE_OWNER_REPO_DISPLAY_NAME_RE = re.compile(
+    r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$"
+)
+
+
 def _safe_display_name(value: str | None, fallback: str) -> str:
     label = (value or fallback).strip()
     windows = PureWindowsPath(label)
-    if not label or len(label) > 120 or windows.drive or Path(label).is_absolute():
+    if (
+        not label
+        or len(label) > 120
+        or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in label)
+        or windows.drive
+        or Path(label).is_absolute()
+    ):
         raise KnowledgeWeaverError(
             ErrorCode.INVALID_INPUT,
             "Display name must be a short label, not a filesystem path.",
         )
-    if "/" in label or "\\" in label:
+    if "\\" in label:
         raise KnowledgeWeaverError(
             ErrorCode.INVALID_INPUT,
             "Display name must not contain path separators.",
         )
+    if "/" in label:
+        if not _SAFE_OWNER_REPO_DISPLAY_NAME_RE.fullmatch(label):
+            raise KnowledgeWeaverError(
+                ErrorCode.INVALID_INPUT,
+                "Display name must not contain path separators except a safe owner/repo label.",
+            )
+        owner, repo = label.split("/", 1)
+        if owner in {".", ".."} or repo in {".", ".."}:
+            raise KnowledgeWeaverError(
+                ErrorCode.INVALID_INPUT,
+                "Display name must not contain relative path traversal segments.",
+            )
     return label
 
 
@@ -388,6 +417,9 @@ class LocalProduct:
             qdrant_url=config.qdrant_url if dense_ready else None,
             qdrant_api_key=config.qdrant_api_key if dense_ready else None,
             embedding_provider=embedding_provider if dense_ready else None,
+            chunker=StructuralChunker(sentence_aware=True, section_parents=True),
+            chunk_config=B08_RETRIEVAL_CHUNK_CONFIG,
+            contextual_index_headers=True,
         )
         self.store: PostgresKnowledgeStore = self.pipeline.knowledge_store
         self.workspace_reader = PostgresWorkspaceReader(self.database)
@@ -409,6 +441,16 @@ class LocalProduct:
             intent_recognizer_config=IntentRecognizerConfig(
                 timeout_seconds=config.intent_timeout_seconds,
                 max_output_tokens=config.intent_max_output_tokens,
+            ),
+            reranker=(
+                lambda budget: LocalLlamaReranker(
+                    config.rerank_profile,
+                    budget,
+                    StoreContextualChunkTextResolver(self.store),
+                    transport=self._embedding_transport,
+                )
+                if config.rerank_profile is not None
+                else None
             ),
         )
 
@@ -442,8 +484,10 @@ class LocalProduct:
         profile = self.config.embedding_profile
         if profile is None:
             return None
+        updates: dict[str, Any] = {"count_as_llm_call": False}
         if profile.timeout_seconds < 60.0:
-            profile = profile.model_copy(update={"timeout_seconds": 60.0})
+            updates["timeout_seconds"] = 60.0
+        profile = profile.model_copy(update=updates)
         return LocalQwenEmbeddingProvider(
             profile,
             ledger,
@@ -485,7 +529,17 @@ class LocalProduct:
         scoped.provider = provider
         return scoped
 
-    def _agent_retrievers(self, ledger: BudgetLedger) -> dict[str, Any]:
+    def _new_reranker(self, ledger: BudgetLedger) -> LocalLlamaReranker | None:
+        if self.config.rerank_profile is None:
+            return None
+        return LocalLlamaReranker(
+            self.config.rerank_profile,
+            ledger,
+            StoreContextualChunkTextResolver(self.store),
+            transport=self._embedding_transport,
+        )
+
+    def _raw_retrievers(self, ledger: BudgetLedger) -> dict[str, Any]:
         if self.pipeline.dense is not None:
             provider = self._new_embedding_provider(ledger)
             if provider is None:
@@ -501,21 +555,38 @@ class LocalProduct:
         symbol_retriever = SymbolRetriever(self.pipeline.symbol, self.store)
         dense_retriever = DenseRetriever(dense_index, self.store)
         entity_retriever = EntityRetriever(self.pipeline.entity, self.store)
-        channels: dict[str, Any] = {
+        four_way_channels = {
+            "bm25": bm25_raw,
+            "dense": dense_retriever,
+            "symbol": symbol_retriever,
+            "entity": entity_retriever,
+        }
+        return {
             "bm25": _SymbolAugmentedBm25Retriever(bm25_raw, symbol_retriever),
+            "bm25_raw": bm25_raw,
             "dense": dense_retriever,
             "symbol": symbol_retriever,
             "entity": entity_retriever,
             "graph": graph,
+            "four_way": four_way_channels,
         }
-        channels["hybrid"] = HybridRetriever(
-            {
-                "bm25": bm25_raw,
-                "dense": dense_retriever,
-                "symbol": symbol_retriever,
-                "entity": entity_retriever,
-            }
-        )
+
+    def _agent_retrievers(self, ledger: BudgetLedger) -> dict[str, Any]:
+        raw = self._raw_retrievers(ledger)
+        four_way = raw["four_way"]
+        dense_ready = self.pipeline.dense is not None
+        channels: dict[str, Any] = {
+            "bm25": (
+                FourWayBackedRetriever("bm25", four_way) if dense_ready else raw["bm25"]
+            ),
+            "dense": (
+                FourWayBackedRetriever("dense", four_way) if dense_ready else raw["dense"]
+            ),
+            "symbol": raw["symbol"],
+            "entity": raw["entity"],
+            "graph": raw["graph"],
+        }
+        channels["hybrid"] = HybridRetriever(four_way)
         return channels
 
     def retrievers(self) -> dict[str, Any]:
@@ -616,6 +687,9 @@ class LocalProduct:
             "qdrant": qdrant_status,
             "local_embedding": (
                 "configured" if self.config.embedding_profile is not None else "not_configured"
+            ),
+            "local_reranker": (
+                "configured" if self.config.rerank_profile is not None else "not_configured"
             ),
             "local_chat": (
                 "configured" if self.config.local_chat_endpoint is not None else "not_configured"
@@ -1963,8 +2037,14 @@ class LocalProduct:
                 graph_options=body.graph_options or GraphOptions(),
             )
             ledger = self._new_budget(max_tool_calls=30, max_total_tokens=40_000)
-            retrievers = self._agent_retrievers(ledger)
-            route = retrievers[body.channel]
+            raw = self._raw_retrievers(ledger)
+            if body.channel == "hybrid":
+                route: Any = HybridRetriever(
+                    raw["four_way"],
+                    reranker=self._new_reranker(ledger),
+                )
+            else:
+                route = raw[body.channel]
             result: RetrievalResult = await route.retrieve(query)
             return {
                 "channel": body.channel,

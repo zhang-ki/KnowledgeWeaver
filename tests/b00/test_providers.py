@@ -167,7 +167,9 @@ async def test_local_qwen_embedding_is_loopback_only_and_budgeted_at_zero_cost()
         async def post_json(self, endpoint_url, payload, headers, **kwargs):
             _ = (headers, kwargs)
             assert endpoint_url == "http://127.0.0.1:8080/v1/embeddings"
-            assert payload["input"] == ["query text"]
+            assert payload["input"] == [
+                "Instruct: Given a web search query, retrieve relevant passages that answer the query\nQuery:query text"
+            ]
             return {"model": "qwen-revision", "data": [{"index": 0, "embedding": [3, 4]}]}
 
     with pytest.raises(ValueError, match="loopback"):

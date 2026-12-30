@@ -14,6 +14,7 @@ from .models import (
     MAX_ENTITIES,
     MAX_ENTITY_LENGTH,
     MAX_REWRITTEN_QUERY_LENGTH,
+    MAX_SEARCH_QUERIES,
     MAX_SECONDARY_INTENTS,
     MAX_SUGGESTED_TOOLS,
     IntentRouteDecision,
@@ -53,6 +54,11 @@ INTENT_RESPONSE_SCHEMA: dict[str, Any] = {
             "type": "array",
             "items": {"type": "string"},
             "maxItems": MAX_SUGGESTED_TOOLS,
+        },
+        "search_queries": {
+            "type": "array",
+            "items": {"type": "string", "maxLength": MAX_REWRITTEN_QUERY_LENGTH},
+            "maxItems": MAX_SEARCH_QUERIES,
         },
         "direct_reply": {
             "type": ["string", "null"],

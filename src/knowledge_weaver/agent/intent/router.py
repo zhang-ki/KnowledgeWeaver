@@ -180,7 +180,7 @@ _SINGLE_FACT = re.compile(
     re.IGNORECASE,
 )
 _LITERAL = re.compile(
-    r"(?:精确查找|查找|搜索|定位|find |locate |look up )"
+    r"(?:(?:精确查找|查找|搜索|定位)\s*|(?:find|locate|look up)\s+)"
     r"([A-Za-z][A-Za-z0-9]*(?:[_-][A-Za-z0-9]+)+)[?？]?", re.IGNORECASE,
 )
 
@@ -250,6 +250,21 @@ def _should_bypass_retrieval(
     return True
 
 
+def _named_summary_tools(intent: IntentResult, available: Sequence[str]) -> list[str]:
+    """Keep the first lookup document-scoped when facts are part of a summary."""
+    kinds = {intent.primary_intent, *intent.secondary_intents}
+    text = intent.original_query
+    if (
+        not kinds <= {IntentType.DOCUMENT_SUMMARY, IntentType.FACT_QA}
+        or not re.search(r"\.(?:md|markdown|pdf|docx|txt|html?)(?![\w-])", text, re.ASCII | re.IGNORECASE)
+        or not re.search(r"总结|概述|概括|摘要|归纳|\b(?:summari[sz]e|summary|overview)\b", text, re.IGNORECASE)
+        or re.search(r"不要总结|无需总结|do not summari[sz]e|don't summari[sz]e", text, re.IGNORECASE)
+        or any(name in text.casefold() for name in KNOWN_TOOL_NAMES)
+    ):
+        return []
+    return [name for name in INTENT_TOOL_PREFERENCES[IntentType.DOCUMENT_SUMMARY] if name in available]
+
+
 def _recommend_tools(
     *,
     intent: IntentResult,
@@ -259,6 +274,8 @@ def _recommend_tools(
 ) -> list[str]:
     if bypass_retrieval:
         return []
+    if summary_tools := _named_summary_tools(intent, available_tools):
+        return summary_tools
     available_set = frozenset(available_tools) & KNOWN_TOOL_NAMES
     ordered: list[str] = []
     seen: set[str] = set()
@@ -441,6 +458,8 @@ def planner_tool_names(
     kinds = [decision.intent.primary_intent, *decision.intent.secondary_intents]
     if IntentType.UNKNOWN in kinds or IntentType.CHITCHAT in kinds:
         return list(available)
+    if summary_tools := _named_summary_tools(decision.intent, available):
+        return summary_tools
     candidates = set(decision.suggested_tools)
     for kind in kinds:
         candidates.update(INTENT_TOOL_PREFERENCES[kind])
@@ -463,6 +482,17 @@ def planner_tool_names(
             candidates.discard("entity")
     if IntentType.CONFLICT_ANALYSIS in kinds:
         candidates.update(("list_sources", "bm25", "dense", "read_context", "grep_text"))
+    if "hybrid" in available and (
+        {
+            IntentType.FACT_QA,
+            IntentType.CONFLICT_ANALYSIS,
+            IntentType.CODE_UNDERSTANDING,
+            IntentType.DOCUMENT_SUMMARY,
+            IntentType.RELATION_ANALYSIS,
+        }
+        & set(kinds)
+    ):
+        candidates.add("hybrid")
     keep_list_sources = bool(
         {IntentType.SOURCE_DISCOVERY, IntentType.VERSION_EVOLUTION, IntentType.CONFLICT_ANALYSIS}
         & set(kinds)

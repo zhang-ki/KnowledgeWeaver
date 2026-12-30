@@ -488,7 +488,7 @@ class PostgresWorkspaceReader:
             snap = await self.load_revision_snapshot(
                 context, source_id=resolved_source_id, revision_id=revision_id
             )
-            return [
+            matched_snap = [
                 replace(
                     b,
                     revision_id=b.revision_id or snap.revision.revision_id,
@@ -497,6 +497,17 @@ class PostgresWorkspaceReader:
                 for b in snap.documents
                 if _match_path(b.document.relative_path, path)
             ]
+            if not matched_snap and path and len(snap.documents) == 1:
+                only_doc = snap.documents[0]
+                if _match_path(only_doc.source_name, path):
+                    matched_snap = [
+                        replace(
+                            only_doc,
+                            revision_id=only_doc.revision_id or snap.revision.revision_id,
+                            commit_sha=only_doc.commit_sha or snap.revision.commit_sha,
+                        )
+                    ]
+            return matched_snap
 
         async with self.database.session() as session:
             allowed_sources = set(context.source_ids) if context.source_ids is not None else None
@@ -522,29 +533,46 @@ class PostgresWorkspaceReader:
                 if not allowed_sources:
                     return []
                 doc_stmt = doc_stmt.where(DocumentRow.source_id.in_(allowed_sources))
-            doc_rows = (
+            all_doc_rows = (
                 await session.scalars(doc_stmt.order_by(DocumentRow.relative_path, DocumentRow.id))
             ).all()
-            doc_rows = [d for d in doc_rows if _match_path(d.relative_path, path)]
-            if not doc_rows:
+            if not all_doc_rows:
                 return []
 
-            src_ids = {d.source_id for d in doc_rows}
+            all_src_ids = {d.source_id for d in all_doc_rows}
             src_map = {
                 s.id: s
                 for s in (
                     await session.scalars(
                         select(SourceRow).where(
-                            SourceRow.id.in_(src_ids),
+                            SourceRow.id.in_(all_src_ids),
                             SourceRow.corpus_id == context.corpus_id,
                             SourceRow.deleted_at.is_(None),
                         )
                     )
                 ).all()
             }
-            doc_ids = [d.id for d in doc_rows if d.source_id in src_map]
-            if not doc_ids:
+            doc_rows = [
+                d
+                for d in all_doc_rows
+                if d.source_id in src_map and _match_path(d.relative_path, path)
+            ]
+            if not doc_rows and path:
+                # When a single-file upload is stored under an internal staging name (e.g.
+                # document.pdf for a non-ASCII PDF display_name like "计网笔记.pdf"), allow
+                # matching by the authorized source's display_name.
+                docs_per_source: dict[str, list[DocumentRow]] = {}
+                for d in all_doc_rows:
+                    if d.source_id in src_map:
+                        docs_per_source.setdefault(d.source_id, []).append(d)
+                doc_rows = [
+                    docs[0]
+                    for sid, docs in docs_per_source.items()
+                    if len(docs) == 1 and _match_path(src_map[sid].display_name, path)
+                ]
+            if not doc_rows:
                 return []
+            doc_ids = [d.id for d in doc_rows]
             chunk_rows = (
                 await session.scalars(
                     select(ChunkRow)
@@ -1340,7 +1368,7 @@ class InMemoryWorkspaceReader:
             snap = await self.load_revision_snapshot(
                 context, source_id=resolved_sid, revision_id=revision_id
             )
-            return [
+            matched_snap = [
                 replace(
                     b,
                     revision_id=b.revision_id or snap.revision.revision_id,
@@ -1349,6 +1377,17 @@ class InMemoryWorkspaceReader:
                 for b in snap.documents
                 if _match_path(b.document.relative_path, path)
             ]
+            if not matched_snap and path and len(snap.documents) == 1:
+                only_doc = snap.documents[0]
+                if _match_path(only_doc.source_name, path):
+                    matched_snap = [
+                        replace(
+                            only_doc,
+                            revision_id=only_doc.revision_id or snap.revision.revision_id,
+                            commit_sha=only_doc.commit_sha or snap.revision.commit_sha,
+                        )
+                    ]
+            return matched_snap
 
         if source_id is not None and not self._allowed(context, source_id):
             raise KnowledgeWeaverError(
