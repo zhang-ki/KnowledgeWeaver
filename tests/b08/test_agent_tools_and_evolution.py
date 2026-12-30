@@ -4100,3 +4100,33 @@ def test_long_git_snapshot_root_keeps_sha_and_removes_scratch_files(tmp_path: Pa
     assert result.snapshot_dir.name == git_info["v1_sha"]
     assert (result.snapshot_dir / "app" / "legacy.py").is_file()
     assert list(result.snapshot_dir.parent.iterdir()) == [result.snapshot_dir]
+
+
+
+@pytest.mark.parametrize("failures", [2, 5])
+def test_snapshot_publish_windows_sharing_retry_is_bounded(tmp_path, monkeypatch, failures):
+    from knowledge_weaver.evolution import github_source
+
+    stage = tmp_path / "stage"
+    stage.mkdir()
+    dest = tmp_path / "snapshot"
+    original = Path.replace
+    attempts = []
+
+    def flaky(path, target):
+        attempts.append(path)
+        if len(attempts) <= failures:
+            err = PermissionError("busy")
+            err.winerror = 5
+            raise err
+        return original(path, target)
+
+    monkeypatch.setattr(Path, "replace", flaky)
+    monkeypatch.setattr(github_source.time, "sleep", lambda _: None)
+    if failures == 5:
+        with pytest.raises(PermissionError):
+            github_source._publish_snapshot(stage, dest)
+        assert stage.exists() and not dest.exists() and len(attempts) == 5
+    else:
+        github_source._publish_snapshot(stage, dest)
+        assert dest.exists() and not stage.exists() and len(attempts) == 3

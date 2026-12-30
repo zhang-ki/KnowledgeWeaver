@@ -236,6 +236,19 @@ def parse_github_url(
     )
 
 
+def _publish_snapshot(staged: Path, destination: Path) -> None:
+    """Allow short Windows sharing violations without touching a competing snapshot."""
+    for delay in (0.025, 0.05, 0.1, 0.2):
+        try:
+            staged.replace(destination)
+            return
+        except PermissionError as exc:
+            if getattr(exc, "winerror", None) not in (5, 32) or destination.exists():
+                raise
+            time.sleep(delay)
+    staged.replace(destination)
+
+
 def _rmtree_force(path: Path) -> None:
     """Remove a directory tree including read-only Git packfiles on Windows."""
     if not path.exists():
@@ -923,7 +936,7 @@ class GitHubRepoSyncer:
                 return snapshot_dir
             if snapshot_dir.exists():
                 _rmtree_force(snapshot_dir)
-            tmp_dir.replace(snapshot_dir)
+            _publish_snapshot(tmp_dir, snapshot_dir)
         except Exception:
             _rmtree_force(tmp_dir)
             raise
